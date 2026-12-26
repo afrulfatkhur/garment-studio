@@ -1,0 +1,17 @@
+[package]
+name = "garment-app"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+[dependencies]
+garment-core = { path = "../garment-core" }
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts", "x11"] }
+anyhow = "1.0.105"
+rfd = "0.18.0"
+trash = "5.4.2"
+directories = "6.0.0"
+log = "0.4.35"
+env_logger = "0.11.13"
+
+[dev-dependencies]
+tempfile = "3.27.0"
