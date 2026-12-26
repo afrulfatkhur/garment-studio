@@ -3,6 +3,7 @@ use anyhow::{Context as _, Result};
 use eframe::egui;
 use garment_core::{file_name_for, load, Autosaver, Pending, Recent, Recovery, Session};
 use crate::pattern_viewer;
+use garment_pattern::{basic_tshirt_m, PatternTemplate};
 use rfd::FileDialog;
 use std::{
     collections::HashSet,
@@ -57,6 +58,10 @@ pub struct App {
     pattern_dimensions: bool,
     pattern_visible: [bool; 5],
     preview_3d: bool,
+    pattern_template: PatternTemplate,
+    selected_vertex: Option<usize>,
+    pattern_undo: Vec<PatternTemplate>,
+    pattern_redo: Vec<PatternTemplate>,
 }
 
 fn dialog(name: &str) -> FileDialog {
@@ -93,6 +98,10 @@ impl App {
             pattern_dimensions: true,
             pattern_visible: [true; 5],
             preview_3d: true,
+            pattern_template: basic_tshirt_m(),
+            selected_vertex: None,
+            pattern_undo: Vec::new(),
+            pattern_redo: Vec::new(),
         })
     }
 
@@ -412,7 +421,7 @@ impl eframe::App for App {
                     "Tersimpan"
                 });
                 ui.separator();
-                pattern_viewer::show(ui, &mut self.selected_pattern_piece, &mut self.pattern_zoom, &mut self.pattern_pan, &mut self.pattern_grid, &mut self.pattern_labels, &mut self.pattern_dimensions, &mut self.pattern_visible, &mut self.preview_3d);
+                pattern_viewer::show(ui, &mut self.pattern_template, &mut self.selected_pattern_piece, &mut self.selected_vertex, &mut self.pattern_undo, &mut self.pattern_redo, &mut self.pattern_zoom, &mut self.pattern_pan, &mut self.pattern_grid, &mut self.pattern_labels, &mut self.pattern_dimensions, &mut self.pattern_visible, &mut self.preview_3d);
             }
             None => action = self.dashboard(ui).or(action.take()),
         });
