@@ -3,7 +3,6 @@ use anyhow::{Context as _, Result};
 use eframe::egui;
 use garment_core::{file_name_for, load, Autosaver, Pending, Recent, Recovery, Session};
 use crate::pattern_viewer;
-use crate::pattern_viewer;
 use rfd::FileDialog;
 use std::{
     collections::HashSet,
