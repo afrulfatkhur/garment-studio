@@ -168,10 +168,22 @@ impl App {
         self.message.clear();
         match next {
             Next::Home => {}
-            Next::New => self.session = Some(Session::create()),
+            Next::New => {
+                self.session = Some(Session::create());
+                self.pattern_template = basic_tshirt_m();
+                self.selected_pattern_piece = 0;
+                self.selected_vertex = None;
+                self.pattern_undo.clear();
+                self.pattern_redo.clear();
+            },
             Next::Open(path) => {
                 let s = Session::open(&path)?;
                 self.remember(&path, &s.project().name.clone());
+                self.pattern_template = s.project().pattern.clone().unwrap_or_else(basic_tshirt_m);
+                self.selected_pattern_piece = 0;
+                self.selected_vertex = None;
+                self.pattern_undo.clear();
+                self.pattern_redo.clear();
                 self.session = Some(s);
             }
             Next::Quit => {
@@ -225,6 +237,13 @@ impl App {
                         *s = Some(Session::restore(r, &p)?);
                         Ok(())
                     })?;
+                if let Some(session) = &self.session {
+                    self.pattern_template = session.project().pattern.clone().unwrap_or_else(basic_tshirt_m);
+                    self.selected_pattern_piece = 0;
+                    self.selected_vertex = None;
+                    self.pattern_undo.clear();
+                    self.pattern_redo.clear();
+                }
                 self.refresh_pending();
                 self.message = if p.from_backup {
                     "Dipulihkan dari cadangan .bak. Perubahan terakhir mungkin tidak ada.".into()
@@ -459,6 +478,7 @@ impl eframe::App for App {
                 });
                 ui.separator();
                 pattern_viewer::show(ui, &mut self.pattern_template, &mut self.selected_pattern_piece, &mut self.selected_vertex, &mut self.pattern_undo, &mut self.pattern_redo, &mut self.pattern_zoom, &mut self.pattern_pan, &mut self.pattern_grid, &mut self.pattern_labels, &mut self.pattern_dimensions, &mut self.pattern_visible, &mut self.preview_3d, &mut self.dragging_vertex);
+                s.set_pattern(self.pattern_template.clone());
             }
             None => action = self.dashboard(ui).or(action.take()),
         });
