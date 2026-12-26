@@ -2,7 +2,7 @@
 use eframe::egui;
 use garment_pattern::{basic_tshirt_m, PatternPiece};
 
-pub fn show(ui: &mut egui::Ui, selected: &mut usize) {
+pub fn show(ui: &mut egui::Ui, selected: &mut usize, zoom: &mut f32, pan: &mut egui::Vec2, show_grid: &mut bool) {
     let template = basic_tshirt_m();
     ui.horizontal(|ui| {
         ui.heading("Garment Workspace");
@@ -55,17 +55,33 @@ pub fn show(ui: &mut egui::Ui, selected: &mut usize) {
                     ui.label("All pieces · layout view");
                 });
                 ui.horizontal(|ui| {
-                    ui.small("Select");
-                    ui.small("  •  Pan / Zoom: next update");
-                    ui.small("  •  Grid: next update");
+                    if ui.button("−").clicked() { *zoom = (*zoom - 0.1).max(0.5); }
+                    ui.label(format!("{:.0}%", *zoom * 100.0));
+                    if ui.button("+").clicked() { *zoom = (*zoom + 0.1).min(2.5); }
+                    ui.checkbox(show_grid, "Grid");
+                    if ui.button("Reset").clicked() {
+                        *zoom = 1.0;
+                        *pan = egui::Vec2::ZERO;
+                    }
+                    ui.small("Scroll: zoom · Drag: pan");
                 });
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(center_w, (full.y - 62.0).max(260.0)),
-                    egui::Sense::hover(),
+                let (rect, response) = ui.allocate_exact_size(
+                    egui::vec2(center_w, (full.y - 92.0).max(260.0)),
+                    egui::Sense::drag(),
                 );
+                if response.dragged() { *pan += response.drag_delta(); }
+                if response.hovered() {
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll.abs() > 0.0 { *zoom = (*zoom + scroll * 0.001).clamp(0.5, 2.5); }
+                }
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 5.0, egui::Color32::from_rgb(24, 27, 32));
-                draw_all_pieces(&painter, rect.shrink(18.0), &template.pieces, *selected);
+                if *show_grid { draw_grid(&painter, rect, *zoom); }
+                let mut content = rect.shrink(18.0);
+                content.set_center(content.center() + *pan);
+                content.set_width(content.width() * *zoom);
+                content.set_height(content.height() * *zoom);
+                draw_all_pieces(&painter, content, &template.pieces, *selected);
             },
         );
         ui.separator();
@@ -91,6 +107,21 @@ pub fn show(ui: &mut egui::Ui, selected: &mut usize) {
             },
         );
     });
+}
+
+fn draw_grid(painter: &egui::Painter, rect: egui::Rect, zoom: f32) {
+    let step = (24.0 * zoom).clamp(12.0, 48.0);
+    let color = egui::Color32::from_gray(54);
+    let mut x = rect.left();
+    while x <= rect.right() {
+        painter.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], egui::Stroke::new(0.5, color));
+        x += step;
+    }
+    let mut y = rect.top();
+    while y <= rect.bottom() {
+        painter.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], egui::Stroke::new(0.5, color));
+        y += step;
+    }
 }
 
 fn draw_all_pieces(
