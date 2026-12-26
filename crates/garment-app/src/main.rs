@@ -30,7 +30,7 @@ fn notice(size: [f32; 2], text: String) -> Result<()> {
 fn window(size: [f32; 2], build: Build) -> Result<()> {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default().with_inner_size(size),
+        viewport: egui::ViewportBuilder::default().with_inner_size(size).with_min_inner_size([1120.0, 720.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -39,10 +39,21 @@ fn window(size: [f32; 2], build: Build) -> Result<()> {
         Box::new(|cc| {
             let mut v = egui::Visuals::light();
             v.override_text_color = Some(Color32::from_rgb(45, 48, 54));
-            v.selection.bg_fill = Color32::from_rgb(190, 212, 240);
+            v.selection.bg_fill = Color32::from_rgb(211, 228, 247);
+            v.panel_fill = Color32::from_rgb(250, 251, 253);
+            v.window_fill = Color32::from_rgb(255, 255, 255);
+            v.extreme_bg_color = Color32::from_rgb(242, 245, 249);
+            v.faint_bg_color = Color32::from_rgb(247, 249, 252);
+            v.widgets.noninteractive.bg_fill = Color32::from_rgb(247, 249, 252);
+            v.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(65, 76, 90);
+            v.widgets.inactive.bg_fill = Color32::from_rgb(238, 242, 247);
+            v.widgets.hovered.bg_fill = Color32::from_rgb(225, 235, 247);
+            v.widgets.active.bg_fill = Color32::from_rgb(207, 225, 245);
             cc.egui_ctx.set_visuals(v);
             cc.egui_ctx
-                .style_mut(|s| s.spacing.item_spacing = egui::vec2(12.0, 12.0));
+                .style_mut(|s| s.spacing.item_spacing = egui::vec2(9.0, 9.0);
+                s.spacing.button_padding = egui::vec2(12.0, 7.0);
+                s.spacing.window_margin = egui::Margin::same(14));
             Ok(build(&cc.egui_ctx)?)
         }),
     )
@@ -62,7 +73,7 @@ fn run() -> Result<()> {
     log::info!("Mulai, versi {}", env!("CARGO_PKG_VERSION"));
     let data = data.to_path_buf();
     let result = window(
-        [900.0, 600.0],
+        [1440.0, 900.0],
         Box::new(move |ctx| Ok(Box::new(app::App::new(&data, ctx.clone())?))),
     );
     if let Err(e) = &result {
