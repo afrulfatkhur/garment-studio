@@ -53,6 +53,10 @@ pub struct App {
     pattern_zoom: f32,
     pattern_pan: egui::Vec2,
     pattern_grid: bool,
+    pattern_labels: bool,
+    pattern_dimensions: bool,
+    pattern_visible: [bool; 5],
+    preview_3d: bool,
 }
 
 fn dialog(name: &str) -> FileDialog {
@@ -85,6 +89,10 @@ impl App {
             pattern_zoom: 1.0,
             pattern_pan: egui::Vec2::ZERO,
             pattern_grid: true,
+            pattern_labels: true,
+            pattern_dimensions: true,
+            pattern_visible: [true; 5],
+            preview_3d: true,
         })
     }
 
@@ -404,7 +412,7 @@ impl eframe::App for App {
                     "Tersimpan"
                 });
                 ui.separator();
-                pattern_viewer::show(ui, &mut self.selected_pattern_piece, &mut self.pattern_zoom, &mut self.pattern_pan, &mut self.pattern_grid);
+                pattern_viewer::show(ui, &mut self.selected_pattern_piece, &mut self.pattern_zoom, &mut self.pattern_pan, &mut self.pattern_grid, &mut self.pattern_labels, &mut self.pattern_dimensions, &mut self.pattern_visible, &mut self.preview_3d);
             }
             None => action = self.dashboard(ui).or(action.take()),
         });
