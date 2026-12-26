@@ -1,156 +1,133 @@
-//! Integrated garment workspace and first-pass geometry editor.
+//! Integrated garment workspace and first-pass pattern geometry inspector.
 use eframe::egui;
 use garment_pattern::{PatternPiece, PatternTemplate, Point2};
 
 pub fn show(
-    ui: &mut egui::Ui,
-    template: &mut PatternTemplate,
-    selected: &mut usize,
-    selected_vertex: &mut Option<usize>,
-    undo: &mut Vec<PatternTemplate>,
-    redo: &mut Vec<PatternTemplate>,
-    zoom: &mut f32,
-    pan: &mut egui::Vec2,
-    show_grid: &mut bool,
-    show_labels: &mut bool,
-    show_dimensions: &mut bool,
-    visible: &mut [bool; 5],
-    preview_3d: &mut bool,
+    ui: &mut egui::Ui, template: &mut PatternTemplate, selected: &mut usize,
+    selected_vertex: &mut Option<usize>, undo: &mut Vec<PatternTemplate>, redo: &mut Vec<PatternTemplate>,
+    zoom: &mut f32, pan: &mut egui::Vec2, show_grid: &mut bool, show_labels: &mut bool,
+    show_dimensions: &mut bool, visible: &mut [bool; 5], preview_3d: &mut bool,
 ) {
-    *selected = (*selected).min(template.pieces.len().saturating_sub(1));
+    if template.pieces.is_empty() { ui.label("Template tidak memiliki komponen."); return; }
+    *selected = (*selected).min(template.pieces.len()-1);
     ui.horizontal(|ui| {
-        ui.heading("Garment Workspace");
-        ui.separator();
-        ui.label(format!("{} · Size {} · v{}", template.name, template.size, template.version));
-        ui.label("Draft geometry · mm");
+        ui.heading("Garment Workspace"); ui.separator();
+        ui.label(format!("{} · Size {} · v{} · mm",template.name,template.size,template.version));
     });
     ui.separator();
-    let full = ui.available_size();
-    let left_w = 170.0_f32.min((full.x * 0.18).max(135.0));
-    let right_w = 245.0_f32.min((full.x * 0.26).max(205.0));
-    let center_w = (full.x - left_w - right_w - 20.0).max(240.0);
+    let full=ui.available_size();
+    let lw=165.0_f32.min((full.x*0.18).max(130.0));
+    let rw=235.0_f32.min((full.x*0.25).max(195.0));
+    let cw=(full.x-lw-rw-20.0).max(230.0);
     ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(egui::vec2(left_w, full.y), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.heading("Library");
-            ui.separator();
-            ui.collapsing("GARMENT", |ui| {
-                ui.label(&template.name);
-                ui.label(format!("Size {} · Version {}", template.size, template.version));
-                ui.label("Unit: millimeter");
-            });
-            ui.collapsing("PATTERN PIECES", |ui| {
-                for (i, piece) in template.pieces.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut visible[i.min(4)], "");
-                        if ui.selectable_label(*selected == i, &piece.name).clicked() {
-                            *selected = i;
-                            *selected_vertex = None;
-                        }
+        ui.allocate_ui_with_layout(egui::vec2(lw,full.y),egui::Layout::top_down(egui::Align::Min),|ui|{
+            ui.heading("Library"); ui.separator();
+            ui.collapsing("GARMENT",|ui|{ui.label(&template.name);ui.label(format!("Size {}",template.size));});
+            ui.collapsing("PATTERN PIECES",|ui|{
+                for (i,piece) in template.pieces.iter().enumerate(){
+                    ui.horizontal(|ui|{
+                        ui.checkbox(&mut visible[i.min(4)],"");
+                        if ui.selectable_label(*selected==i,&piece.name).clicked(){*selected=i;*selected_vertex=None;}
                     });
                 }
             });
-            ui.collapsing("MATERIALS", |ui| { ui.label("Fabric library"); ui.label("Material properties"); });
-            ui.collapsing("ARTWORK", |ui| { ui.label("Artwork library"); ui.label("Placement tools — planned"); });
-            ui.collapsing("TRIMS", |ui| { ui.label("Collar"); ui.label("Labels and details"); });
-            ui.separator();
-            ui.label(format!("{} / {} visible", visible.iter().filter(|v| **v).count(), template.pieces.len()));
+            ui.collapsing("MATERIALS",|ui|{ui.label("Fabric library");ui.label("Material properties");});
+            ui.collapsing("ARTWORK",|ui|{ui.label("Artwork library");ui.label("Placement tools — planned");});
+            ui.collapsing("TRIMS",|ui|{ui.label("Collar and details");});
         });
         ui.separator();
-        ui.allocate_ui_with_layout(egui::vec2(center_w, full.y), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.horizontal(|ui| { ui.heading("2D Pattern"); ui.separator(); ui.small("Geometry editor"); });
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Undo").on_hover_text("Ctrl+Z").clicked() {
-                    if let Some(previous) = undo.pop() { redo.push(template.clone()); *template = previous; *selected_vertex = None; }
-                }
-                if ui.button("Redo").on_hover_text("Ctrl+Y").clicked() {
-                    if let Some(next) = redo.pop() { undo.push(template.clone()); *template = next; *selected_vertex = None; }
-                }
-                if ui.button("−").clicked() { *zoom = (*zoom - 0.1).max(0.4); }
-                if ui.button("+").clicked() { *zoom = (*zoom + 0.1).min(3.0); }
-                ui.label(format!("{:.0}%", *zoom * 100.0));
-                ui.checkbox(show_grid, "Grid");
-                ui.checkbox(show_labels, "Labels");
-                ui.checkbox(show_dimensions, "Dimensions");
-                if ui.button("Reset View").clicked() { *zoom = 1.0; *pan = egui::Vec2::ZERO; }
+        ui.allocate_ui_with_layout(egui::vec2(cw,full.y),egui::Layout::top_down(egui::Align::Min),|ui|{
+            ui.heading("2D Pattern");
+            ui.horizontal_wrapped(|ui|{
+                if ui.button("Undo").clicked(){if let Some(prev)=undo.pop(){redo.push(template.clone());*template=prev;*selected_vertex=None;}}
+                if ui.button("Redo").clicked(){if let Some(next)=redo.pop(){undo.push(template.clone());*template=next;*selected_vertex=None;}}
+                if ui.button("−").clicked(){*zoom=(*zoom-0.1).max(0.4);}
+                if ui.button("+").clicked(){*zoom=(*zoom+0.1).min(3.0);}
+                ui.label(format!("{:.0}%",*zoom*100.0));
+                ui.checkbox(show_grid,"Grid");ui.checkbox(show_labels,"Labels");ui.checkbox(show_dimensions,"Dimensions");
+                if ui.button("Reset View").clicked(){*zoom=1.0;*pan=egui::Vec2::ZERO;}
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Edit:");
-                if ui.button("Add midpoint").clicked() {
-                    let piece = &template.pieces[*selected];
-                    if piece.outline.len() >= 3 {
-                        let mut best = (0usize, 0.0f32);
-                        for i in 0..piece.outline.len() {
-                            let p = piece.outline[i]; let q = piece.outline[(i+1)%piece.outline.len()];
-                            let d = (p.x-q.x).powi(2)+(p.y-q.y).powi(2);
-                            if d > best.1 { best = (i,d); }
-                        }
-                        undo.push(template.clone()); redo.clear();
-                        ui.strong(&template.pieces[*selected].name);
-            ui.label(format!("ID: {}", template.pieces[*selected].id));
-            if let Some((min,max)) = template.pieces[*selected].bounds() {
-                ui.label(format!("Width: {:.1} mm",max.x-min.x));
-                ui.label(format!("Height: {:.1} mm",max.y-min.y));
-            }
-            ui.label(format!("Area: {:.0} mm²",template.pieces[*selected].area_mm2()));
+            let (rect,response)=ui.allocate_exact_size(egui::vec2(cw,(full.y-75.0).max(220.0)),egui::Sense::drag());
+            if response.dragged(){*pan+=response.drag_delta();}
+            if response.hovered(){let d=ui.input(|i|i.smooth_scroll_delta.y);if d.abs()>0.0{*zoom=(*zoom+d*0.001).clamp(0.4,3.0);}}
+            let painter=ui.painter_at(rect);painter.rect_filled(rect,5.0,egui::Color32::from_rgb(24,27,32));
+            if *show_grid{draw_grid(&painter,rect,*zoom);}
+            let mut area=rect.shrink(20.0);area.set_center(area.center()+*pan);area.set_width(area.width()* *zoom);area.set_height(area.height()* *zoom);
+            draw_pieces(&painter,area,&template.pieces,*selected,visible,*show_labels,*show_dimensions);
+        });
+        ui.separator();
+        ui.allocate_ui_with_layout(egui::vec2(rw,full.y),egui::Layout::top_down(egui::Align::Min),|ui|{
+            ui.heading("Inspector");
+            ui.horizontal(|ui|{if ui.selectable_label(!*preview_3d,"2D").clicked(){*preview_3d=false;}if ui.selectable_label(*preview_3d,"3D").clicked(){*preview_3d=true;}});
             ui.separator();
-            ui.strong("Outline points");
-            let mut add_point = false;
-            if ui.button("Add point").clicked() { add_point = true; }
-            if add_point {
-                let snapshot = template.clone();
-                let piece = &mut template.pieces[*selected];
-                let p = piece.outline[0];
-                piece.outline.push(Point2 { x:p.x+1.0, y:p.y+1.0 });
-                *selected_vertex = Some(piece.outline.len()-1);
-                undo.push(snapshot);
-                redo.clear();
-            }
-            let snapshot = template.clone();
-            let mut coordinates_changed = false;
-            egui::ScrollArea::vertical().max_height((full.y-245.0).max(100.0)).show(ui, |ui| {
-                let piece = &mut template.pieces[*selected];
-                for (i, point) in piece.outline.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        if ui.selectable_label(*selected_vertex == Some(i), format!("P{}",i+1)).clicked() { *selected_vertex=Some(i); }
-                        coordinates_changed |= ui.add(egui::DragValue::new(&mut point.x).speed(0.5).prefix("X ")).changed();
-                        coordinates_changed |= ui.add(egui::DragValue::new(&mut point.y).speed(0.5).prefix("Y ")).changed();
+            let piece=&template.pieces[*selected];
+            ui.strong(&piece.name);ui.label(format!("ID: {}",piece.id));
+            if let Some((a,b))=piece.bounds(){ui.label(format!("W {:.1} mm · H {:.1} mm",b.x-a.x,b.y-a.y));}
+            ui.label(format!("Area {:.0} mm²",piece.area_mm2()));
+            ui.separator();ui.strong("Edit outline coordinates");
+            let mut edits:Vec<(usize,f32,f32)>=Vec::new();
+            egui::ScrollArea::vertical().max_height((full.y-260.0).max(100.0)).show(ui,|ui|{
+                for (i,p) in template.pieces[*selected].outline.iter().enumerate(){
+                    ui.horizontal(|ui|{
+                        ui.selectable_value(selected_vertex,i,Some(i));
+                        let mut x=p.x;let mut y=p.y;
+                        let mut changed=false;
+                        changed|=ui.add(egui::DragValue::new(&mut x).speed(0.5).prefix("X ")).changed();
+                        changed|=ui.add(egui::DragValue::new(&mut y).speed(0.5).prefix("Y ")).changed();
+                        if changed{edits.push((i,x,y));}
                     });
                 }
             });
-            if coordinates_changed { undo.push(snapshot); redo.clear(); }
-            ui.separator();
-            if let Err(error) = template.validate() { ui.colored_label(egui::Color32::LIGHT_RED,format!("Pola tidak valid: {error}")); }
+            if !edits.is_empty(){
+                undo.push(template.clone());redo.clear();
+                for (i,x,y) in edits{if let Some(p)=template.pieces[*selected].outline.get_mut(i){p.x=x;p.y=y;}}
+            }
+            ui.horizontal(|ui|{
+                if ui.button("Add midpoint").clicked(){
+                    let idx=template.pieces[*selected].outline.len();
+                    if idx>=3{
+                        let pts=&template.pieces[*selected].outline;
+                        let mut best=(0usize,-1.0f32);
+                        for i in 0..idx{let a=pts[i];let b=pts[(i+1)%idx];let d=(a.x-b.x).powi(2)+(a.y-b.y).powi(2);if d>best.1{best=(i,d);}}
+                        let i=best.0;let a=pts[i];let b=pts[(i+1)%idx];
+                        let mid=Point2{x:(a.x+b.x)*0.5,y:(a.y+b.y)*0.5};
+                        undo.push(template.clone());redo.clear();
+                        template.pieces[*selected].outline.insert(i+1,mid);*selected_vertex=Some(i+1);
+                    }
+                }
+                let removable=template.pieces[*selected].outline.len()>3 && selected_vertex.is_some();
+                if ui.add_enabled(removable,egui::Button::new("Remove point")).clicked(){
+                    let i=selected_vertex.unwrap();undo.push(template.clone());redo.clear();
+                    template.pieces[*selected].outline.remove(i);*selected_vertex=None;
+                }
+            });
+            if *preview_3d{ui.separator();ui.label("3D preview belum aktif — tahap simulasi berikutnya.");}
+            if let Err(e)=template.validate(){ui.colored_label(egui::Color32::LIGHT_RED,format!("Pola tidak valid: {e}"));}
         });
     });
 }
-
-fn draw_grid(p:&egui::Painter,rect:egui::Rect,zoom:f32) {
-    let step=(20.0*zoom).clamp(10.0,50.0); let c=egui::Color32::from_gray(53);
-    let mut x=rect.left(); while x<=rect.right(){p.line_segment([egui::pos2(x,rect.top()),egui::pos2(x,rect.bottom())],egui::Stroke::new(0.5,c));x+=step;}
-    let mut y=rect.top(); while y<=rect.bottom(){p.line_segment([egui::pos2(rect.left(),y),egui::pos2(rect.right(),y)],egui::Stroke::new(0.5,c));y+=step;}
+fn draw_grid(p:&egui::Painter,r:egui::Rect,z:f32){
+    let step=(20.0*z).clamp(10.0,50.0);let c=egui::Color32::from_gray(53);let mut x=r.left();
+    while x<=r.right(){p.line_segment([egui::pos2(x,r.top()),egui::pos2(x,r.bottom())],egui::Stroke::new(0.5,c));x+=step;}
+    let mut y=r.top();while y<=r.bottom(){p.line_segment([egui::pos2(r.left(),y),egui::pos2(r.right(),y)],egui::Stroke::new(0.5,c));y+=step;}
 }
-fn draw_all_pieces(p:&egui::Painter,rect:egui::Rect,pieces:&[PatternPiece],selected:usize,visible:&[bool;5],labels:bool,dimensions:bool) {
+fn draw_pieces(p:&egui::Painter,r:egui::Rect,pieces:&[PatternPiece],sel:usize,visible:&[bool;5],labels:bool,dims:bool){
     let slots=[
-        egui::Rect::from_min_max(egui::pos2(rect.left()+rect.width()*0.04,rect.top()+rect.height()*0.04),egui::pos2(rect.left()+rect.width()*0.48,rect.top()+rect.height()*0.60)),
-        egui::Rect::from_min_max(egui::pos2(rect.left()+rect.width()*0.52,rect.top()+rect.height()*0.04),egui::pos2(rect.left()+rect.width()*0.96,rect.top()+rect.height()*0.60)),
-        egui::Rect::from_min_max(egui::pos2(rect.left()+rect.width()*0.03,rect.top()+rect.height()*0.63),egui::pos2(rect.left()+rect.width()*0.27,rect.bottom()-4.0)),
-        egui::Rect::from_min_max(egui::pos2(rect.left()+rect.width()*0.29,rect.top()+rect.height()*0.63),egui::pos2(rect.left()+rect.width()*0.53,rect.bottom()-4.0)),
-        egui::Rect::from_min_max(egui::pos2(rect.left()+rect.width()*0.56,rect.top()+rect.height()*0.66),egui::pos2(rect.right()-4.0,rect.bottom()-4.0))];
-    for(i,piece) in pieces.iter().enumerate(){if visible[i.min(4)]{draw_piece(p,slots[i.min(4)],piece,i==selected,labels,dimensions, i==selected && *selected < pieces.len());}}
+        egui::Rect::from_min_max(egui::pos2(r.left()+r.width()*0.04,r.top()+r.height()*0.04),egui::pos2(r.left()+r.width()*0.48,r.top()+r.height()*0.60)),
+        egui::Rect::from_min_max(egui::pos2(r.left()+r.width()*0.52,r.top()+r.height()*0.04),egui::pos2(r.left()+r.width()*0.96,r.top()+r.height()*0.60)),
+        egui::Rect::from_min_max(egui::pos2(r.left()+r.width()*0.03,r.top()+r.height()*0.63),egui::pos2(r.left()+r.width()*0.27,r.bottom()-4.0)),
+        egui::Rect::from_min_max(egui::pos2(r.left()+r.width()*0.29,r.top()+r.height()*0.63),egui::pos2(r.left()+r.width()*0.53,r.bottom()-4.0)),
+        egui::Rect::from_min_max(egui::pos2(r.left()+r.width()*0.56,r.top()+r.height()*0.66),egui::pos2(r.right()-4.0,r.bottom()-4.0))];
+    for(i,piece)in pieces.iter().enumerate(){let j=i.min(4);if visible[j]{draw_piece(p,slots[j],piece,i==sel,labels,dims);}}
 }
-fn draw_piece(p:&egui::Painter,rect:egui::Rect,piece:&PatternPiece,selected:bool,labels:bool,dimensions:bool,show_points:bool) {
-    let Some((min,max))=piece.bounds() else{return}; let w=(max.x-min.x).max(1.0);let h=(max.y-min.y).max(1.0);
-    let scale=(rect.width()/w).min(rect.height()/h).max(0.001);let size=egui::vec2(w*scale,h*scale);let origin=rect.center()-size*0.5;
-    let pts:Vec<egui::Pos2>=piece.outline.iter().map(|v|egui::pos2(origin.x+(v.x-min.x)*scale,origin.y+(v.y-min.y)*scale)).collect();
+fn draw_piece(p:&egui::Painter,r:egui::Rect,piece:&PatternPiece,selected:bool,labels:bool,dims:bool){
+    let Some((a,b))=piece.bounds()else{return};let w=(b.x-a.x).max(1.0);let h=(b.y-a.y).max(1.0);
+    let s=(r.width()/w).min(r.height()/h).max(0.001);let size=egui::vec2(w*s,h*s);let o=r.center()-size*0.5;
+    let pts:Vec<egui::Pos2>=piece.outline.iter().map(|v|egui::pos2(o.x+(v.x-a.x)*s,o.y+(v.y-a.y)*s)).collect();
     let fill=if selected{egui::Color32::from_rgb(102,153,205)}else{egui::Color32::from_rgb(205,216,229)};
     let stroke=if selected{egui::Color32::from_rgb(150,195,245)}else{egui::Color32::from_rgb(125,145,166)};
     p.add(egui::Shape::convex_polygon(pts.clone(),fill,egui::Stroke::new(1.8,stroke)));
-    if show_points { for (i,pt) in pts.iter().enumerate(){p.circle_filled(*pt,3.5,egui::Color32::from_rgb(245,190,75));p.text(*pt+egui::vec2(5.0,-5.0),egui::Align2::LEFT_BOTTOM,format!("{}",i+1),egui::FontId::proportional(9.0),egui::Color32::WHITE);} }
-    if labels{p.text(egui::pos2(rect.center().x,rect.bottom()-2.0),egui::Align2::CENTER_BOTTOM,&piece.name,egui::FontId::proportional(11.0),egui::Color32::WHITE);}
-    if dimensions{p.text(egui::pos2(rect.center().x,rect.top()+2.0),egui::Align2::CENTER_TOP,format!("{:.0} × {:.0} mm",w,h),egui::FontId::proportional(10.0),egui::Color32::LIGHT_GRAY);}
-}
-fn draw_garment_placeholder(p:&egui::Painter,rect:egui::Rect) {
-    let w=rect.width()*0.62;let h=rect.height()*0.78;let l=rect.center().x-w*0.5;let t=rect.center().y-h*0.48;
-    let pts=[egui::pos2(l+w*0.28,t),egui::pos2(l+w*0.05,t+h*0.12),egui::pos2(l,t+h*0.34),egui::pos2(l+w*0.16,t+h*0.42),egui::pos2(l+w*0.23,t+h*0.29),egui::pos2(l+w*0.23,t+h),egui::pos2(l+w*0.77,t+h),egui::pos2(l+w*0.77,t+h*0.29),egui::pos2(l+w*0.84,t+h*0.42),egui::pos2(l+w,t+h*0.34),egui::pos2(l+w*0.95,t+h*0.12),egui::pos2(l+w*0.72,t),egui::pos2(rect.center().x+w*0.13,t+h*0.10),egui::pos2(rect.center().x,t+h*0.17),egui::pos2(rect.center().x-w*0.13,t+h*0.10)];
-    p.add(egui::Shape::convex_polygon(pts.to_vec(),egui::Color32::from_rgb(193,199,207),egui::Stroke::new(2.0,egui::Color32::from_rgb(105,116,129))));
+    if selected{for(i,v)in pts.iter().enumerate(){p.circle_filled(*v,4.0,egui::Color32::from_rgb(245,190,75));p.text(*v+egui::vec2(5.0,-5.0),egui::Align2::LEFT_BOTTOM,format!("{}",i+1),egui::FontId::proportional(9.0),egui::Color32::WHITE);}}
+    if labels{p.text(egui::pos2(r.center().x,r.bottom()-2.0),egui::Align2::CENTER_BOTTOM,&piece.name,egui::FontId::proportional(11.0),egui::Color32::WHITE);}
+    if dims{p.text(egui::pos2(r.center().x,r.top()+2.0),egui::Align2::CENTER_TOP,format!("{:.0} × {:.0} mm",w,h),egui::FontId::proportional(10.0),egui::Color32::LIGHT_GRAY);}
 }
