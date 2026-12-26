@@ -77,7 +77,7 @@ pub fn show(
             egui::ScrollArea::vertical().max_height((full.y-260.0).max(100.0)).show(ui,|ui|{
                 for (i,p) in template.pieces[*selected].outline.iter().enumerate(){
                     ui.horizontal(|ui|{
-                        ui.selectable_value(selected_vertex,i,Some(i)).on_hover_text("Pilih titik ini");
+                        ui.selectable_value(selected_vertex,Some(i),format!("P{}", i+1)).on_hover_text("Pilih titik ini");
                         let mut x=p.x;let mut y=p.y;
                         let mut changed=false;
                         ui.label("X");
@@ -118,8 +118,8 @@ pub fn show(
 }
 fn draw_grid(p:&egui::Painter,r:egui::Rect,z:f32){
     let step=(20.0*z).clamp(10.0,50.0);let c=egui::Color32::from_gray(53);let mut x=r.left();
-    while x<=r.right(){p.line_segment([egui::pos2(x,r.top()),egui::pos2(x,r.bottom())],egui::Stroke::new(0.5,c));x+=step;}
-    let mut y=r.top();while y<=r.bottom(){p.line_segment([egui::pos2(r.left(),y),egui::pos2(r.right(),y)],egui::Stroke::new(0.5,c));y+=step;}
+    while x<=r.right(){p.line_segment([egui::pos2(x,r.top()),egui::pos2(x,r.bottom())],egui::Stroke::new(0.5_f32,c));x+=step;}
+    let mut y=r.top();while y<=r.bottom(){p.line_segment([egui::pos2(r.left(),y),egui::pos2(r.right(),y)],egui::Stroke::new(0.5_f32,c));y+=step;}
 }
 fn draw_pieces(p:&egui::Painter,r:egui::Rect,pieces:&[PatternPiece],sel:usize,visible:&[bool;5],labels:bool,dims:bool){
     let slots=[
@@ -136,7 +136,7 @@ fn draw_piece(p:&egui::Painter,r:egui::Rect,piece:&PatternPiece,selected:bool,la
     let pts:Vec<egui::Pos2>=piece.outline.iter().map(|v|egui::pos2(o.x+(v.x-a.x)*s,o.y+(v.y-a.y)*s)).collect();
     let fill=if selected{egui::Color32::from_rgb(102,153,205)}else{egui::Color32::from_rgb(205,216,229)};
     let stroke=if selected{egui::Color32::from_rgb(150,195,245)}else{egui::Color32::from_rgb(125,145,166)};
-    p.add(egui::Shape::convex_polygon(pts.clone(),fill,egui::Stroke::new(1.8,stroke)));
+    p.add(egui::Shape::convex_polygon(pts.clone(),fill,egui::Stroke::new(1.8_f32,stroke)));
     if selected{for(i,v)in pts.iter().enumerate(){p.circle_filled(*v,4.0,egui::Color32::from_rgb(245,190,75));p.text(*v+egui::vec2(5.0,-5.0),egui::Align2::LEFT_BOTTOM,format!("{}",i+1),egui::FontId::proportional(9.0),egui::Color32::WHITE);}}
     if labels{p.text(egui::pos2(r.center().x,r.bottom()-2.0),egui::Align2::CENTER_BOTTOM,&piece.name,egui::FontId::proportional(11.0),egui::Color32::WHITE);}
     if dims{p.text(egui::pos2(r.center().x,r.top()+2.0),egui::Align2::CENTER_TOP,format!("{:.0} × {:.0} mm",w,h),egui::FontId::proportional(10.0),egui::Color32::LIGHT_GRAY);}
