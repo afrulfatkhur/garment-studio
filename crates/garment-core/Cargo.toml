@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.89"
 [dependencies]
 anyhow = "1.0.105"
+garment-pattern = { path = "../garment-pattern" }
 log = "0.4.35"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
