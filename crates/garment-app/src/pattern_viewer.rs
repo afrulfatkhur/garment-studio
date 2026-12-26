@@ -59,6 +59,14 @@ pub fn show(
         ui.allocate_ui_with_layout(egui::vec2(rw,full.y),egui::Layout::top_down(egui::Align::Min),|ui|{
             ui.heading("Inspector");
             ui.horizontal(|ui|{if ui.selectable_label(!*preview_3d,"2D").clicked(){*preview_3d=false;}if ui.selectable_label(*preview_3d,"3D").clicked(){*preview_3d=true;}});
+            ui.horizontal(|ui|{
+                if ui.add_enabled(!undo.is_empty(),egui::Button::new("↶ Undo")).on_hover_text("Batalkan perubahan terakhir").clicked(){
+                    if let Some(prev)=undo.pop(){redo.push(template.clone());*template=prev;*selected_vertex=None;}
+                }
+                if ui.add_enabled(!redo.is_empty(),egui::Button::new("↷ Redo")).on_hover_text("Ulangi perubahan yang dibatalkan").clicked(){
+                    if let Some(next)=redo.pop(){undo.push(template.clone());*template=next;*selected_vertex=None;}
+                }
+            });
             ui.separator();
             let piece=&template.pieces[*selected];
             ui.strong(&piece.name);ui.label(format!("ID: {}",piece.id));
@@ -69,11 +77,13 @@ pub fn show(
             egui::ScrollArea::vertical().max_height((full.y-260.0).max(100.0)).show(ui,|ui|{
                 for (i,p) in template.pieces[*selected].outline.iter().enumerate(){
                     ui.horizontal(|ui|{
-                        ui.selectable_value(selected_vertex,i,Some(i));
+                        ui.selectable_value(selected_vertex,i,Some(i)).on_hover_text("Pilih titik ini");
                         let mut x=p.x;let mut y=p.y;
                         let mut changed=false;
-                        changed|=ui.add(egui::DragValue::new(&mut x).speed(0.5).prefix("X ")).changed();
-                        changed|=ui.add(egui::DragValue::new(&mut y).speed(0.5).prefix("Y ")).changed();
+                        ui.label("X");
+                        changed|=ui.add_sized([68.0,22.0],egui::DragValue::new(&mut x).speed(0.5)).on_hover_text("Ubah koordinat horizontal dalam mm").changed();
+                        ui.label("Y");
+                        changed|=ui.add_sized([68.0,22.0],egui::DragValue::new(&mut y).speed(0.5)).on_hover_text("Ubah koordinat vertikal dalam mm").changed();
                         if changed{edits.push((i,x,y));}
                     });
                 }
