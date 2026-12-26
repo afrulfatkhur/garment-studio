@@ -2,6 +2,7 @@
 use anyhow::{Context as _, Result};
 use eframe::egui;
 use garment_core::{file_name_for, load, Autosaver, Pending, Recent, Recovery, Session};
+use crate::pattern_viewer;
 use rfd::FileDialog;
 use std::{
     collections::HashSet,
@@ -48,6 +49,7 @@ pub struct App {
     ask: Option<Ask>,
     message: String,
     quitting: bool,
+    selected_pattern_piece: usize,
 }
 
 fn dialog(name: &str) -> FileDialog {
@@ -76,6 +78,7 @@ impl App {
             ask: None,
             message: warning.unwrap_or_default(),
             quitting: false,
+            selected_pattern_piece: 0,
         })
     }
 
