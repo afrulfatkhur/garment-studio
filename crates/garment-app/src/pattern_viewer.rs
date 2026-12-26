@@ -7,6 +7,7 @@ pub fn show(
     selected_vertex: &mut Option<usize>, undo: &mut Vec<PatternTemplate>, redo: &mut Vec<PatternTemplate>,
     zoom: &mut f32, pan: &mut egui::Vec2, show_grid: &mut bool, show_labels: &mut bool,
     show_dimensions: &mut bool, visible: &mut [bool; 5], preview_3d: &mut bool,
+    dragging_vertex: &mut bool,
 ) {
     if template.pieces.is_empty() { ui.label("Template tidak memiliki komponen."); return; }
     *selected = (*selected).min(template.pieces.len()-1);
@@ -48,7 +49,30 @@ pub fn show(
                 if ui.button("Reset View").clicked(){*zoom=1.0;*pan=egui::Vec2::ZERO;}
             });
             let (rect,response)=ui.allocate_exact_size(egui::vec2(cw,(full.y-75.0).max(220.0)),egui::Sense::drag());
-            if response.dragged(){*pan+=response.drag_delta();}
+            if response.drag_started() {
+                *dragging_vertex = false;
+                if let Some(pointer) = response.interact_pointer_pos() {
+                    if let Some(index) = hit_test_vertex(pointer, rect, &template.pieces[*selected], *selected, *zoom, *pan) {
+                        *selected_vertex = Some(index);
+                        undo.push(template.clone());
+                        redo.clear();
+                        *dragging_vertex = true;
+                    }
+                }
+            }
+            if response.dragged() {
+                if *dragging_vertex {
+                    if let (Some(index), Some(pointer)) = (*selected_vertex, response.interact_pointer_pos()) {
+                        if let Some(point) = screen_to_piece(pointer, rect, &template.pieces[*selected], *selected, *zoom, *pan) {
+                            if let Some(vertex) = template.pieces[*selected].outline.get_mut(index) {
+                                vertex.x = point.x;
+                                vertex.y = point.y;
+                            }
+                        }
+                    }
+                } else { *pan += response.drag_delta(); }
+            }
+            if response.drag_stopped() { *dragging_vertex = false; }
             if response.hovered(){let d=ui.input(|i|i.smooth_scroll_delta.y);if d.abs()>0.0{*zoom=(*zoom+d*0.001).clamp(0.4,3.0);}}
             let painter=ui.painter_at(rect);painter.rect_filled(rect,5.0,egui::Color32::from_rgb(24,27,32));
             if *show_grid{draw_grid(&painter,rect,*zoom);}
@@ -115,6 +139,37 @@ pub fn show(
             if let Err(e)=template.validate(){ui.colored_label(egui::Color32::LIGHT_RED,format!("Pola tidak valid: {e}"));}
         });
     });
+}
+fn piece_slot(r: egui::Rect, index: usize) -> egui::Rect {
+    let slots=[
+        egui::Rect::from_min_max(egui::pos2(r.left()+r.width()*0.04,r.top()+r.height()*0.04),egui::pos2(r.left()+r.width()*0.48,r.top()+r.height()*0.60)),
+        egui::Rect::from_min_max(egui::pos2(r.left()+r.width()*0.52,r.top()+r.height()*0.04),egui::pos2(r.left()+r.width()*0.96,r.top()+r.height()*0.60)),
+        egui::Rect::from_min_max(egui::pos2(r.left()+r.width()*0.03,r.top()+r.height()*0.63),egui::pos2(r.left()+r.width()*0.27,r.bottom()-4.0)),
+        egui::Rect::from_min_max(egui::pos2(r.left()+r.width()*0.29,r.top()+r.height()*0.63),egui::pos2(r.left()+r.width()*0.53,r.bottom()-4.0)),
+        egui::Rect::from_min_max(egui::pos2(r.left()+r.width()*0.56,r.top()+r.height()*0.66),egui::pos2(r.right()-4.0,r.bottom()-4.0))];
+    slots[index.min(4)]
+}
+fn piece_transform(r: egui::Rect, piece: &PatternPiece) -> Option<(Point2, f32, egui::Pos2)> {
+    let (min,max)=piece.bounds()?;
+    let w=(max.x-min.x).max(1.0); let h=(max.y-min.y).max(1.0);
+    let scale=(r.width()/w).min(r.height()/h).max(0.001);
+    let size=egui::vec2(w*scale,h*scale);
+    Some((min,scale,r.center()-size*0.5))
+}
+fn hit_test_vertex(pointer: egui::Pos2, canvas: egui::Rect, piece: &PatternPiece, index: usize, zoom: f32, pan: egui::Vec2) -> Option<usize> {
+    let mut area=canvas.shrink(20.0); area.set_center(area.center()+pan); area.set_width(area.width()*zoom); area.set_height(area.height()*zoom);
+    let slot=piece_slot(area,index);
+    let (min,scale,origin)=piece_transform(slot,piece)?;
+    piece.outline.iter().enumerate().map(|(i,p)|{
+        let pos=egui::pos2(origin.x+(p.x-min.x)*scale,origin.y+(p.y-min.y)*scale);
+        (i,pos.distance(pointer))
+    }).filter(|(_,d)|*d<=13.0).min_by(|a,b|a.1.total_cmp(&b.1)).map(|(i,_)|i)
+}
+fn screen_to_piece(pointer: egui::Pos2, canvas: egui::Rect, piece: &PatternPiece, index: usize, zoom: f32, pan: egui::Vec2) -> Option<Point2> {
+    let mut area=canvas.shrink(20.0); area.set_center(area.center()+pan); area.set_width(area.width()*zoom); area.set_height(area.height()*zoom);
+    let slot=piece_slot(area,index);
+    let (min,scale,origin)=piece_transform(slot,piece)?;
+    Some(Point2{x:min.x+(pointer.x-origin.x)/scale,y:min.y+(pointer.y-origin.y)/scale})
 }
 fn draw_grid(p:&egui::Painter,r:egui::Rect,z:f32){
     let step=(20.0*z).clamp(10.0,50.0);let c=egui::Color32::from_gray(53);let mut x=r.left();
