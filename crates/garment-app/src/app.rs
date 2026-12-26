@@ -250,78 +250,113 @@ impl App {
     fn toolbar(&self, ui: &mut egui::Ui) -> Option<Action> {
         let mut action = None;
         ui.horizontal(|ui| {
-            let mut button = |ui: &mut egui::Ui, label: &str, a: Action| {
-                if ui.button(label).clicked() {
-                    action = Some(a);
-                }
-            };
-            button(ui, "Baru", Action::Switch(Next::New));
-            button(ui, "Buka", Action::Browse);
-            let Some(s) = &self.session else { return };
-            button(ui, "Simpan", Action::Save);
-            button(ui, "Simpan sebagai", Action::SaveAs);
-            button(ui, "Duplikat", Action::Duplicate);
-            if s.path().is_some() {
-                button(ui, "Hapus", Action::Ask(Ask::Delete));
+            ui.label(egui::RichText::new("GARMENT STUDIO").strong().size(12.0));
+            ui.separator();
+            if ui.button("＋ New project").clicked() {
+                action = Some(Action::Switch(Next::New));
             }
-            button(ui, "Tutup", Action::Switch(Next::Home));
+            if ui.button("Open").clicked() {
+                action = Some(Action::Browse);
+            }
+            if let Some(session) = &self.session {
+                ui.separator();
+                if ui.button("Save").clicked() { action = Some(Action::Save); }
+                if ui.button("Save as").clicked() { action = Some(Action::SaveAs); }
+                if ui.button("Duplicate").clicked() { action = Some(Action::Duplicate); }
+                if session.path().is_some() && ui.button("Delete").clicked() {
+                    action = Some(Action::Ask(Ask::Delete));
+                }
+                if ui.button("Close project").clicked() {
+                    action = Some(Action::Switch(Next::Home));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let status = if session.is_dirty() { "Unsaved changes" } else { "Saved" };
+                    ui.label(egui::RichText::new(status).size(11.0).color(egui::Color32::GRAY));
+                });
+            }
         });
         action
     }
 
     fn dashboard(&self, ui: &mut egui::Ui) -> Option<Action> {
         let mut action = None;
-        if !self.pending.is_empty() {
-            ui.heading("Pekerjaan yang belum disimpan");
-        }
-        for p in &self.pending {
-            ui.horizontal(|ui| {
-                match &p.project {
-                    Some(project) => {
-                        ui.label(if project.name.trim().is_empty() {
-                            "(tanpa nama)"
-                        } else {
-                            &project.name
-                        });
-                        if ui.button("Pulihkan").clicked() {
-                            action = Some(Action::Restore(p.clone()));
-                        }
-                    }
-                    None => {
-                        ui.label("Recovery rusak dan tidak bisa dibaca")
-                            .on_hover_text(p.base.display().to_string());
-                    }
-                }
-                if ui.button("Abaikan").clicked() {
-                    action = Some(Action::Ignore(p.clone()));
-                }
-                if ui.button("Hapus Recovery").clicked() {
-                    action = Some(Action::Ask(Ask::Discard(p.clone())));
+        ui.add_space(28.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new("GARMENT DESIGN WORKSPACE").size(11.0).strong().color(egui::Color32::from_rgb(92, 125, 164)));
+                ui.add_space(6.0);
+                ui.heading(egui::RichText::new("Create your next garment.").size(30.0).strong());
+                ui.label(egui::RichText::new("Pattern making, artwork preparation and 3D presentation in one workspace.").color(egui::Color32::GRAY));
+            });
+        });
+        ui.add_space(24.0);
+        ui.horizontal(|ui| {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_size(egui::vec2(230.0, 112.0));
+                ui.label(egui::RichText::new("START").size(10.0).strong().color(egui::Color32::GRAY));
+                ui.heading("New project");
+                ui.label("Start with a garment workspace.");
+                if ui.button("＋ Create project").clicked() {
+                    action = Some(Action::Switch(Next::New));
                 }
             });
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_min_size(egui::vec2(230.0, 112.0));
+                ui.label(egui::RichText::new("CONTINUE").size(10.0).strong().color(egui::Color32::GRAY));
+                ui.heading("Open project");
+                ui.label("Continue a saved .gstudio file.");
+                if ui.button("Browse files").clicked() {
+                    action = Some(Action::Browse);
+                }
+            });
+        });
+        ui.add_space(24.0);
+        if !self.pending.is_empty() {
+            ui.heading("Recovery");
+            ui.label(egui::RichText::new("Unsaved work from a previous session.").size(11.0).color(egui::Color32::GRAY));
+            for pending in &self.pending {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let name = pending.project.as_ref().map_or("Unreadable recovery", |p| {
+                            if p.name.trim().is_empty() { "(untitled project)" } else { &p.name }
+                        });
+                        ui.label(name);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Delete recovery").clicked() { action = Some(Action::Ask(Ask::Discard(pending.clone()))); }
+                            if ui.button("Ignore").clicked() { action = Some(Action::Ignore(pending.clone())); }
+                            if pending.project.is_some() && ui.button("Restore").clicked() { action = Some(Action::Restore(pending.clone())); }
+                        });
+                    });
+                });
+            }
+            ui.add_space(18.0);
         }
-        ui.heading("Project terbaru");
-        let list = self.recent.list().unwrap_or_else(|e| {
-            ui.label(format!("Daftar tidak bisa dibaca: {e}"));
+        ui.heading("Recent projects");
+        ui.label(egui::RichText::new("Your latest work appears here.").size(11.0).color(egui::Color32::GRAY));
+        let list = self.recent.list().unwrap_or_else(|error| {
+            ui.label(format!("Recent list unavailable: {error}"));
             Vec::new()
         });
         if list.is_empty() {
-            ui.label("Belum ada project. Pilih Baru atau Buka.");
+            ui.add_space(8.0);
+            ui.label("No recent projects yet. Create a new project or open an existing one.");
         }
         for (path, name) in list {
-            ui.horizontal(|ui| {
-                if !path.exists() {
-                    ui.label(format!("{name} (file tidak ditemukan)"));
-                    if ui.button("Hapus dari daftar").clicked() {
-                        action = Some(Action::Forget(path.clone()));
-                    }
-                } else if ui
-                    .button(&name)
-                    .on_hover_text(path.display().to_string())
-                    .clicked()
-                {
-                    action = Some(Action::Switch(Next::Open(path.clone())));
-                }
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(&name).strong());
+                        ui.label(egui::RichText::new(path.display().to_string()).size(10.0).color(egui::Color32::GRAY));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !path.exists() {
+                            ui.label("File not found");
+                            if ui.button("Remove").clicked() { action = Some(Action::Forget(path.clone())); }
+                        } else if ui.button("Open project").clicked() {
+                            action = Some(Action::Switch(Next::Open(path.clone())));
+                        }
+                    });
+                });
             });
         }
         action
