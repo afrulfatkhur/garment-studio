@@ -50,7 +50,6 @@ pub struct App {
     message: String,
     quitting: bool,
     selected_pattern_piece: usize,
-    selected_pattern_piece: usize,
 }
 
 fn dialog(name: &str) -> FileDialog {
@@ -79,7 +78,6 @@ impl App {
             ask: None,
             message: warning.unwrap_or_default(),
             quitting: false,
-            selected_pattern_piece: 0,
             selected_pattern_piece: 0,
         })
     }
