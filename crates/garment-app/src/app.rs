@@ -50,6 +50,9 @@ pub struct App {
     message: String,
     quitting: bool,
     selected_pattern_piece: usize,
+    pattern_zoom: f32,
+    pattern_pan: egui::Vec2,
+    pattern_grid: bool,
 }
 
 fn dialog(name: &str) -> FileDialog {
@@ -79,6 +82,9 @@ impl App {
             message: warning.unwrap_or_default(),
             quitting: false,
             selected_pattern_piece: 0,
+            pattern_zoom: 1.0,
+            pattern_pan: egui::Vec2::ZERO,
+            pattern_grid: true,
         })
     }
 
@@ -398,7 +404,7 @@ impl eframe::App for App {
                     "Tersimpan"
                 });
                 ui.separator();
-                pattern_viewer::show(ui, &mut self.selected_pattern_piece);
+                pattern_viewer::show(ui, &mut self.selected_pattern_piece, &mut self.pattern_zoom, &mut self.pattern_pan, &mut self.pattern_grid);
             }
             None => action = self.dashboard(ui).or(action.take()),
         });
