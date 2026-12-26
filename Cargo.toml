@@ -1,3 +1,3 @@
 [workspace]
 resolver = "2"
-members = ["crates/garment-core", "crates/garment-app"]
+members = ["crates/garment-core", "crates/garment-app", "crates/garment-pattern"]
