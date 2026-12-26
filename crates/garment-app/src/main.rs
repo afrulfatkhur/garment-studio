@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Titik masuk: folder data, logging, satu instance, lalu jendela.
-mod app;\nmod pattern_viewer;
+mod app;
+mod pattern_viewer;
 mod logging;
 
 use anyhow::{Context as _, Result};
