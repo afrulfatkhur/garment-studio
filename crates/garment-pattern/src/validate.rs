@@ -35,6 +35,13 @@ fn piece_errors(piece: &Piece, out: &mut Vec<String>) {
     if (0..piece.outline.len()).any(|i| geometry::length(&piece.edge_line(i)) < 1.0) {
         add("ada sisi lebih pendek dari 1 mm");
     }
+    if piece.outline.iter().enumerate().any(|(i, vertex)| {
+        piece.outline[..i]
+            .iter()
+            .any(|other| vertex.point.distance(other.point) < 0.01)
+    }) {
+        add("ada titik outline duplikat");
+    }
     let poly = piece.polygon();
     if geometry::self_intersects(&poly) {
         return add("outline saling memotong");

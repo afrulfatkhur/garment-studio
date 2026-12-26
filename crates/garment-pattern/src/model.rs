@@ -102,16 +102,19 @@ impl Piece {
 
     /// Sisipkan titik di tengah sisi ke-i tanpa mengubah bentuk.
     pub fn split_edge(&mut self, i: usize) {
+        self.split_edge_at(i, 0.5);
+    }
+
+    /// Sisipkan titik pada parameter kurva dan pecah kurva tanpa mengubah bentuk.
+    pub fn split_edge_at(&mut self, i: usize, t: f64) -> Option<usize> {
+        if i >= self.outline.len() || !t.is_finite() || !(0.0..1.0).contains(&t) {
+            return None;
+        }
         let p = self.control_points(i);
         let curved = self.outline[i].curve.is_some();
-        // de Casteljau pada t = 0,5.
-        let (a, b, c) = (
-            p[0].lerp(p[1], 0.5),
-            p[1].lerp(p[2], 0.5),
-            p[2].lerp(p[3], 0.5),
-        );
-        let (d, e) = (a.lerp(b, 0.5), b.lerp(c, 0.5));
-        let mid = d.lerp(e, 0.5);
+        let (a, b, c) = (p[0].lerp(p[1], t), p[1].lerp(p[2], t), p[2].lerp(p[3], t));
+        let (d, e) = (a.lerp(b, t), b.lerp(c, t));
+        let mid = d.lerp(e, t);
         let mut n = 2;
         let name = loop {
             let candidate = format!("{}_{n}", self.outline[i].edge);
@@ -122,11 +125,11 @@ impl Piece {
         };
         let old = self.outline[i].edge.clone();
         for notch in self.notches.iter_mut().filter(|x| x.edge == old) {
-            if notch.t > 0.5 {
+            if notch.t > t {
                 notch.edge = name.clone();
-                notch.t = notch.t * 2.0 - 1.0;
+                notch.t = (notch.t - t) / (1.0 - t);
             } else {
-                notch.t *= 2.0;
+                notch.t /= t;
             }
         }
         self.outline[i].curve = curved.then_some([a, d]);
@@ -138,11 +141,12 @@ impl Piece {
                 edge: name,
             },
         );
+        Some(i + 1)
     }
 
     /// Hapus titik ke-i. Sisi sebelumnya menjadi lurus.
     pub fn remove_vertex(&mut self, i: usize) {
-        if self.outline.len() <= 3 {
+        if self.outline.len() <= 3 || i >= self.outline.len() {
             return;
         }
         let n = self.outline.len();
@@ -152,6 +156,67 @@ impl Piece {
         self.outline[prev].curve = None;
         let kept = self.outline[prev].edge.clone();
         self.notches.retain(|x| x.edge != gone && x.edge != kept);
+    }
+
+    pub fn translate(&mut self, by: Point) {
+        let shift = |p: &mut Point| {
+            p.x += by.x;
+            p.y += by.y;
+        };
+        for vertex in &mut self.outline {
+            shift(&mut vertex.point);
+            if let Some(curve) = &mut vertex.curve {
+                shift(&mut curve[0]);
+                shift(&mut curve[1]);
+            }
+        }
+        for line in &mut self.internal_lines {
+            for point in line {
+                shift(point);
+            }
+        }
+        if let Some(grainline) = &mut self.grainline {
+            shift(&mut grainline[0]);
+            shift(&mut grainline[1]);
+        }
+    }
+
+    pub fn mirror_horizontal(&mut self) {
+        let (lo, hi) = self.bounds();
+        let axis = (lo.x + hi.x) / 2.0;
+        self.transform_points(|p| pt(2.0 * axis - p.x, p.y));
+    }
+
+    pub fn mirror_vertical(&mut self) {
+        let (lo, hi) = self.bounds();
+        let axis = (lo.y + hi.y) / 2.0;
+        self.transform_points(|p| pt(p.x, 2.0 * axis - p.y));
+    }
+
+    pub fn rotate_clockwise(&mut self) {
+        let (lo, hi) = self.bounds();
+        let center = pt((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0);
+        self.transform_points(|p| pt(center.x - (p.y - center.y), center.y + (p.x - center.x)));
+    }
+
+    fn transform_points(&mut self, transform: impl Fn(Point) -> Point) {
+        let map = |p: &mut Point| *p = transform(*p);
+        for vertex in &mut self.outline {
+            map(&mut vertex.point);
+            if let Some(curve) = &mut vertex.curve {
+                map(&mut curve[0]);
+                map(&mut curve[1]);
+            }
+        }
+        for line in &mut self.internal_lines {
+            for point in line {
+                map(point);
+            }
+        }
+        if let Some(grainline) = &mut self.grainline {
+            map(&mut grainline[0]);
+            map(&mut grainline[1]);
+        }
     }
 
     pub fn rectangle(id: String, name: &str, w: f64, h: f64) -> Self {

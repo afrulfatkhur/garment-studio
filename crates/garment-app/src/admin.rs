@@ -3,6 +3,7 @@ use crate::canvas::{Canvas, BLUE, HIT};
 use anyhow::Result;
 use eframe::egui::{self, Color32, Stroke};
 use garment_pattern::{geometry, validate, Entry, Library, Notch, Piece, Point, Status, Template};
+use std::collections::HashSet;
 
 struct Draft {
     saved: Template,
@@ -24,8 +25,13 @@ pub struct Admin {
     /// Versi terbit/nonaktif yang dipilih di daftar.
     picked: Option<Entry>,
     piece: usize,
+    piece_selected: bool,
     vertex: usize,
+    selected_vertices: HashSet<usize>,
     drag: Option<Handle>,
+    drag_start: Option<Point>,
+    drag_vertices: Vec<(usize, Point)>,
+    snap_grid: bool,
     gesture: bool,
     canvas: Canvas,
     new_name: String,
@@ -52,7 +58,6 @@ fn move_vertex(piece: &mut Piece, i: usize, to: Point) {
         p.x += to.x - from.x;
         p.y += to.y - from.y;
     };
-    // Pegangan kurva di kedua sisi ikut bergerak bersama titiknya.
     if let Some(c) = &mut piece.outline[i].curve {
         shift(&mut c[0]);
     }
@@ -60,6 +65,33 @@ fn move_vertex(piece: &mut Piece, i: usize, to: Point) {
         shift(&mut c[1]);
     }
     piece.outline[i].point = to;
+}
+
+fn closest_edge(
+    piece: &Piece,
+    frame: &crate::canvas::Frame,
+    shift: Point,
+    at: egui::Pos2,
+) -> Option<(usize, f64, f32)> {
+    (0..piece.outline.len())
+        .flat_map(|i| {
+            let line = piece.edge_line(i);
+            line.windows(2).enumerate().map(move |(segment, points)| {
+                let a = frame.screen(crate::canvas::shifted(points[0], shift));
+                let b = frame.screen(crate::canvas::shifted(points[1], shift));
+                let delta = b - a;
+                let length = delta.length_sq();
+                let along = if length > 0.0 {
+                    ((at - a).dot(delta) / length).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let distance = a.distance(a + delta * along);
+                let t = (segment as f64 + f64::from(along)) / (line.len() - 1) as f64;
+                (i, t, distance)
+            })
+        })
+        .min_by(|a, b| a.2.total_cmp(&b.2))
 }
 
 impl Admin {
@@ -81,7 +113,9 @@ impl Admin {
         });
         self.picked = None;
         self.piece = 0;
+        self.piece_selected = true;
         self.vertex = 0;
+        self.selected_vertices.clear();
         self.canvas.fit();
     }
 
@@ -98,6 +132,8 @@ impl Admin {
                     self.draft = None;
                     self.picked = Some(entry);
                     self.piece = 0;
+                    self.piece_selected = false;
+                    self.selected_vertices.clear();
                     self.canvas.fit();
                 }
             }
@@ -292,37 +328,90 @@ impl Admin {
             egui::TextEdit::singleline(&mut d.work.size),
         );
         ui.separator();
+        ui.strong("Komponen");
         for (i, p) in d.work.pieces.iter().enumerate() {
-            if ui.selectable_label(self.piece == i, &p.name).clicked() {
+            if ui
+                .selectable_label(self.piece_selected && self.piece == i, &p.name)
+                .clicked()
+            {
                 self.piece = i;
+                self.piece_selected = true;
                 self.vertex = 0;
+                self.selected_vertices.clear();
                 self.canvas.fit();
             }
         }
         ui.horizontal(|ui| {
-            if ui.button("+ Komponen").clicked() {
+            if ui
+                .add_enabled(d.work.pieces.len() < 64, egui::Button::new("+ Baru"))
+                .clicked()
+            {
                 let n = (1..)
                     .find(|n| d.work.pieces.iter().all(|p| p.id != format!("piece-{n}")))
                     .unwrap_or(1);
-                let piece =
-                    Piece::rectangle(format!("piece-{n}"), &format!("Komponen {n}"), 200.0, 200.0);
-                d.work.pieces.push(piece);
+                d.work.pieces.push(Piece::rectangle(
+                    format!("piece-{n}"),
+                    &format!("Komponen {n}"),
+                    200.0,
+                    200.0,
+                ));
                 self.piece = d.work.pieces.len() - 1;
+                self.piece_selected = true;
                 self.vertex = 0;
+                self.selected_vertices.clear();
                 self.canvas.fit();
             }
             if ui
-                .add_enabled(d.work.pieces.len() > 1, egui::Button::new("Hapus komponen"))
+                .add_enabled(d.work.pieces.len() > 1, egui::Button::new("Duplikat"))
+                .clicked()
+            {
+                let mut copy = d.work.pieces[self.piece.min(d.work.pieces.len() - 1)].clone();
+                let n = (1..)
+                    .find(|n| d.work.pieces.iter().all(|p| p.id != format!("piece-{n}")))
+                    .unwrap_or(1);
+                copy.id = format!("piece-{n}");
+                copy.name = format!("{} salinan", copy.name);
+                d.work.pieces.push(copy);
+                self.piece = d.work.pieces.len() - 1;
+                self.piece_selected = true;
+                self.vertex = 0;
+                self.selected_vertices.clear();
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(self.piece > 0, egui::Button::new("Naik"))
+                .clicked()
+            {
+                d.work.pieces.swap(self.piece, self.piece - 1);
+                self.piece -= 1;
+            }
+            if ui
+                .add_enabled(
+                    self.piece + 1 < d.work.pieces.len(),
+                    egui::Button::new("Turun"),
+                )
+                .clicked()
+            {
+                d.work.pieces.swap(self.piece, self.piece + 1);
+                self.piece += 1;
+            }
+            if ui
+                .add_enabled(d.work.pieces.len() > 1, egui::Button::new("Hapus"))
                 .clicked()
             {
                 d.work
                     .pieces
                     .remove(self.piece.min(d.work.pieces.len() - 1));
-                self.piece = 0;
-                self.vertex = 0;
+                self.piece = self.piece.min(d.work.pieces.len() - 1);
+                self.selected_vertices.clear();
             }
         });
         self.piece = self.piece.min(d.work.pieces.len().saturating_sub(1));
+        if !self.piece_selected {
+            ui.label("Pilih komponen pada kanvas atau daftar.");
+            return command;
+        }
         let piece = d.work.pieces.get_mut(self.piece)?;
         ui.separator();
         ui.text_edit_singleline(&mut piece.name);
@@ -334,6 +423,33 @@ impl Admin {
             ui.label("Bahan");
             ui.text_edit_singleline(&mut piece.material);
         });
+        ui.horizontal(|ui| {
+            if ui.button("Putar 90°").clicked() {
+                piece.rotate_clockwise();
+            }
+            if ui.button("Cermin kiri/kanan").clicked() {
+                piece.mirror_horizontal();
+            }
+            if ui.button("Cermin atas/bawah").clicked() {
+                piece.mirror_vertical();
+            }
+        });
+        ui.horizontal(|ui| {
+            if piece.grainline.is_none() && ui.button("+ Grainline").clicked() {
+                let (lo, hi) = piece.bounds();
+                let x = (lo.x + hi.x) / 2.0;
+                piece.grainline =
+                    Some([geometry::pt(x, lo.y + 10.0), geometry::pt(x, hi.y - 10.0)]);
+            }
+            if ui.button("+ Garis konstruksi").clicked() {
+                let (lo, hi) = piece.bounds();
+                let y = (lo.y + hi.y) / 2.0;
+                piece
+                    .internal_lines
+                    .push(vec![geometry::pt(lo.x, y), geometry::pt(hi.x, y)]);
+            }
+        });
+        ui.checkbox(&mut self.snap_grid, "Snap titik 1 mm");
         self.vertex = self.vertex.min(piece.outline.len().saturating_sub(1));
         let i = self.vertex;
         let old = piece.outline.get(i)?.edge.clone();
@@ -363,12 +479,32 @@ impl Admin {
         ui.horizontal(|ui| {
             if ui.button("Tambah titik").clicked() {
                 piece.split_edge(i);
+                self.vertex = i + 1;
+                self.selected_vertices.clear();
+                self.selected_vertices.insert(i + 1);
             }
             if ui
-                .add_enabled(piece.outline.len() > 3, egui::Button::new("Hapus titik"))
+                .add_enabled(
+                    piece.outline.len() > 3,
+                    egui::Button::new("Hapus titik terpilih"),
+                )
                 .clicked()
             {
-                piece.remove_vertex(i);
+                let mut remove: Vec<usize> = if self.selected_vertices.is_empty() {
+                    vec![i]
+                } else {
+                    self.selected_vertices.iter().copied().collect()
+                };
+                remove.sort_unstable_by(|a, b| b.cmp(a));
+                for index in remove {
+                    if piece.outline.len() <= 3 {
+                        break;
+                    }
+                    piece.remove_vertex(index);
+                }
+                self.vertex = self.vertex.min(piece.outline.len() - 1);
+                self.selected_vertices.clear();
+                self.selected_vertices.insert(self.vertex);
             }
         });
         if let Some(v) = piece.outline.get(i) {
@@ -399,107 +535,232 @@ impl Admin {
                     piece.notches.retain(|n| n.edge != edge);
                 }
             });
+            if let Some(length) = piece.edge_length(&edge) {
+                ui.label(format!("Panjang sisi: {:.2} cm", length / 10.0));
+            }
         }
         command
     }
 
     fn editor(&mut self, ui: &mut egui::Ui) {
-        let zero = geometry::pt(0.0, 0.0);
-        if let Some(p) = &self.picked {
-            let items: Vec<_> = p
-                .template
-                .pieces
-                .iter()
-                .zip(crate::canvas::layout(&p.template.pieces))
-                .collect();
+        if let Some(picked) = self.picked.as_ref().map(|entry| &entry.template) {
+            let shifts = crate::canvas::layout(&picked.pieces);
+            let items: Vec<_> = picked.pieces.iter().zip(shifts).collect();
             self.canvas.show(ui, &items, None, &[]);
             return;
         }
         let Some(d) = &mut self.draft else { return };
-        let Some(piece) = d.work.pieces.get_mut(self.piece) else {
-            return;
-        };
-        let mut handles = Vec::new();
-        for (i, v) in piece.outline.iter().enumerate() {
-            if let Some([a, b]) = v.curve {
-                handles.push((Handle::Control(i, 0), a));
-                handles.push((Handle::Control(i, 1), b));
+        ui.horizontal(|ui| {
+            if ui.button("Fit kanvas").clicked() {
+                self.canvas.fit();
             }
+            ui.checkbox(&mut self.canvas.grid, "Grid");
+            ui.checkbox(&mut self.canvas.dimensions, "Dimensi cm");
+        });
+        if d.work.pieces.is_empty() {
+            return;
         }
-        if let Some(grain) = piece.grainline {
+        self.piece = self.piece.min(d.work.pieces.len() - 1);
+        let shifts = crate::canvas::layout(&d.work.pieces);
+        let items: Vec<_> = d.work.pieces.iter().zip(shifts.iter().copied()).collect();
+        let selected_shift = shifts[self.piece];
+        let mut handles = Vec::new();
+        if self.piece_selected {
+            let piece = &d.work.pieces[self.piece];
+            for (i, vertex) in piece.outline.iter().enumerate() {
+                if let Some([a, b]) = vertex.curve {
+                    handles.push((Handle::Control(i, 0), a));
+                    handles.push((Handle::Control(i, 1), b));
+                }
+            }
+            if let Some(grain) = piece.grainline {
+                handles.extend(
+                    grain
+                        .iter()
+                        .enumerate()
+                        .map(|(k, p)| (Handle::Grain(k), *p)),
+                );
+            }
             handles.extend(
-                grain
+                piece
+                    .outline
                     .iter()
                     .enumerate()
-                    .map(|(k, p)| (Handle::Grain(k), *p)),
+                    .map(|(i, v)| (Handle::Vertex(i), v.point)),
             );
         }
-        handles.extend(
-            piece
-                .outline
-                .iter()
-                .enumerate()
-                .map(|(i, v)| (Handle::Vertex(i), v.point)),
+        let display_handles: Vec<Point> = handles
+            .iter()
+            .map(|(_, point)| crate::canvas::shifted(*point, selected_shift))
+            .collect();
+        let frame = self.canvas.show(
+            ui,
+            &items,
+            self.piece_selected.then_some(self.piece),
+            &display_handles,
         );
-        let points: Vec<Point> = handles.iter().map(|(_, p)| *p).collect();
-        let frame = self.canvas.show(ui, &[(piece, zero)], None, &points);
+        drop(items);
 
-        for (i, v) in piece.outline.iter().enumerate() {
-            if let Some([a, b]) = v.curve {
+        let pointer = frame.response.interact_pointer_pos();
+        let origin = ui.input(|i| i.pointer.press_origin());
+        let click_at = origin.or(pointer);
+        let piece_under_pointer = click_at.and_then(|at| {
+            let world = frame.world(at);
+            d.work.pieces.iter().enumerate().find_map(|(index, other)| {
+                let shift = shifts[index];
+                let local = geometry::pt(world.x - shift.x, world.y - shift.y);
+                geometry::contains(&other.polygon(), local).then_some(index)
+            })
+        });
+        let piece = &mut d.work.pieces[self.piece];
+        let screen = |point| frame.screen(crate::canvas::shifted(point, selected_shift));
+        for (i, vertex) in piece.outline.iter().enumerate() {
+            if let Some([a, b]) = vertex.curve {
                 let end = piece.outline[(i + 1) % piece.outline.len()].point;
-                for (c, from) in [(a, v.point), (b, end)] {
-                    let line = [frame.screen(from), frame.screen(c)];
-                    frame.painter.line_segment(line, Stroke::new(1.0_f32, BLUE));
+                for (control, from) in [(a, vertex.point), (b, end)] {
+                    frame
+                        .painter
+                        .line_segment([screen(from), screen(control)], Stroke::new(1.0_f32, BLUE));
                 }
             }
         }
-        for &(h, p) in &handles {
-            let color = match h {
-                Handle::Vertex(i) if i == self.vertex => BLUE,
+        for &(handle, point) in &handles {
+            let color = match handle {
+                Handle::Vertex(i) if self.selected_vertices.contains(&i) => BLUE,
                 Handle::Vertex(_) => Color32::from_rgb(45, 48, 54),
                 _ => Color32::from_rgb(150, 170, 200),
             };
-            frame.painter.circle_filled(frame.screen(p), 5.0, color);
+            frame.painter.circle_filled(screen(point), 5.0, color);
         }
 
-        let pointer = frame.response.interact_pointer_pos();
-        // Titik tekan awal, bukan posisi setelah ambang seret.
-        let origin = ui.input(|i| i.pointer.press_origin());
         let hit = |at: egui::Pos2| {
             handles
                 .iter()
                 .rev()
-                .find(|(_, p)| frame.screen(*p).distance(at) <= HIT)
+                .find(|(_, point)| screen(*point).distance(at) <= HIT)
                 .map(|(h, _)| *h)
         };
         if frame.response.drag_started() {
             self.drag = origin.and_then(hit);
+            self.drag_start = origin.map(|at| {
+                let world = frame.world(at);
+                geometry::pt(world.x - selected_shift.x, world.y - selected_shift.y)
+            });
         }
         if frame.response.drag_started() || frame.response.clicked() {
-            if let Some(Handle::Vertex(i)) = origin.or(pointer).and_then(hit) {
-                self.vertex = i;
+            if let Some(at) = origin.or(pointer) {
+                if let Some(Handle::Vertex(i)) = hit(at) {
+                    let shift = ui.input(|input| input.modifiers.shift);
+                    if shift {
+                        if !self.selected_vertices.insert(i) {
+                            self.selected_vertices.remove(&i);
+                        }
+                    } else if !self.selected_vertices.contains(&i) {
+                        self.selected_vertices.clear();
+                        self.selected_vertices.insert(i);
+                    }
+                    self.vertex = i;
+                    self.piece_selected = true;
+                    if frame.response.drag_started() {
+                        self.drag_vertices = self
+                            .selected_vertices
+                            .iter()
+                            .map(|&index| (index, piece.outline[index].point))
+                            .collect();
+                    }
+                } else if hit(at).is_none() {
+                    if let Some((index, t, distance)) =
+                        closest_edge(piece, &frame, selected_shift, at)
+                    {
+                        if self.piece_selected && distance <= HIT && (0.02..0.98).contains(&t) {
+                            if let Some(inserted) = piece.split_edge_at(index, t) {
+                                self.vertex = inserted;
+                                self.selected_vertices.clear();
+                                self.selected_vertices.insert(inserted);
+                            }
+                        } else {
+                            if let Some(index) = piece_under_pointer {
+                                self.piece = index;
+                                self.piece_selected = true;
+                                self.vertex = 0;
+                                self.selected_vertices.clear();
+                            } else {
+                                self.piece_selected = false;
+                                self.selected_vertices.clear();
+                            }
+                        }
+                    } else {
+                        self.piece_selected = false;
+                        self.selected_vertices.clear();
+                    }
+                }
             }
         }
-        if let (Some(handle), Some(at), true) = (self.drag, pointer, frame.response.dragged()) {
-            // Snap 1 mm.
-            let w = frame.world(at);
-            let w = geometry::pt(w.x.round(), w.y.round());
+        if let (Some(handle), Some(at), Some(start), true) = (
+            self.drag,
+            pointer,
+            self.drag_start,
+            frame.response.dragged(),
+        ) {
+            let world = frame.world(at);
+            let mut local = geometry::pt(world.x - selected_shift.x, world.y - selected_shift.y);
             match handle {
-                Handle::Vertex(i) => move_vertex(piece, i, w),
-                Handle::Control(i, k) => {
-                    if let Some(c) = &mut piece.outline[i].curve {
-                        c[k] = w;
+                Handle::Vertex(active) => {
+                    let initial = self
+                        .drag_vertices
+                        .iter()
+                        .find(|(index, _)| *index == active)
+                        .map(|(_, point)| *point)
+                        .unwrap_or(piece.outline[active].point);
+                    let mut delta = geometry::pt(local.x - start.x, local.y - start.y);
+                    if self.snap_grid {
+                        let target = geometry::pt(
+                            (initial.x + delta.x).round(),
+                            (initial.y + delta.y).round(),
+                        );
+                        delta = geometry::pt(target.x - initial.x, target.y - initial.y);
+                    }
+                    for &(index, point) in &self.drag_vertices {
+                        move_vertex(
+                            piece,
+                            index,
+                            geometry::pt(point.x + delta.x, point.y + delta.y),
+                        );
                     }
                 }
-                Handle::Grain(k) => {
-                    if let Some(g) = &mut piece.grainline {
-                        g[k] = w;
+                Handle::Control(index, control) => {
+                    if self.snap_grid {
+                        local = geometry::pt(local.x.round(), local.y.round());
+                    }
+                    if let Some(curve) = &mut piece.outline[index].curve {
+                        curve[control] = local;
+                    }
+                }
+                Handle::Grain(end) => {
+                    if self.snap_grid {
+                        local = geometry::pt(local.x.round(), local.y.round());
+                    }
+                    if let Some(grainline) = &mut piece.grainline {
+                        grainline[end] = local;
                     }
                 }
             }
+        }
+        if let Some(at) = pointer {
+            let world = frame.world(at);
+            let local = geometry::pt(world.x - selected_shift.x, world.y - selected_shift.y);
+            frame.painter.text(
+                frame.response.rect.left_top() + egui::vec2(12.0, 12.0),
+                egui::Align2::LEFT_TOP,
+                format!("X {:.1} mm   Y {:.1} mm", local.x, local.y),
+                egui::FontId::proportional(12.0),
+                Color32::DARK_GRAY,
+            );
         }
         if frame.response.drag_stopped() {
             self.drag = None;
+            self.drag_start = None;
+            self.drag_vertices.clear();
         }
     }
 }

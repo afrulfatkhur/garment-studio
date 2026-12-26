@@ -88,6 +88,68 @@ fn split_keeps_shape_and_remove_keeps_minimum() {
 }
 
 #[test]
+fn splitting_curves_preserves_shape_and_notch_position() {
+    let mut piece = Piece::rectangle("piece".into(), "Kurva", 100.0, 80.0);
+    piece.outline[0].curve = Some([p(20.0, -30.0), p(80.0, -20.0)]);
+    piece.notches.push(garment_pattern::Notch {
+        edge: piece.outline[0].edge.clone(),
+        t: 0.75,
+    });
+    let original = piece.control_points(0);
+    let notch_before = piece.notch_point(&piece.notches[0]).unwrap();
+    assert_eq!(piece.split_edge_at(0, 0.3), Some(1));
+    assert!(piece.split_edge_at(0, 0.0).is_none());
+    assert!(piece.split_edge_at(0, 1.0).is_none());
+    for step in 0..=100 {
+        let t = step as f64 / 100.0;
+        let expected = geometry::cubic(original, t);
+        let actual = if t <= 0.3 {
+            geometry::cubic(piece.control_points(0), t / 0.3)
+        } else {
+            geometry::cubic(piece.control_points(1), (t - 0.3) / 0.7)
+        };
+        assert!(expected.distance(actual) < 1e-9);
+    }
+    assert!(
+        piece
+            .notch_point(&piece.notches[0])
+            .unwrap()
+            .distance(notch_before)
+            < 1e-9
+    );
+}
+
+#[test]
+fn piece_transforms_include_curves_and_technical_lines() {
+    let mut piece = Piece::rectangle("piece".into(), "Transform", 200.0, 100.0);
+    piece.outline[0].curve = Some([p(30.0, -10.0), p(70.0, -10.0)]);
+    piece.grainline = Some([p(100.0, 10.0), p(100.0, 90.0)]);
+    piece
+        .internal_lines
+        .push(vec![p(20.0, 50.0), p(180.0, 50.0)]);
+    piece.mirror_horizontal();
+    assert_eq!(piece.outline[0].point, p(200.0, 0.0));
+    assert_eq!(piece.grainline, Some([p(100.0, 10.0), p(100.0, 90.0)]));
+    assert_eq!(piece.internal_lines[0], [p(180.0, 50.0), p(20.0, 50.0)]);
+    let (before_lo, before_hi) = piece.bounds();
+    piece.rotate_clockwise();
+    let (lo, hi) = piece.bounds();
+    assert!((hi.x - lo.x - (before_hi.y - before_lo.y)).abs() < 1e-9);
+    assert!((hi.y - lo.y - (before_hi.x - before_lo.x)).abs() < 1e-9);
+    piece.translate(p(25.0, 35.0));
+    assert!(piece.outline.iter().all(|v| v.point.x >= 25.0));
+}
+
+#[test]
+fn validation_reports_duplicate_outline_anchors() {
+    let mut t = basic_tee_m();
+    t.pieces[0].outline[2].point = t.pieces[0].outline[0].point;
+    assert!(validate(&t)
+        .iter()
+        .any(|issue| issue.contains("titik outline duplikat")));
+}
+
+#[test]
 fn validation_rejects_broken_patterns() {
     let broken = |f: fn(&mut Template)| {
         let mut t = basic_tee_m();
