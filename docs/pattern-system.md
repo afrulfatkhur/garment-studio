@@ -1,16 +1,33 @@
 # Pattern System (Milestone 2)
 
-## First vertical slice
+## Model
+`Template { id, name, category, size, version, pieces }`. Komponen: `id, name, outline, seam_allowance,
+notches, internal_lines, grainline, material`. Tiap `Vertex { point, curve, edge }` memulai satu sisi;
+`curve` berisi dua titik kontrol Bezier kubik. Koordinat dalam milimeter, x ke kanan, y ke bawah.
 
-The garment-pattern crate is UI-independent and stores template geometry in millimetres. It introduces versioned PatternTemplate and PatternPiece models, outline validation, bounds and polygon area calculations, plus the initial Basic T-Shirt Size M catalog item.
+## Master dan versi
+Master disimpan di `patterns.db` dengan kunci (id, ukuran, versi). Versi terbit tidak pernah diubah;
+perubahan dibuat sebagai draf versi baru. Project menyimpan salinan pola di `pattern.json`.
 
-## Important limitation
+## Format `.gstudio`
+| Versi | Isi | Ditulis | Dibaca |
+|---|---|---|---|
+| 1 | tanpa pola | project tanpa pola | ya |
+| 2 | pola di `project.json` (skema lama) | tidak | ya, dikonversi tanpa mengubah koordinat |
+| 3 | pola di `pattern.json` | project berpola | ya |
 
-The included Basic T-Shirt M is a draft block/polygon for software integration only. It is not a production-ready sewing pattern: seam curves, seam allowance, neckline shaping, notches, grain lines, grading and fit validation are not yet implemented.
+Build lama tidak dapat membuka file versi 3.
 
-## Next implementation steps
+## Pemakaian
+- Templates → Select Template, atau New project (master T-Shirt terbit terbaru).
+- Kanvas: scroll untuk zoom, seret untuk pan, klik komponen untuk ukuran sisi.
+- Pattern Designer: jalankan `garment-app --admin`. Flag ini memisahkan tampilan, bukan pengamanan.
+  Pilih versi terbit → Buat versi baru → seret titik atau pegangan kurva → Simpan draf → Terbitkan.
 
-1. Render these outlines in an egui 2D pattern viewer with pan/zoom and piece selection.
-2. Add admin-only editing and immutable published template versions.
-3. Add project-level template references and migration before embedding pattern data in the .gstudio format.
-4. Add artwork placement in a separate editor layer.
+## Batasan
+- Basic T-Shirt M adalah pola dasar contoh, belum diverifikasi untuk produksi.
+- Baru tersedia T-Shirt ukuran M. Ukuran lain disalin lalu diedit manual (belum ada grading otomatis).
+- Belum ada: multi-seleksi, transformasi/penskalaan komponen, edit garis dalam, import PDF.
+- Garis kampuh adalah perkiraan offset; sudut tajam dibatasi.
+- Draf yang belum disimpan tidak diautosave.
+- Komponen yang disembunyikan tetap tersimpan.

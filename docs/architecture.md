@@ -1,7 +1,8 @@
 # Arsitektur Garment Studio
 
 ## Dependensi antar-crate
-`garment-app` → `garment-core`. Core tidak mengenal UI maupun renderer.
+`garment-app` → `garment-core` → `garment-pattern`. Keduanya tidak mengenal UI maupun renderer.
+`garment-pattern` berisi geometri, model, validasi, konversi skema lama, dan library master.
 
 ## Modul
 | Modul | Tanggung jawab |

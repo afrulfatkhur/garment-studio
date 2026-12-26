@@ -1,9 +1,9 @@
 //! Tampilan dan interaksi. Aturan penyimpanan ada di `garment_core::Session`.
+use crate::{admin::Admin, templates, viewer::Viewer};
 use anyhow::{Context as _, Result};
 use eframe::egui;
 use garment_core::{file_name_for, load, Autosaver, Pending, Recent, Recovery, Session};
-use crate::pattern_viewer;
-use garment_pattern::{basic_tshirt_m, PatternTemplate};
+use garment_pattern::{basic_tee_m, Library, Template};
 use rfd::FileDialog;
 use std::{
     collections::HashSet,
@@ -17,7 +17,10 @@ const AUTOSAVE: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 enum Next {
     Home,
+    Templates,
+    Designer,
     New,
+    FromTemplate(Box<Template>),
     Open(PathBuf),
     Quit,
 }
@@ -25,7 +28,8 @@ enum Next {
 enum Ask {
     Close(Next),
     Delete,
-    Discard(Pending),
+    Discard(Box<Pending>),
+    LeaveDesigner(Next),
 }
 
 enum Action {
@@ -40,7 +44,21 @@ enum Action {
     Forget(PathBuf),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Screen {
+    Home,
+    Templates,
+    Designer,
+}
+
 pub struct App {
+    library: Library,
+    screen: Screen,
+    viewer: Viewer,
+    /// Template yang sedang dilihat tanpa membuat project.
+    preview: Option<Template>,
+    /// `Some` hanya bila dijalankan dengan `--admin`.
+    admin: Option<Admin>,
     recent: Recent,
     autosave: Autosaver,
     /// Recovery yang diabaikan selama jendela ini terbuka. Filenya tidak disentuh.
@@ -50,19 +68,6 @@ pub struct App {
     ask: Option<Ask>,
     message: String,
     quitting: bool,
-    selected_pattern_piece: usize,
-    pattern_zoom: f32,
-    pattern_pan: egui::Vec2,
-    pattern_grid: bool,
-    pattern_labels: bool,
-    pattern_dimensions: bool,
-    pattern_visible: [bool; 5],
-    preview_3d: bool,
-    pattern_template: PatternTemplate,
-    selected_vertex: Option<usize>,
-    pattern_undo: Vec<PatternTemplate>,
-    pattern_redo: Vec<PatternTemplate>,
-    dragging_vertex: bool,
 }
 
 fn dialog(name: &str) -> FileDialog {
@@ -72,7 +77,7 @@ fn dialog(name: &str) -> FileDialog {
 }
 
 impl App {
-    pub fn new(data: &Path, ctx: egui::Context) -> Result<Self> {
+    pub fn new(data: &Path, ctx: egui::Context, admin: bool) -> Result<Self> {
         let folder = data.join("recovery");
         log::info!("Folder recovery: {}", folder.display());
         let recovery = Recovery::start(&folder).context("Folder recovery tidak bisa disiapkan")?;
@@ -82,28 +87,26 @@ impl App {
             log::info!("Recovery ditemukan: {}", p.base.display());
         }
         let autosave = Autosaver::start(recovery, AUTOSAVE, move || ctx.request_repaint())?;
+        let (library, library_warning) = Library::open_or_repair(&data.join("patterns.db"))?;
+        let message = [warning, library_warning]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
         Ok(Self {
+            library,
+            screen: Screen::Home,
+            viewer: Viewer::default(),
+            preview: None,
+            admin: admin.then(Admin::default),
             pending,
             recent,
             autosave,
             ignored: HashSet::new(),
             session: None,
             ask: None,
-            message: warning.unwrap_or_default(),
+            message,
             quitting: false,
-            selected_pattern_piece: 0,
-            pattern_zoom: 1.0,
-            pattern_pan: egui::Vec2::ZERO,
-            pattern_grid: true,
-            pattern_labels: true,
-            pattern_dimensions: true,
-            pattern_visible: [true; 5],
-            preview_3d: true,
-            pattern_template: basic_tshirt_m(),
-            selected_vertex: None,
-            pattern_undo: Vec::new(),
-            pattern_redo: Vec::new(),
-            dragging_vertex: false,
         })
     }
 
@@ -111,6 +114,30 @@ impl App {
         if let Err(e) = result {
             log::error!("{e:#}");
             self.message = format!("{e:#}");
+        }
+    }
+
+    /// Peringatkan bila versi pola project tidak ada atau berbeda di library.
+    /// Project tetap memakai salinannya sendiri dan tidak pernah diganti otomatis.
+    fn check_pattern(&mut self) {
+        let Some(project) = self.session.as_ref().map(Session::project) else {
+            return;
+        };
+        let Some(pattern) = &project.pattern else {
+            self.message = "Project ini belum memakai pola. Isinya tidak diubah.".into();
+            return;
+        };
+        let same = self
+            .library
+            .get(&pattern.key())
+            .is_ok_and(|e| e.is_some_and(|e| e.template == *pattern));
+        if !same {
+            let warning = format!(
+                "Pola {} {} v{} tidak ada di library atau berbeda; project memakai salinannya sendiri.",
+                pattern.name, pattern.size, pattern.version
+            );
+            log::warn!("{warning}");
+            self.message = format!("{} {warning}", self.message).trim().into();
         }
     }
 
@@ -166,25 +193,33 @@ impl App {
     fn go(&mut self, ctx: &egui::Context, next: Next) -> Result<()> {
         self.discard()?;
         self.message.clear();
+        self.preview = None;
+        self.viewer = Viewer::default();
+        if let Some(admin) = &mut self.admin {
+            admin.discard();
+        }
+        self.screen = match next {
+            Next::Templates => Screen::Templates,
+            Next::Designer => Screen::Designer,
+            _ => Screen::Home,
+        };
         match next {
-            Next::Home => {}
+            Next::Home | Next::Templates | Next::Designer => {}
             Next::New => {
-                self.session = Some(Session::create());
-                self.pattern_template = basic_tshirt_m();
-                self.selected_pattern_piece = 0;
-                self.selected_vertex = None;
-                self.pattern_undo.clear();
-                self.pattern_redo.clear();
-            },
+                // Project baru memakai master T-Shirt terbit terbaru.
+                let tee = self
+                    .library
+                    .published()?
+                    .into_iter()
+                    .find(|t| t.id == basic_tee_m().id);
+                self.session = Some(tee.map_or_else(Session::create, Session::from_template));
+            }
+            Next::FromTemplate(t) => self.session = Some(Session::from_template(*t)),
             Next::Open(path) => {
                 let s = Session::open(&path)?;
                 self.remember(&path, &s.project().name.clone());
-                self.pattern_template = s.project().pattern.clone().unwrap_or_else(basic_tshirt_m);
-                self.selected_pattern_piece = 0;
-                self.selected_vertex = None;
-                self.pattern_undo.clear();
-                self.pattern_redo.clear();
                 self.session = Some(s);
+                self.check_pattern();
             }
             Next::Quit => {
                 self.quitting = true;
@@ -201,7 +236,9 @@ impl App {
                 if let Next::Open(path) = &next {
                     load(path)?;
                 }
-                if self.session.as_ref().is_some_and(Session::is_dirty) {
+                if self.admin.as_ref().is_some_and(Admin::is_dirty) {
+                    self.ask = Some(Ask::LeaveDesigner(next));
+                } else if self.session.as_ref().is_some_and(Session::is_dirty) {
                     self.ask = Some(Ask::Close(next));
                 } else {
                     self.go(ctx, next)?;
@@ -237,13 +274,6 @@ impl App {
                         *s = Some(Session::restore(r, &p)?);
                         Ok(())
                     })?;
-                if let Some(session) = &self.session {
-                    self.pattern_template = session.project().pattern.clone().unwrap_or_else(basic_tshirt_m);
-                    self.selected_pattern_piece = 0;
-                    self.selected_vertex = None;
-                    self.pattern_undo.clear();
-                    self.pattern_redo.clear();
-                }
                 self.refresh_pending();
                 self.message = if p.from_backup {
                     "Dipulihkan dari cadangan .bak. Perubahan terakhir mungkin tidak ada.".into()
@@ -254,6 +284,7 @@ impl App {
                 } else {
                     "Dipulihkan. Simpan untuk mempertahankan.".into()
                 };
+                self.check_pattern();
                 log::info!("Recovery dipulihkan: {}", p.base.display());
             }
             Action::Ignore(p) => {
@@ -271,7 +302,17 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("GARMENT STUDIO").strong().size(12.0));
             ui.separator();
-            if ui.button("＋ New project").clicked() {
+            if ui.button("Home").clicked() {
+                action = Some(Action::Switch(Next::Home));
+            }
+            if ui.button("Templates").clicked() {
+                action = Some(Action::Switch(Next::Templates));
+            }
+            if self.admin.is_some() && ui.button("Pattern Designer").clicked() {
+                action = Some(Action::Switch(Next::Designer));
+            }
+            ui.separator();
+            if ui.button("+ New project").clicked() {
                 action = Some(Action::Switch(Next::New));
             }
             if ui.button("Open").clicked() {
@@ -279,9 +320,15 @@ impl App {
             }
             if let Some(session) = &self.session {
                 ui.separator();
-                if ui.button("Save").clicked() { action = Some(Action::Save); }
-                if ui.button("Save as").clicked() { action = Some(Action::SaveAs); }
-                if ui.button("Duplicate").clicked() { action = Some(Action::Duplicate); }
+                if ui.button("Save").clicked() {
+                    action = Some(Action::Save);
+                }
+                if ui.button("Save as").clicked() {
+                    action = Some(Action::SaveAs);
+                }
+                if ui.button("Duplicate").clicked() {
+                    action = Some(Action::Duplicate);
+                }
                 if session.path().is_some() && ui.button("Delete").clicked() {
                     action = Some(Action::Ask(Ask::Delete));
                 }
@@ -289,12 +336,82 @@ impl App {
                     action = Some(Action::Switch(Next::Home));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let status = if session.is_dirty() { "Unsaved changes" } else { "Saved" };
-                    ui.label(egui::RichText::new(status).size(11.0).color(egui::Color32::GRAY));
+                    let status = if session.is_dirty() {
+                        "Unsaved changes"
+                    } else {
+                        "Saved"
+                    };
+                    ui.label(
+                        egui::RichText::new(status)
+                            .size(11.0)
+                            .color(egui::Color32::GRAY),
+                    );
                 });
             }
         });
         action
+    }
+
+    fn central(&mut self, ctx: &egui::Context) -> Option<Action> {
+        // Panel samping harus dibuat sebelum panel tengah.
+        let shown = match &self.session {
+            Some(s) => s.project().pattern.as_ref(),
+            None => self
+                .preview
+                .as_ref()
+                .filter(|_| self.screen == Screen::Templates),
+        };
+        if let Some(pattern) = shown {
+            self.viewer.panels(ctx, pattern);
+        }
+        egui::CentralPanel::default()
+            .show(ctx, |ui| {
+                if let Some(s) = &mut self.session {
+                    ui.label("Nama project");
+                    let mut name = s.project().name.clone();
+                    if ui.text_edit_singleline(&mut name).changed() {
+                        s.rename(&name);
+                        self.message.clear();
+                    }
+                    if let Some(pattern) = &s.project().pattern {
+                        self.viewer.canvas(ui, pattern);
+                    }
+                    None
+                } else if self.screen == Screen::Home {
+                    egui::ScrollArea::vertical()
+                        .show(ui, |ui| self.dashboard(ui))
+                        .inner
+                } else if let Some(pattern) = &self.preview {
+                    let mut action = None;
+                    let mut back = false;
+                    ui.horizontal(|ui| {
+                        back = ui.button("Kembali ke library").clicked();
+                        if ui.button("Select Template").clicked() {
+                            let chosen = Box::new(pattern.clone());
+                            action = Some(Action::Switch(Next::FromTemplate(chosen)));
+                        }
+                    });
+                    self.viewer.canvas(ui, pattern);
+                    if back {
+                        self.preview = None;
+                    }
+                    action
+                } else {
+                    let list = self.library.published().unwrap_or_else(|e| {
+                        ui.label(format!("Library tidak bisa dibaca: {e}"));
+                        Vec::new()
+                    });
+                    match templates::show(ui, &list)? {
+                        templates::Choice::Select(t) => Some(Action::Switch(Next::FromTemplate(t))),
+                        templates::Choice::Preview(t) => {
+                            self.preview = Some(*t);
+                            self.viewer = Viewer::default();
+                            None
+                        }
+                    }
+                }
+            })
+            .inner
     }
 
     fn dashboard(&self, ui: &mut egui::Ui) -> Option<Action> {
@@ -302,48 +419,90 @@ impl App {
         ui.add_space(28.0);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(egui::RichText::new("GARMENT DESIGN WORKSPACE").size(11.0).strong().color(egui::Color32::from_rgb(92, 125, 164)));
+                ui.label(
+                    egui::RichText::new("GARMENT DESIGN WORKSPACE")
+                        .size(11.0)
+                        .strong()
+                        .color(egui::Color32::from_rgb(92, 125, 164)),
+                );
                 ui.add_space(6.0);
-                ui.heading(egui::RichText::new("Create your next garment.").size(30.0).strong());
-                ui.label(egui::RichText::new("Pattern making, artwork preparation and 3D presentation in one workspace.").color(egui::Color32::GRAY));
+                ui.heading(
+                    egui::RichText::new("Create your next garment.")
+                        .size(30.0)
+                        .strong(),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Pattern making, artwork preparation and 3D presentation in one workspace.",
+                    )
+                    .color(egui::Color32::GRAY),
+                );
             });
         });
         ui.add_space(24.0);
         ui.horizontal(|ui| {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_min_size(egui::vec2(230.0, 112.0));
-                ui.label(egui::RichText::new("START").size(10.0).strong().color(egui::Color32::GRAY));
-                ui.heading("New project");
-                ui.label("Start with a garment workspace.");
-                if ui.button("＋ Create project").clicked() {
-                    action = Some(Action::Switch(Next::New));
-                }
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("START")
+                            .size(10.0)
+                            .strong()
+                            .color(egui::Color32::GRAY),
+                    );
+                    ui.heading("New project");
+                    ui.label("Start with a garment workspace.");
+                    if ui.button("+ Create project").clicked() {
+                        action = Some(Action::Switch(Next::New));
+                    }
+                });
             });
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_min_size(egui::vec2(230.0, 112.0));
-                ui.label(egui::RichText::new("CONTINUE").size(10.0).strong().color(egui::Color32::GRAY));
-                ui.heading("Open project");
-                ui.label("Continue a saved .gstudio file.");
-                if ui.button("Browse files").clicked() {
-                    action = Some(Action::Browse);
-                }
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("CONTINUE")
+                            .size(10.0)
+                            .strong()
+                            .color(egui::Color32::GRAY),
+                    );
+                    ui.heading("Open project");
+                    ui.label("Continue a saved .gstudio file.");
+                    if ui.button("Browse files").clicked() {
+                        action = Some(Action::Browse);
+                    }
+                });
             });
         });
         ui.add_space(24.0);
         if !self.pending.is_empty() {
             ui.heading("Recovery");
-            ui.label(egui::RichText::new("Unsaved work from a previous session.").size(11.0).color(egui::Color32::GRAY));
+            ui.label(
+                egui::RichText::new("Unsaved work from a previous session.")
+                    .size(11.0)
+                    .color(egui::Color32::GRAY),
+            );
             for pending in &self.pending {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let name = pending.project.as_ref().map_or("Unreadable recovery", |p| {
-                            if p.name.trim().is_empty() { "(untitled project)" } else { &p.name }
+                            if p.name.trim().is_empty() {
+                                "(untitled project)"
+                            } else {
+                                &p.name
+                            }
                         });
                         ui.label(name);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Delete recovery").clicked() { action = Some(Action::Ask(Ask::Discard(pending.clone()))); }
-                            if ui.button("Ignore").clicked() { action = Some(Action::Ignore(pending.clone())); }
-                            if pending.project.is_some() && ui.button("Restore").clicked() { action = Some(Action::Restore(pending.clone())); }
+                            if ui.button("Delete recovery").clicked() {
+                                action = Some(Action::Ask(Ask::Discard(Box::new(pending.clone()))));
+                            }
+                            if ui.button("Ignore").clicked() {
+                                action = Some(Action::Ignore(pending.clone()));
+                            }
+                            if pending.project.is_some() && ui.button("Restore").clicked() {
+                                action = Some(Action::Restore(pending.clone()));
+                            }
                         });
                     });
                 });
@@ -351,7 +510,11 @@ impl App {
             ui.add_space(18.0);
         }
         ui.heading("Recent projects");
-        ui.label(egui::RichText::new("Your latest work appears here.").size(11.0).color(egui::Color32::GRAY));
+        ui.label(
+            egui::RichText::new("Your latest work appears here.")
+                .size(11.0)
+                .color(egui::Color32::GRAY),
+        );
         let list = self.recent.list().unwrap_or_else(|error| {
             ui.label(format!("Recent list unavailable: {error}"));
             Vec::new()
@@ -365,12 +528,18 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new(&name).strong());
-                        ui.label(egui::RichText::new(path.display().to_string()).size(10.0).color(egui::Color32::GRAY));
+                        ui.label(
+                            egui::RichText::new(path.display().to_string())
+                                .size(10.0)
+                                .color(egui::Color32::GRAY),
+                        );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !path.exists() {
                             ui.label("File not found");
-                            if ui.button("Remove").clicked() { action = Some(Action::Forget(path.clone())); }
+                            if ui.button("Remove").clicked() {
+                                action = Some(Action::Forget(path.clone()));
+                            }
                         } else if ui.button("Open project").clicked() {
                             action = Some(Action::Switch(Next::Open(path.clone())));
                         }
@@ -384,6 +553,10 @@ impl App {
     fn modal(&mut self, ctx: &egui::Context) -> Result<()> {
         let Some(ask) = &self.ask else { return Ok(()) };
         let (text, buttons): (String, &[&str]) = match ask {
+            Ask::LeaveDesigner(_) => (
+                "Draf pola belum disimpan. Buang perubahan?".into(),
+                &["Buang", "Batal"],
+            ),
             Ask::Close(_) => (
                 "Simpan perubahan sebelum menutup?".into(),
                 &["Simpan", "Jangan Simpan", "Batal"],
@@ -415,6 +588,12 @@ impl App {
         };
         match (ask, choice) {
             (_, "Batal") => {}
+            (Ask::LeaveDesigner(next), _) => {
+                if let Some(admin) = &mut self.admin {
+                    admin.discard();
+                }
+                self.go(ctx, next)?;
+            }
             // Bila simpan gagal atau dibatalkan, project tetap terbuka.
             (Ask::Close(next), "Simpan") => {
                 if self.save(false)? {
@@ -451,7 +630,10 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            if self.session.as_ref().is_some_and(Session::is_dirty) {
+            if self.admin.as_ref().is_some_and(Admin::is_dirty) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.ask = Some(Ask::LeaveDesigner(Next::Quit));
+            } else if self.session.as_ref().is_some_and(Session::is_dirty) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.ask = Some(Ask::Close(Next::Quit));
             } else {
@@ -463,25 +645,18 @@ impl eframe::App for App {
             .show(ctx, |ui| self.toolbar(ui))
             .inner;
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| ui.label(&self.message));
-        egui::CentralPanel::default().show(ctx, |ui| match &mut self.session {
-            Some(s) => {
-                ui.label("Nama project");
-                let mut name = s.project().name.clone();
-                if ui.text_edit_singleline(&mut name).changed() {
-                    s.rename(&name);
-                    self.message.clear();
+        if self.session.is_none() && self.screen == Screen::Designer {
+            if let Some(admin) = &mut self.admin {
+                match admin.show(ctx, &self.library) {
+                    Ok(Some(message)) => self.message = message,
+                    Ok(None) => {}
+                    Err(e) => self.report(Err(e)),
                 }
-                ui.label(if s.is_dirty() {
-                    "Belum disimpan"
-                } else {
-                    "Tersimpan"
-                });
-                ui.separator();
-                pattern_viewer::show(ui, &mut self.pattern_template, &mut self.selected_pattern_piece, &mut self.selected_vertex, &mut self.pattern_undo, &mut self.pattern_redo, &mut self.pattern_zoom, &mut self.pattern_pan, &mut self.pattern_grid, &mut self.pattern_labels, &mut self.pattern_dimensions, &mut self.pattern_visible, &mut self.preview_3d, &mut self.dragging_vertex);
-                s.set_pattern(self.pattern_template.clone());
             }
-            None => action = self.dashboard(ui).or(action.take()),
-        });
+        } else {
+            let next = self.central(ctx);
+            action = next.or(action);
+        }
         if let Some(a) = action {
             let r = self.act(ctx, a);
             self.report(r);

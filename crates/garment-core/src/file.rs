@@ -1,7 +1,7 @@
 //! Format paket `.gstudio`.
 use anyhow::{bail, Context, Result};
+use garment_pattern::{is_loadable, LegacyTemplate, Template};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use garment_pattern::PatternTemplate;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -11,7 +11,8 @@ use std::{
 };
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
-pub const FORMAT_VERSION: u32 = 2;
+/// 1: tanpa pola. 2: pola di dalam `project.json` (hanya dibaca). 3: pola di `pattern.json`.
+pub const FORMAT_VERSION: u32 = 3;
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 const MAX_ENTRY: u64 = 1024 * 1024;
 
@@ -24,9 +25,9 @@ pub struct Project {
     pub created_at: u64,
     #[serde(default)]
     pub updated_at: u64,
-    /// Master pattern snapshot used by this project. Missing in legacy v1 files.
-    #[serde(default)]
-    pub pattern: Option<PatternTemplate>,
+    /// Salinan master pattern milik project ini.
+    #[serde(skip)]
+    pub pattern: Option<Template>,
 }
 
 pub(crate) fn now() -> u64 {
@@ -48,7 +49,10 @@ impl Project {
     }
     /// Salinan dengan ID baru.
     pub fn duplicate(&self) -> Self {
-        Self::new(&format!("{} (salinan)", self.name))
+        Self {
+            pattern: self.pattern.clone(),
+            ..Self::new(&format!("{} (salinan)", self.name))
+        }
     }
 }
 
@@ -102,11 +106,12 @@ pub(crate) fn load_with_fingerprint(path: &Path) -> Result<(Project, String)> {
     let bytes = read_limited(path)?;
     let hash = fingerprint(&bytes);
     let mut zip = ZipArchive::new(Cursor::new(bytes)).context("Bukan file .gstudio yang valid")?;
-    // Format v1 hanya punya dua entri; nama lain (termasuk ../) ditolak.
-    if zip.len() != 2
+    const ENTRIES: [&str; 3] = ["manifest.json", "project.json", "pattern.json"];
+    // Nama di luar daftar (termasuk ../) ditolak.
+    if zip.len() > ENTRIES.len()
         || !zip
             .file_names()
-            .all(|n| matches!(n.as_deref(), Ok("manifest.json" | "project.json")))
+            .all(|n| matches!(n.as_deref(), Ok(n) if ENTRIES.contains(&n)))
     {
         bail!("Isi paket tidak dikenal");
     }
@@ -120,7 +125,23 @@ pub(crate) fn load_with_fingerprint(path: &Path) -> Result<(Project, String)> {
     if !(1..=FORMAT_VERSION).contains(&manifest.format_version) {
         bail!("Versi format tidak didukung");
     }
-    Ok((entry(&mut zip, "project.json")?, hash))
+    if zip.len() != if manifest.format_version == 3 { 3 } else { 2 } {
+        bail!("Isi paket tidak sesuai versi format");
+    }
+    let mut value: serde_json::Value = entry(&mut zip, "project.json")?;
+    let embedded = value.as_object_mut().and_then(|o| o.remove("pattern"));
+    let mut project: Project = serde_json::from_value(value).context("project.json rusak")?;
+    project.pattern = match manifest.format_version {
+        3 => Some(entry(&mut zip, "pattern.json")?),
+        2 => serde_json::from_value::<Option<LegacyTemplate>>(embedded.unwrap_or_default())
+            .context("Pola di dalam project rusak")?
+            .map(Template::from),
+        _ => None,
+    };
+    if project.pattern.as_ref().is_some_and(|p| !is_loadable(p)) {
+        bail!("Pola di dalam project rusak");
+    }
+    Ok((project, hash))
 }
 
 /// Simpan atomik: tulis file sementara, sync, lalu ganti. Versi lama menjadi `.bak`.
@@ -129,16 +150,25 @@ pub fn save(path: &Path, project: &Project) -> Result<String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    let mut zip = ZipWriter::new(tmp.as_file_mut());
     let manifest = Manifest {
         format: "gstudio".into(),
-        format_version: FORMAT_VERSION,
+        format_version: if project.pattern.is_some() { 3 } else { 1 },
     };
-    for (name, data) in [
+    let mut entries = vec![
         ("manifest.json", serde_json::to_vec(&manifest)?),
         ("project.json", serde_json::to_vec(project)?),
-    ] {
+    ];
+    if let Some(pattern) = &project.pattern {
+        // Jangan menulis file yang nanti tidak bisa dibuka.
+        let data = serde_json::to_vec(pattern)?;
+        if !is_loadable(pattern) || data.len() as u64 > MAX_ENTRY {
+            bail!("Pola project tidak bisa disimpan");
+        }
+        entries.push(("pattern.json", data));
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let mut zip = ZipWriter::new(tmp.as_file_mut());
+    for (name, data) in entries {
         zip.start_file(name, SimpleFileOptions::default())?;
         zip.write_all(&data)?;
     }
@@ -158,14 +188,14 @@ pub fn save(path: &Path, project: &Project) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use garment_pattern::basic_tshirt_m;
+    use garment_pattern::basic_tee_m;
 
     #[test]
     fn roundtrip_and_backup() {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("a.gstudio");
         let mut p = Project::new("Kaos");
-        p.pattern = Some(basic_tshirt_m());
+        p.pattern = Some(basic_tee_m());
         save(&f, &p).unwrap();
         assert_eq!(load(&f).unwrap(), p);
         p.name = "Jersey".into();
@@ -193,8 +223,14 @@ mod tests {
         package(
             &f,
             &[
-                ("manifest.json", r#"{"format":"gstudio","format_version":1}"#),
-                ("project.json", r#"{"id":"legacy-id","name":"Legacy","created_at":1,"updated_at":1}"#),
+                (
+                    "manifest.json",
+                    r#"{"format":"gstudio","format_version":1}"#,
+                ),
+                (
+                    "project.json",
+                    r#"{"id":"legacy-id","name":"Legacy","created_at":1,"updated_at":1}"#,
+                ),
             ],
         );
         let project = load(&f).unwrap();

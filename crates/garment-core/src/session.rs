@@ -4,7 +4,7 @@ use crate::{
     save, Origin, Pending, Project, Recovery,
 };
 use anyhow::{bail, Result};
-use garment_pattern::PatternTemplate;
+use garment_pattern::Template;
 use std::path::{Path, PathBuf};
 
 const MAX_NAME: usize = 120;
@@ -75,6 +75,14 @@ impl Session {
         }
     }
 
+    /// Project baru dari master pattern. Pola disalin ke dalam project.
+    pub fn from_template(template: Template) -> Self {
+        let mut s = Self::create();
+        s.project.name = format!("{} {}", template.name, template.size);
+        s.project.pattern = Some(template);
+        s
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let (project, hash) = load_with_fingerprint(path)?;
         Ok(Self {
@@ -128,14 +136,6 @@ impl Session {
 
     pub fn is_dirty(&self) -> bool {
         self.saved.as_ref() != Some(&self.project)
-    }
-
-    /// Update the project-owned pattern snapshot without marking unchanged frames dirty.
-    pub fn set_pattern(&mut self, pattern: PatternTemplate) {
-        if self.project.pattern.as_ref() != Some(&pattern) {
-            self.project.pattern = Some(pattern);
-            self.project.updated_at = now();
-        }
     }
 
     pub fn rename(&mut self, name: &str) {

@@ -1,0 +1,179 @@
+use crate::geometry::{self, cubic, pt, Point};
+use serde::{Deserialize, Serialize};
+
+/// Titik awal sebuah sisi. Sisi berakhir di titik berikutnya.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Vertex {
+    pub point: Point,
+    /// Dua titik kontrol bila sisi melengkung.
+    pub curve: Option<[Point; 2]>,
+    /// Nama stabil sisi ini, dipakai oleh jahitan nanti.
+    pub edge: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Notch {
+    pub edge: String,
+    /// Posisi sepanjang sisi, 0..1 (parameter kurva).
+    pub t: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Piece {
+    pub id: String,
+    pub name: String,
+    /// Garis jahit. Garis potong = outline + seam_allowance.
+    pub outline: Vec<Vertex>,
+    pub seam_allowance: f64,
+    #[serde(default)]
+    pub notches: Vec<Notch>,
+    #[serde(default)]
+    pub internal_lines: Vec<Vec<Point>>,
+    pub grainline: Option<[Point; 2]>,
+    #[serde(default)]
+    pub material: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Template {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub size: String,
+    pub version: u32,
+    pub pieces: Vec<Piece>,
+}
+
+const CURVE_STEPS: usize = 16;
+
+impl Piece {
+    pub fn control_points(&self, i: usize) -> [Point; 4] {
+        let v = &self.outline[i];
+        let end = self.outline[(i + 1) % self.outline.len()].point;
+        let [c1, c2] = v
+            .curve
+            .unwrap_or([v.point.lerp(end, 1.0 / 3.0), v.point.lerp(end, 2.0 / 3.0)]);
+        [v.point, c1, c2, end]
+    }
+
+    /// Sisi ke-i sebagai garis patah, termasuk kedua ujung.
+    pub fn edge_line(&self, i: usize) -> Vec<Point> {
+        if self.outline[i].curve.is_none() {
+            let end = self.outline[(i + 1) % self.outline.len()].point;
+            return vec![self.outline[i].point, end];
+        }
+        let p = self.control_points(i);
+        (0..=CURVE_STEPS)
+            .map(|k| cubic(p, k as f64 / CURVE_STEPS as f64))
+            .collect()
+    }
+
+    /// Outline tertutup tanpa titik ganda.
+    pub fn polygon(&self) -> Vec<Point> {
+        (0..self.outline.len())
+            .flat_map(|i| {
+                let mut line = self.edge_line(i);
+                line.pop();
+                line
+            })
+            .collect()
+    }
+
+    pub fn edge_length(&self, name: &str) -> Option<f64> {
+        let i = self.outline.iter().position(|v| v.edge == name)?;
+        Some(geometry::length(&self.edge_line(i)))
+    }
+
+    pub fn notch_point(&self, notch: &Notch) -> Option<Point> {
+        let i = self.outline.iter().position(|v| v.edge == notch.edge)?;
+        Some(cubic(self.control_points(i), notch.t))
+    }
+
+    pub fn bounds(&self) -> (Point, Point) {
+        geometry::bounds(&self.polygon())
+    }
+
+    /// Koordinat tekstur 0..1 relatif terhadap kotak batas, proporsi dipertahankan.
+    pub fn uv(&self, p: Point) -> (f64, f64) {
+        let (lo, hi) = self.bounds();
+        let size = (hi.x - lo.x).max(hi.y - lo.y).max(1e-9);
+        ((p.x - lo.x) / size, (p.y - lo.y) / size)
+    }
+
+    /// Sisipkan titik di tengah sisi ke-i tanpa mengubah bentuk.
+    pub fn split_edge(&mut self, i: usize) {
+        let p = self.control_points(i);
+        let curved = self.outline[i].curve.is_some();
+        // de Casteljau pada t = 0,5.
+        let (a, b, c) = (
+            p[0].lerp(p[1], 0.5),
+            p[1].lerp(p[2], 0.5),
+            p[2].lerp(p[3], 0.5),
+        );
+        let (d, e) = (a.lerp(b, 0.5), b.lerp(c, 0.5));
+        let mid = d.lerp(e, 0.5);
+        let mut n = 2;
+        let name = loop {
+            let candidate = format!("{}_{n}", self.outline[i].edge);
+            if self.outline.iter().all(|v| v.edge != candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        let old = self.outline[i].edge.clone();
+        for notch in self.notches.iter_mut().filter(|x| x.edge == old) {
+            if notch.t > 0.5 {
+                notch.edge = name.clone();
+                notch.t = notch.t * 2.0 - 1.0;
+            } else {
+                notch.t *= 2.0;
+            }
+        }
+        self.outline[i].curve = curved.then_some([a, d]);
+        self.outline.insert(
+            i + 1,
+            Vertex {
+                point: mid,
+                curve: curved.then_some([e, c]),
+                edge: name,
+            },
+        );
+    }
+
+    /// Hapus titik ke-i. Sisi sebelumnya menjadi lurus.
+    pub fn remove_vertex(&mut self, i: usize) {
+        if self.outline.len() <= 3 {
+            return;
+        }
+        let n = self.outline.len();
+        let gone = self.outline.remove(i).edge;
+        let prev = (i + n - 1) % n;
+        let prev = if prev > i { prev - 1 } else { prev };
+        self.outline[prev].curve = None;
+        let kept = self.outline[prev].edge.clone();
+        self.notches.retain(|x| x.edge != gone && x.edge != kept);
+    }
+
+    pub fn rectangle(id: String, name: &str, w: f64, h: f64) -> Self {
+        let corner = |x, y, edge: &str| Vertex {
+            point: pt(x, y),
+            curve: None,
+            edge: edge.into(),
+        };
+        Self {
+            id,
+            name: name.into(),
+            outline: vec![
+                corner(0.0, 0.0, "atas"),
+                corner(w, 0.0, "kanan"),
+                corner(w, h, "bawah"),
+                corner(0.0, h, "kiri"),
+            ],
+            seam_allowance: 10.0,
+            notches: Vec::new(),
+            internal_lines: Vec::new(),
+            grainline: None,
+            material: String::new(),
+        }
+    }
+}

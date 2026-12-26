@@ -6,3 +6,4 @@
 *.log
 
 .vs/
+!Cargo.lock

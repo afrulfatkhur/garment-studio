@@ -1,4 +1,6 @@
-# Garment Studio (Milestone 1)
+# Garment Studio (Milestone 2)
+
+Pemakaian pola dan Pattern Designer: `docs/pattern-system.md`.
 
 Arsitektur: `docs/architecture.md`. Lisensi: `docs/licenses.md`.
 
@@ -6,6 +8,8 @@ Arsitektur: `docs/architecture.md`. Lisensi: `docs/licenses.md`.
 1. Pasang Rust stable (MSVC) dari https://rustup.rs dan Visual Studio Build Tools (Desktop development with C++).
 2. `cargo run -p garment-app` atau `cargo build --release` (hasil di `target\release\garment-app.exe`).
 3. `cargo test --workspace`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`.
+
+Pattern Designer: `cargo run -p garment-app -- --admin` (tutup dulu jendela yang lain).
 
 ## Troubleshooting
 - `link.exe not found`: pasang Build Tools C++. Rust minimal 1.89.
@@ -20,6 +24,9 @@ dan baris `Autosave berhasil` di log. Ulangi dengan jendela diminimalkan. Lalu E
 muncul Pulihkan, Abaikan, Hapus Recovery. Abaikan hanya menyembunyikan sampai aplikasi dibuka lagi.
 
 - [ ] `cargo test --workspace` lulus dengan toolchain MSVC.
+- [ ] Project berpola dari build sebelumnya terbuka dan bentuknya sama.
+- [ ] Templates, New project, zoom/pan/seleksi, Simpan lalu buka ulang.
+- [ ] `--admin`: versi baru, seret titik dan kurva, Urungkan/Ulangi, Simpan draf, Terbitkan.
 - [ ] Baru, ganti nama, Simpan, Tutup, buka dari daftar terbaru.
 - [ ] Buka, Simpan sebagai, Duplikat lewat dialog Windows, termasuk nama tanpa ekstensi.
 - [ ] Hapus memindahkan file ke Recycle Bin.

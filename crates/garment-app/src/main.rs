@@ -1,8 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Titik masuk: folder data, logging, satu instance, lalu jendela.
+mod admin;
 mod app;
-mod pattern_viewer;
+mod canvas;
 mod logging;
+mod templates;
+mod viewer;
 
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, Color32};
@@ -30,7 +33,9 @@ fn notice(size: [f32; 2], text: String) -> Result<()> {
 fn window(size: [f32; 2], build: Build) -> Result<()> {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default().with_inner_size(size).with_min_inner_size([1120.0, 720.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(size)
+            .with_min_inner_size([1120.0, 720.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -73,9 +78,11 @@ fn run() -> Result<()> {
     logging::init(data)?;
     log::info!("Mulai, versi {}", env!("CARGO_PKG_VERSION"));
     let data = data.to_path_buf();
+    // Memisahkan Pattern Designer dari pengguna biasa; ini bukan pengamanan.
+    let admin = std::env::args().any(|a| a == "--admin");
     let result = window(
         [1440.0, 900.0],
-        Box::new(move |ctx| Ok(Box::new(app::App::new(&data, ctx.clone())?))),
+        Box::new(move |ctx| Ok(Box::new(app::App::new(&data, ctx.clone(), admin)?))),
     );
     if let Err(e) = &result {
         log::error!("{e:#}");

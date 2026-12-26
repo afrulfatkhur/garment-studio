@@ -1,0 +1,102 @@
+use crate::{geometry, Piece, Point, Template};
+use std::collections::HashSet;
+
+const LIMIT: f64 = 10_000.0;
+const MAX_PIECES: usize = 64;
+const MAX_POINTS: usize = 256;
+
+fn sane(p: Point) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.x.abs() <= LIMIT && p.y.abs() <= LIMIT
+}
+
+fn piece_errors(piece: &Piece, out: &mut Vec<String>) {
+    let mut add = |m: &str| out.push(format!("{}: {m}", piece.name));
+    if piece.name.trim().is_empty() {
+        add("nama komponen kosong");
+    }
+    if !(3..=MAX_POINTS).contains(&piece.outline.len()) {
+        return add("jumlah titik harus 3 sampai 256");
+    }
+    let mut points = piece
+        .outline
+        .iter()
+        .flat_map(|v| std::iter::once(v.point).chain(v.curve.into_iter().flatten()));
+    if !points.all(sane) {
+        return add("koordinat tidak valid atau di luar 10 m");
+    }
+    let mut edges = HashSet::new();
+    if !piece
+        .outline
+        .iter()
+        .all(|v| !v.edge.trim().is_empty() && edges.insert(v.edge.as_str()))
+    {
+        add("nama sisi harus terisi dan unik");
+    }
+    if (0..piece.outline.len()).any(|i| geometry::length(&piece.edge_line(i)) < 1.0) {
+        add("ada sisi lebih pendek dari 1 mm");
+    }
+    let poly = piece.polygon();
+    if geometry::self_intersects(&poly) {
+        return add("outline saling memotong");
+    }
+    if geometry::signed_area(&poly).abs() < 100.0 {
+        add("luas terlalu kecil");
+    }
+    if !(0.0..=50.0).contains(&piece.seam_allowance) {
+        add("kampuh harus 0 sampai 50 mm");
+    }
+    if !piece
+        .notches
+        .iter()
+        .all(|n| edges.contains(n.edge.as_str()) && (0.0..=1.0).contains(&n.t))
+    {
+        add("notch menunjuk sisi yang tidak ada");
+    }
+    let inside = |p: &Point| sane(*p) && geometry::contains(&poly, *p);
+    if let Some([a, b]) = piece.grainline {
+        if !inside(&a) || !inside(&b) || a.distance(b) < 1.0 {
+            add("arah serat harus berada di dalam pola");
+        }
+    }
+    if !piece.internal_lines.iter().flatten().all(inside) {
+        add("garis dalam keluar dari pola");
+    }
+}
+
+/// Syarat minimum agar pola bisa dibuka: ukuran wajar dan angka berhingga.
+/// Masalah geometri (misalnya outline memotong) tidak boleh mengunci project pengguna.
+pub fn is_loadable(t: &Template) -> bool {
+    (1..=MAX_PIECES).contains(&t.pieces.len())
+        && t.pieces.iter().all(|p| {
+            (3..=MAX_POINTS).contains(&p.outline.len())
+                && p.outline
+                    .iter()
+                    .flat_map(|v| std::iter::once(v.point).chain(v.curve.into_iter().flatten()))
+                    .all(sane)
+        })
+}
+
+/// Daftar semua masalah. Kosong berarti template boleh disimpan.
+pub fn validate(t: &Template) -> Vec<String> {
+    let mut out = Vec::new();
+    for (value, what) in [(&t.id, "ID"), (&t.name, "nama"), (&t.size, "ukuran")] {
+        if value.trim().is_empty() || value.chars().count() > 120 {
+            out.push(format!("Template: {what} kosong atau terlalu panjang"));
+        }
+    }
+    if t.version == 0 {
+        out.push("Template: versi mulai dari 1".into());
+    }
+    if !(1..=MAX_PIECES).contains(&t.pieces.len()) {
+        out.push("Template: harus punya 1 sampai 64 komponen".into());
+        return out;
+    }
+    let mut ids = HashSet::new();
+    for piece in &t.pieces {
+        if piece.id.trim().is_empty() || !ids.insert(piece.id.as_str()) {
+            out.push(format!("{}: ID komponen kosong atau ganda", piece.name));
+        }
+        piece_errors(piece, &mut out);
+    }
+    out
+}
