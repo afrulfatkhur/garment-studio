@@ -1,67 +1,178 @@
-//! Lightweight 2D viewer for the starter pattern template.
+//! Integrated garment workspace: pattern pieces together, library sidebar and preview panel.
 use eframe::egui;
 use garment_pattern::{basic_tshirt_m, PatternPiece};
 
 pub fn show(ui: &mut egui::Ui, selected: &mut usize) {
     let template = basic_tshirt_m();
-    ui.heading("Pattern Viewer");
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
+        ui.heading("Garment Workspace");
+        ui.separator();
         ui.label(format!("{} · Size {} · v{}", template.name, template.size, template.version));
-        ui.label("Satuan: mm");
-        ui.label("Draft geometry");
+        ui.label("Draft pattern · mm");
     });
     ui.separator();
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.set_min_width(150.0);
-            ui.strong("Komponen pola");
-            for (index, piece) in template.pieces.iter().enumerate() {
-                if ui.selectable_label(*selected == index, &piece.name).clicked() {
-                    *selected = index;
-                }
-            }
-            ui.add_space(12.0);
-            ui.label("5 komponen");
-        });
+
+    let full = ui.available_size();
+    let left_w = 190.0_f32.min((full.x * 0.22).max(150.0));
+    let right_w = 260.0_f32.min((full.x * 0.28).max(210.0));
+    let center_w = (full.x - left_w - right_w - 16.0).max(260.0);
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(left_w, full.y),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.heading("Library");
+                ui.separator();
+                ui.collapsing("GARMENT", |ui| {
+                    ui.label("Basic T-Shirt");
+                    ui.label("Size M");
+                    ui.label("Version 1");
+                });
+                ui.collapsing("PATTERN PIECES", |ui| {
+                    for (i, piece) in template.pieces.iter().enumerate() {
+                        if ui.selectable_label(*selected == i, &piece.name).clicked() {
+                            *selected = i;
+                        }
+                    }
+                });
+                ui.collapsing("MATERIALS", |ui| {
+                    ui.label("Fabric");
+                    ui.label("Artwork");
+                    ui.label("Trims");
+                });
+                ui.add_space(8.0);
+                ui.label("5 pattern pieces");
+            },
+        );
         ui.separator();
-        ui.vertical(|ui| {
-            let index = (*selected).min(template.pieces.len() - 1);
-            *selected = index;
-            let piece = &template.pieces[index];
-            ui.strong(&piece.name);
-            ui.label("Tampilan outline 2D · proporsi berdasarkan koordinat mm");
-            let available = ui.available_size();
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(available.x.max(300.0), available.y.max(280.0)),
-                egui::Sense::hover(),
-            );
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(248, 249, 251));
-            draw_piece(&painter, rect.shrink(28.0), piece);
-        });
+        ui.allocate_ui_with_layout(
+            egui::vec2(center_w, full.y),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("2D Pattern");
+                    ui.separator();
+                    ui.label("All pieces · layout view");
+                });
+                ui.horizontal(|ui| {
+                    ui.small("Select");
+                    ui.small("  •  Pan / Zoom: next update");
+                    ui.small("  •  Grid: next update");
+                });
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(center_w, (full.y - 62.0).max(260.0)),
+                    egui::Sense::hover(),
+                );
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 5.0, egui::Color32::from_rgb(24, 27, 32));
+                draw_all_pieces(&painter, rect.shrink(18.0), &template.pieces, *selected);
+            },
+        );
+        ui.separator();
+        ui.allocate_ui_with_layout(
+            egui::vec2(right_w, full.y),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.heading("Preview");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.selectable_label(true, "3D");
+                    ui.selectable_label(false, "2D");
+                });
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(right_w, (full.y - 80.0).max(240.0)),
+                    egui::Sense::hover(),
+                );
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 5.0, egui::Color32::from_rgb(238, 240, 243));
+                draw_garment_placeholder(&painter, rect.shrink(18.0));
+                ui.label("3D simulation belum aktif");
+                ui.small("Preview ini sementara berupa ilustrasi 2D.");
+            },
+        );
     });
 }
 
-fn draw_piece(painter: &egui::Painter, rect: egui::Rect, piece: &PatternPiece) {
+fn draw_all_pieces(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    pieces: &[PatternPiece],
+    selected: usize,
+) {
+    let slots = [
+        egui::Rect::from_min_max(
+            egui::pos2(rect.left() + rect.width() * 0.04, rect.top() + rect.height() * 0.04),
+            egui::pos2(rect.left() + rect.width() * 0.48, rect.top() + rect.height() * 0.60),
+        ),
+        egui::Rect::from_min_max(
+            egui::pos2(rect.left() + rect.width() * 0.52, rect.top() + rect.height() * 0.04),
+            egui::pos2(rect.left() + rect.width() * 0.96, rect.top() + rect.height() * 0.60),
+        ),
+        egui::Rect::from_min_max(
+            egui::pos2(rect.left() + rect.width() * 0.03, rect.top() + rect.height() * 0.63),
+            egui::pos2(rect.left() + rect.width() * 0.27, rect.bottom() - 4.0),
+        ),
+        egui::Rect::from_min_max(
+            egui::pos2(rect.left() + rect.width() * 0.29, rect.top() + rect.height() * 0.63),
+            egui::pos2(rect.left() + rect.width() * 0.53, rect.bottom() - 4.0),
+        ),
+        egui::Rect::from_min_max(
+            egui::pos2(rect.left() + rect.width() * 0.56, rect.top() + rect.height() * 0.66),
+            egui::pos2(rect.right() - 4.0, rect.bottom() - 4.0),
+        ),
+    ];
+    for (i, piece) in pieces.iter().enumerate() {
+        draw_piece(painter, slots[i], piece, i == selected);
+    }
+}
+
+fn draw_piece(painter: &egui::Painter, rect: egui::Rect, piece: &PatternPiece, selected: bool) {
     let Some((min, max)) = piece.bounds() else { return };
     let width = (max.x - min.x).max(1.0);
     let height = (max.y - min.y).max(1.0);
-    let scale = (rect.width() / width).min(rect.height() / height).max(0.01);
+    let scale = (rect.width() / width).min(rect.height() / height).max(0.001);
     let drawn = egui::vec2(width * scale, height * scale);
     let origin = rect.center() - drawn * 0.5;
     let points: Vec<egui::Pos2> = piece.outline.iter().map(|p| {
         egui::pos2(origin.x + (p.x - min.x) * scale, origin.y + (p.y - min.y) * scale)
     }).collect();
-    painter.add(egui::Shape::convex_polygon(
-        points,
-        egui::Color32::from_rgb(221, 233, 247),
-        egui::Stroke::new(2.0, egui::Color32::from_rgb(57, 91, 132)),
-    ));
+    let fill = if selected { egui::Color32::from_rgb(102, 153, 205) } else { egui::Color32::from_rgb(205, 216, 229) };
+    let stroke = if selected { egui::Color32::from_rgb(150, 195, 245) } else { egui::Color32::from_rgb(125, 145, 166) };
+    painter.add(egui::Shape::convex_polygon(points, fill, egui::Stroke::new(1.8, stroke)));
     painter.text(
-        rect.left_top() + egui::vec2(4.0, 4.0),
-        egui::Align2::LEFT_TOP,
-        format!("{:.0} × {:.0} mm", width, height),
-        egui::FontId::proportional(12.0),
-        egui::Color32::from_rgb(85, 92, 102),
+        egui::pos2(rect.center().x, rect.bottom() - 2.0),
+        egui::Align2::CENTER_BOTTOM,
+        &piece.name,
+        egui::FontId::proportional(11.0),
+        egui::Color32::WHITE,
     );
+}
+
+fn draw_garment_placeholder(painter: &egui::Painter, rect: egui::Rect) {
+    let w = rect.width() * 0.62;
+    let h = rect.height() * 0.78;
+    let left = rect.center().x - w * 0.5;
+    let top = rect.center().y - h * 0.48;
+    let p = [
+        egui::pos2(left + w * 0.28, top),
+        egui::pos2(left + w * 0.05, top + h * 0.12),
+        egui::pos2(left, top + h * 0.34),
+        egui::pos2(left + w * 0.16, top + h * 0.42),
+        egui::pos2(left + w * 0.23, top + h * 0.29),
+        egui::pos2(left + w * 0.23, top + h),
+        egui::pos2(left + w * 0.77, top + h),
+        egui::pos2(left + w * 0.77, top + h * 0.29),
+        egui::pos2(left + w * 0.84, top + h * 0.42),
+        egui::pos2(left + w, top + h * 0.34),
+        egui::pos2(left + w * 0.95, top + h * 0.12),
+        egui::pos2(left + w * 0.72, top),
+        egui::pos2(rect.center().x + w * 0.13, top + h * 0.10),
+        egui::pos2(rect.center().x, top + h * 0.17),
+        egui::pos2(rect.center().x - w * 0.13, top + h * 0.10),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        p.to_vec(),
+        egui::Color32::from_rgb(193, 199, 207),
+        egui::Stroke::new(2.0, egui::Color32::from_rgb(105, 116, 129)),
+    ));
 }
