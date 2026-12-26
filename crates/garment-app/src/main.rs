@@ -50,10 +50,11 @@ fn window(size: [f32; 2], build: Build) -> Result<()> {
             v.widgets.hovered.bg_fill = Color32::from_rgb(225, 235, 247);
             v.widgets.active.bg_fill = Color32::from_rgb(207, 225, 245);
             cc.egui_ctx.set_visuals(v);
-            cc.egui_ctx
-                .style_mut(|s| s.spacing.item_spacing = egui::vec2(9.0, 9.0);
+            cc.egui_ctx.style_mut(|s| {
+                s.spacing.item_spacing = egui::vec2(9.0, 9.0);
                 s.spacing.button_padding = egui::vec2(12.0, 7.0);
-                s.spacing.window_margin = egui::Margin::same(14));
+                s.spacing.window_margin = egui::Margin::same(14);
+            });
             Ok(build(&cc.egui_ctx)?)
         }),
     )
