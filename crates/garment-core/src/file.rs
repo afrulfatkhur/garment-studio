@@ -158,12 +158,14 @@ pub fn save(path: &Path, project: &Project) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use garment_pattern::basic_tshirt_m;
 
     #[test]
     fn roundtrip_and_backup() {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("a.gstudio");
         let mut p = Project::new("Kaos");
+        p.pattern = Some(basic_tshirt_m());
         save(&f, &p).unwrap();
         assert_eq!(load(&f).unwrap(), p);
         p.name = "Jersey".into();
@@ -182,6 +184,22 @@ mod tests {
             z.write_all(body.as_bytes()).unwrap();
         }
         z.finish().unwrap();
+    }
+
+    #[test]
+    fn loads_legacy_v1_project_without_pattern() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("legacy.gstudio");
+        package(
+            &f,
+            &[
+                ("manifest.json", r#"{"format":"gstudio","format_version":1}"#),
+                ("project.json", r#"{"id":"legacy-id","name":"Legacy","created_at":1,"updated_at":1}"#),
+            ],
+        );
+        let project = load(&f).unwrap();
+        assert_eq!(project.name, "Legacy");
+        assert!(project.pattern.is_none());
     }
 
     #[test]
