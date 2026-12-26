@@ -25,7 +25,9 @@ pub fn show(ui: &mut egui::Ui, selected: &mut usize) {
         });
         ui.separator();
         ui.vertical(|ui| {
-            let piece = &template.pieces[*selected.min(&(template.pieces.len() - 1))];
+            let index = (*selected).min(template.pieces.len() - 1);
+            *selected = index;
+            let piece = &template.pieces[index];
             ui.strong(&piece.name);
             ui.label("Tampilan outline 2D · proporsi berdasarkan koordinat mm");
             let available = ui.available_size();
