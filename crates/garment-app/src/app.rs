@@ -62,6 +62,7 @@ pub struct App {
     selected_vertex: Option<usize>,
     pattern_undo: Vec<PatternTemplate>,
     pattern_redo: Vec<PatternTemplate>,
+    dragging_vertex: bool,
 }
 
 fn dialog(name: &str) -> FileDialog {
@@ -102,6 +103,7 @@ impl App {
             selected_vertex: None,
             pattern_undo: Vec::new(),
             pattern_redo: Vec::new(),
+            dragging_vertex: false,
         })
     }
 
@@ -421,7 +423,7 @@ impl eframe::App for App {
                     "Tersimpan"
                 });
                 ui.separator();
-                pattern_viewer::show(ui, &mut self.pattern_template, &mut self.selected_pattern_piece, &mut self.selected_vertex, &mut self.pattern_undo, &mut self.pattern_redo, &mut self.pattern_zoom, &mut self.pattern_pan, &mut self.pattern_grid, &mut self.pattern_labels, &mut self.pattern_dimensions, &mut self.pattern_visible, &mut self.preview_3d);
+                pattern_viewer::show(ui, &mut self.pattern_template, &mut self.selected_pattern_piece, &mut self.selected_vertex, &mut self.pattern_undo, &mut self.pattern_redo, &mut self.pattern_zoom, &mut self.pattern_pan, &mut self.pattern_grid, &mut self.pattern_labels, &mut self.pattern_dimensions, &mut self.pattern_visible, &mut self.preview_3d, &mut self.dragging_vertex);
             }
             None => action = self.dashboard(ui).or(action.take()),
         });
