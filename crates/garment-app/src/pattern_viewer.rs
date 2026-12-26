@@ -85,86 +85,40 @@ pub fn show(
                             if d > best.1 { best = (i,d); }
                         }
                         undo.push(template.clone()); redo.clear();
-                        let piece = &mut template.pieces[*selected];
-                        let p = piece.outline[best.0]; let q = piece.outline[(best.0+1)%piece.outline.len()];
-                        piece.outline.insert(best.0+1, Point2 { x:(p.x+q.x)*0.5, y:(p.y+q.y)*0.5 });
-                        *selected_vertex = Some(best.0+1);
-                    }
-                }
-                let can_remove = template.pieces[*selected].outline.len() > 3;
-                if ui.add_enabled(can_remove, egui::Button::new("Remove selected point")).clicked() {
-                    if let Some(index) = *selected_vertex {
-                        if index < template.pieces[*selected].outline.len() {
-                            undo.push(template.clone()); redo.clear();
-                            template.pieces[*selected].outline.remove(index);
-                            *selected_vertex = None;
-                        }
-                    }
-                }
-            });
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(center_w, (full.y - 116.0).max(220.0)), egui::Sense::drag());
-            if response.dragged() { *pan += response.drag_delta(); }
-            if response.hovered() {
-                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                if scroll.abs() > 0.0 { *zoom = (*zoom + scroll * 0.001).clamp(0.4, 3.0); }
-            }
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 5.0, egui::Color32::from_rgb(24, 27, 32));
-            if *show_grid { draw_grid(&painter, rect, *zoom); }
-            let mut content = rect.shrink(22.0);
-            content.set_center(content.center() + *pan);
-            content.set_width(content.width() * *zoom);
-            content.set_height(content.height() * *zoom);
-            draw_all_pieces(&painter, content, &template.pieces, *selected, visible, *show_labels, *show_dimensions);
-        });
-        ui.separator();
-        ui.allocate_ui_with_layout(egui::vec2(right_w, full.y), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.heading("Inspector");
-            ui.horizontal(|ui| {
-                if ui.selectable_label(!*preview_3d, "2D").clicked() { *preview_3d = false; }
-                if ui.selectable_label(*preview_3d, "3D").clicked() { *preview_3d = true; }
-            });
-            ui.separator();
-            let piece = &mut template.pieces[*selected];
-            ui.strong(&piece.name);
-            ui.label(format!("ID: {}", piece.id));
-            if let Some((min,max)) = piece.bounds() {
+                        ui.strong(&template.pieces[*selected].name);
+            ui.label(format!("ID: {}", template.pieces[*selected].id));
+            if let Some((min,max)) = template.pieces[*selected].bounds() {
                 ui.label(format!("Width: {:.1} mm",max.x-min.x));
                 ui.label(format!("Height: {:.1} mm",max.y-min.y));
             }
-            ui.label(format!("Area: {:.0} mm²",piece.area_mm2()));
+            ui.label(format!("Area: {:.0} mm²",template.pieces[*selected].area_mm2()));
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong("Outline points");
-                if ui.button("Add").clicked() {
-                    undo.push(template.clone()); redo.clear();
-                    let p = piece.outline[0];
-                    piece.outline.push(Point2 { x:p.x+1.0,y:p.y+1.0 });
-                    *selected_vertex = Some(piece.outline.len()-1);
-                }
-            });
+            ui.strong("Outline points");
+            let mut add_point = false;
+            if ui.button("Add point").clicked() { add_point = true; }
+            if add_point {
+                let snapshot = template.clone();
+                let piece = &mut template.pieces[*selected];
+                let p = piece.outline[0];
+                piece.outline.push(Point2 { x:p.x+1.0, y:p.y+1.0 });
+                *selected_vertex = Some(piece.outline.len()-1);
+                undo.push(snapshot);
+                redo.clear();
+            }
+            let snapshot = template.clone();
+            let mut coordinates_changed = false;
             egui::ScrollArea::vertical().max_height((full.y-245.0).max(100.0)).show(ui, |ui| {
+                let piece = &mut template.pieces[*selected];
                 for (i, point) in piece.outline.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         if ui.selectable_label(*selected_vertex == Some(i), format!("P{}",i+1)).clicked() { *selected_vertex=Some(i); }
-                        let mut changed = false;
-                        changed |= ui.add(egui::DragValue::new(&mut point.x).speed(0.5).prefix("X ")).changed();
-                        changed |= ui.add(egui::DragValue::new(&mut point.y).speed(0.5).prefix("Y ")).changed();
-                        if changed {
-                            if undo.last().is_none_or(|last| last != template) { undo.push(template.clone()); }
-                            redo.clear();
-                        }
+                        coordinates_changed |= ui.add(egui::DragValue::new(&mut point.x).speed(0.5).prefix("X ")).changed();
+                        coordinates_changed |= ui.add(egui::DragValue::new(&mut point.y).speed(0.5).prefix("Y ")).changed();
                     });
                 }
             });
+            if coordinates_changed { undo.push(snapshot); redo.clear(); }
             ui.separator();
-            if *preview_3d {
-                ui.label("3D preview");
-                let (r,_) = ui.allocate_exact_size(egui::vec2(right_w-8.0,125.0),egui::Sense::hover());
-                let p=ui.painter_at(r); p.rect_filled(r,4.0,egui::Color32::from_rgb(238,240,243));
-                draw_garment_placeholder(&p,r.shrink(10.0));
-                ui.small("Placeholder — simulation belum aktif");
-            }
             if let Err(error) = template.validate() { ui.colored_label(egui::Color32::LIGHT_RED,format!("Pola tidak valid: {error}")); }
         });
     });
