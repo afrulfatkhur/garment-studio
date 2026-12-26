@@ -1,6 +1,7 @@
 //! Format paket `.gstudio`.
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use garment_pattern::PatternTemplate;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -10,7 +11,7 @@ use std::{
 };
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 const MAX_ENTRY: u64 = 1024 * 1024;
 
@@ -23,6 +24,9 @@ pub struct Project {
     pub created_at: u64,
     #[serde(default)]
     pub updated_at: u64,
+    /// Master pattern snapshot used by this project. Missing in legacy v1 files.
+    #[serde(default)]
+    pub pattern: Option<PatternTemplate>,
 }
 
 pub(crate) fn now() -> u64 {
@@ -39,6 +43,7 @@ impl Project {
             name: name.into(),
             created_at: at,
             updated_at: at,
+            pattern: None,
         }
     }
     /// Salinan dengan ID baru.
@@ -112,7 +117,7 @@ pub(crate) fn load_with_fingerprint(path: &Path) -> Result<(Project, String)> {
     if manifest.format_version > FORMAT_VERSION {
         bail!("Project dibuat dengan versi aplikasi yang lebih baru");
     }
-    if manifest.format_version != FORMAT_VERSION {
+    if !(1..=FORMAT_VERSION).contains(&manifest.format_version) {
         bail!("Versi format tidak didukung");
     }
     Ok((entry(&mut zip, "project.json")?, hash))
