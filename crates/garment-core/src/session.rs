@@ -4,6 +4,7 @@ use crate::{
     save, Origin, Pending, Project, Recovery,
 };
 use anyhow::{bail, Result};
+use garment_pattern::PatternTemplate;
 use std::path::{Path, PathBuf};
 
 const MAX_NAME: usize = 120;
@@ -127,6 +128,14 @@ impl Session {
 
     pub fn is_dirty(&self) -> bool {
         self.saved.as_ref() != Some(&self.project)
+    }
+
+    /// Update the project-owned pattern snapshot without marking unchanged frames dirty.
+    pub fn set_pattern(&mut self, pattern: PatternTemplate) {
+        if self.project.pattern.as_ref() != Some(&pattern) {
+            self.project.pattern = Some(pattern);
+            self.project.updated_at = now();
+        }
     }
 
     pub fn rename(&mut self, name: &str) {
