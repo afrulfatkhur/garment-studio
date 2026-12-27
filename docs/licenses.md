@@ -287,3 +287,8 @@ lisensi SPDX tiap crate, **bukan** isi file lisensinya. Ini bukan nasihat hukum.
 | zopfli | 0.8.4 | Apache-2.0 |
 | zune-core | 0.5.6 | MIT OR Apache-2.0 OR Zlib |
 | zune-jpeg | 0.5.19 | MIT OR Apache-2.0 OR Zlib |
+
+## Aset font bawaan (`crates/garment-app/assets`)
+
+- Inter 4.1 (SIL OFL 1.1), lihat `Inter-LICENSE.txt`. Glyph area privat (U+E000–F8FF) dibuang agar tidak bentrok dengan ikon.
+- Lucide 0.460.0 (ISC), lihat `Lucide-LICENSE.txt`.

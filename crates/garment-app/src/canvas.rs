@@ -1,11 +1,8 @@
 //! Kanvas pola 2D: kamera, grid, penggaris, dan gambar komponen. Skala sama untuk semua komponen.
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Shape, Stroke, Vec2};
+use crate::theme::{self, Palette};
+use eframe::egui::{self, pos2, vec2, Align2, FontId, Pos2, Rect, Shape, Stroke, Vec2};
 use garment_pattern::{geometry, Piece, Point, Template};
 
-pub const BLUE: Color32 = Color32::from_rgb(78, 128, 196);
-const INK: Color32 = Color32::from_rgb(45, 48, 54);
-const FAINT: Color32 = Color32::from_rgb(178, 184, 194);
-const GRID: Color32 = Color32::from_rgb(232, 234, 238);
 const RULER: f32 = 22.0;
 /// Jarak tangkap pegangan dalam piksel.
 pub const HIT: f32 = 9.0;
@@ -90,6 +87,7 @@ fn draw_piece(
     painter: &egui::Painter,
     piece: &Piece,
     screen: impl Fn(Point) -> Pos2,
+    colors: &Palette,
     selected: bool,
     detail: bool,
     seam_allowance: bool,
@@ -100,9 +98,9 @@ fn draw_piece(
     let poly = piece.polygon();
     let points: Vec<Pos2> = poly.iter().map(|&p| screen(p)).collect();
     let fill = if selected {
-        Color32::from_rgb(220, 232, 248)
+        colors.selected
     } else {
-        Color32::WHITE
+        colors.surface
     };
     let mut mesh = egui::Mesh::default();
     for &p in &points {
@@ -112,12 +110,12 @@ fn draw_piece(
         mesh.add_triangle(a as u32, b as u32, c as u32);
     }
     painter.add(Shape::mesh(mesh));
-    let seam = Stroke::new(1.5_f32, if selected { BLUE } else { INK });
+    let seam = Stroke::new(1.5_f32, if selected { colors.accent } else { colors.text });
     painter.add(Shape::closed_line(points, seam));
     if !detail {
         return;
     }
-    let thin = Stroke::new(1.0_f32, FAINT);
+    let thin = Stroke::new(1.0_f32, colors.faint);
     if seam_allowance && piece.seam_allowance > 0.0 {
         let cut = geometry::offset(&poly, piece.seam_allowance);
         painter.add(Shape::closed_line(
@@ -134,7 +132,7 @@ fn draw_piece(
         if let Some([a, b]) = piece.grainline {
             // Kepala panah berukuran tetap, tidak membesar mengikuti panjang garis.
             let (from, to) = (screen(a), screen(b));
-            let line = Stroke::new(1.0_f32, FAINT);
+            let line = Stroke::new(1.0_f32, colors.faint);
             let back = (from - to).normalized() * 8.0;
             let side = back.rot90() * 0.5;
             painter.line_segment([from, to], line);
@@ -145,7 +143,7 @@ fn draw_piece(
     if notches {
         for notch in &piece.notches {
             if let Some(p) = piece.notch_point(notch) {
-                painter.circle_filled(screen(p), 3.0, INK);
+                painter.circle_filled(screen(p), 3.0, colors.text);
             }
         }
     }
@@ -162,10 +160,11 @@ pub fn preview(ui: &mut egui::Ui, template: &Template, size: Vec2) {
     let (lo, hi) = extent(&items);
     let camera = Camera::fit(lo, hi, rect.size(), 8.0);
     let painter = ui.painter_at(rect);
+    let colors = theme::palette(ui);
     for (piece, shift) in items {
         let screen = |p| camera.to_screen(rect.min, shifted(p, shift));
         draw_piece(
-            &painter, piece, screen, false, false, false, false, false, false,
+            &painter, piece, screen, colors, false, false, false, false, false, false,
         );
     }
 }
@@ -184,6 +183,10 @@ pub struct Canvas {
     pub notches: bool,
     pub grainline: bool,
     pub construction_lines: bool,
+    /// Faktor zoom dari tombol toolbar, diterapkan di tengah kanvas.
+    pub zoom_step: Option<f32>,
+    /// Posisi penunjuk di atas kanvas, untuk status bar.
+    pub cursor: Option<Point>,
 }
 
 impl Default for Canvas {
@@ -201,6 +204,8 @@ impl Default for Canvas {
             notches: true,
             grainline: true,
             construction_lines: true,
+            zoom_step: None,
+            cursor: None,
         }
     }
 }
@@ -270,8 +275,13 @@ impl Canvas {
             let (scroll, pinch) = ui.input(|input| (input.raw_scroll_delta.y, input.zoom_delta()));
             camera.zoom_at(rect.min, at, (scroll * 0.002).exp() * pinch);
         }
+        if let Some(factor) = self.zoom_step.take() {
+            camera.zoom_at(rect.min, rect.center(), factor);
+        }
         self.camera = Some(camera);
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(246, 247, 249));
+        self.cursor = response.hover_pos().map(|at| camera.to_world(rect.min, at));
+        let colors = theme::palette(ui);
+        painter.rect_filled(rect, 0.0, colors.bg);
 
         let grid_steps = if self.grid_cm {
             [10.0, 50.0, 100.0, 500.0, 1000.0, 5000.0]
@@ -295,7 +305,7 @@ impl Canvas {
             (first..=(b / step).floor() as i64).map(move |i| i as f64 * step)
         };
         if self.rulers {
-            let bar = Color32::from_rgb(238, 240, 243);
+            let bar = colors.surface;
             painter.rect_filled(
                 Rect::from_min_size(rect.min, vec2(rect.width(), RULER)),
                 0.0,
@@ -310,7 +320,7 @@ impl Canvas {
         for x in ticks(min.x, max.x) {
             let sx = camera.to_screen(rect.min, geometry::pt(x, 0.0)).x;
             if self.grid {
-                painter.vline(sx, rect.y_range(), Stroke::new(1.0_f32, GRID));
+                painter.vline(sx, rect.y_range(), Stroke::new(1.0_f32, colors.grid));
             }
             if self.rulers && sx > rect.left() + RULER {
                 let text = format!("{:.0}{unit_suffix}", x / unit_scale);
@@ -320,14 +330,14 @@ impl Canvas {
                     Align2::CENTER_TOP,
                     text,
                     FontId::proportional(10.0),
-                    INK,
+                    colors.muted,
                 );
             }
         }
         for y in ticks(min.y, max.y) {
             let sy = camera.to_screen(rect.min, geometry::pt(0.0, y)).y;
             if self.grid {
-                painter.hline(rect.x_range(), sy, Stroke::new(1.0_f32, GRID));
+                painter.hline(rect.x_range(), sy, Stroke::new(1.0_f32, colors.grid));
             }
             if self.rulers && sy > rect.top() + RULER {
                 let text = format!("{:.0}{unit_suffix}", y / unit_scale);
@@ -337,7 +347,7 @@ impl Canvas {
                     Align2::LEFT_CENTER,
                     text,
                     FontId::proportional(10.0),
-                    INK,
+                    colors.muted,
                 );
             }
         }
@@ -350,6 +360,7 @@ impl Canvas {
                 &painter,
                 piece,
                 screen,
+                colors,
                 selected == Some(i),
                 true,
                 self.seam_allowance,
@@ -375,16 +386,9 @@ impl Canvas {
                 Align2::CENTER_TOP,
                 label.join("  "),
                 FontId::proportional(13.0),
-                INK,
+                colors.text,
             );
         }
-        painter.text(
-            rect.right_top() + vec2(-8.0, 6.0),
-            Align2::RIGHT_TOP,
-            format!("Zoom {:.0}%", camera.scale * 100.0),
-            FontId::proportional(11.0),
-            INK,
-        );
         Frame {
             response,
             camera,
