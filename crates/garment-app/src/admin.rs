@@ -25,7 +25,6 @@ pub struct Admin {
     /// Versi terbit/nonaktif yang dipilih di daftar.
     picked: Option<Entry>,
     piece: usize,
-    piece_selected: bool,
     vertex: usize,
     selected_vertices: HashSet<usize>,
     drag: Option<Handle>,
@@ -73,25 +72,27 @@ fn closest_edge(
     shift: Point,
     at: egui::Pos2,
 ) -> Option<(usize, f64, f32)> {
-    (0..piece.outline.len())
-        .flat_map(|i| {
-            let line = piece.edge_line(i);
-            line.windows(2).enumerate().map(move |(segment, points)| {
-                let a = frame.screen(crate::canvas::shifted(points[0], shift));
-                let b = frame.screen(crate::canvas::shifted(points[1], shift));
-                let delta = b - a;
-                let length = delta.length_sq();
-                let along = if length > 0.0 {
-                    ((at - a).dot(delta) / length).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let distance = a.distance(a + delta * along);
-                let t = (segment as f64 + f64::from(along)) / (line.len() - 1) as f64;
-                (i, t, distance)
-            })
-        })
-        .min_by(|a, b| a.2.total_cmp(&b.2))
+    let mut closest = None;
+    for i in 0..piece.outline.len() {
+        let line = piece.edge_line(i);
+        for (segment, points) in line.windows(2).enumerate() {
+            let a = frame.screen(crate::canvas::shifted(points[0], shift));
+            let b = frame.screen(crate::canvas::shifted(points[1], shift));
+            let delta = b - a;
+            let length = delta.length_sq();
+            let along = if length > 0.0 {
+                ((at - a).dot(delta) / length).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let distance = a.distance(a + delta * along);
+            let t = (segment as f64 + f64::from(along)) / (line.len() - 1) as f64;
+            if closest.is_none_or(|candidate: (usize, f64, f32)| distance < candidate.2) {
+                closest = Some((i, t, distance));
+            }
+        }
+    }
+    closest
 }
 
 impl Admin {
@@ -113,7 +114,6 @@ impl Admin {
         });
         self.picked = None;
         self.piece = 0;
-        self.piece_selected = true;
         self.vertex = 0;
         self.selected_vertices.clear();
         self.canvas.fit();
@@ -132,7 +132,6 @@ impl Admin {
                     self.draft = None;
                     self.picked = Some(entry);
                     self.piece = 0;
-                    self.piece_selected = false;
                     self.selected_vertices.clear();
                     self.canvas.fit();
                 }
@@ -330,12 +329,8 @@ impl Admin {
         ui.separator();
         ui.strong("Komponen");
         for (i, p) in d.work.pieces.iter().enumerate() {
-            if ui
-                .selectable_label(self.piece_selected && self.piece == i, &p.name)
-                .clicked()
-            {
+            if ui.selectable_label(self.piece == i, &p.name).clicked() {
                 self.piece = i;
-                self.piece_selected = true;
                 self.vertex = 0;
                 self.selected_vertices.clear();
                 self.canvas.fit();
@@ -356,7 +351,6 @@ impl Admin {
                     200.0,
                 ));
                 self.piece = d.work.pieces.len() - 1;
-                self.piece_selected = true;
                 self.vertex = 0;
                 self.selected_vertices.clear();
                 self.canvas.fit();
@@ -373,7 +367,6 @@ impl Admin {
                 copy.name = format!("{} salinan", copy.name);
                 d.work.pieces.push(copy);
                 self.piece = d.work.pieces.len() - 1;
-                self.piece_selected = true;
                 self.vertex = 0;
                 self.selected_vertices.clear();
             }
@@ -408,13 +401,32 @@ impl Admin {
             }
         });
         self.piece = self.piece.min(d.work.pieces.len().saturating_sub(1));
-        if !self.piece_selected {
-            ui.label("Pilih komponen pada kanvas atau daftar.");
-            return command;
-        }
         let piece = d.work.pieces.get_mut(self.piece)?;
         ui.separator();
         ui.text_edit_singleline(&mut piece.name);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut piece.visible, "Tampil");
+            ui.checkbox(&mut piece.locked, "Kunci");
+        });
+        let (lo, hi) = piece.bounds();
+        let mut position = [lo.x, lo.y];
+        ui.horizontal(|ui| {
+            ui.label("Posisi kiri atas mm");
+            let x_changed = ui.add(egui::DragValue::new(&mut position[0])).changed();
+            let y_changed = ui.add(egui::DragValue::new(&mut position[1])).changed();
+            if x_changed || y_changed {
+                piece.translate(geometry::pt(position[0] - lo.x, position[1] - lo.y));
+            }
+        });
+        ui.label(format!(
+            "Ukuran {:.1} × {:.1} cm",
+            (hi.x - lo.x) / 10.0,
+            (hi.y - lo.y) / 10.0
+        ));
+        if ui.button("Zoom ke komponen").clicked() {
+            self.canvas
+                .zoom_to_selection(piece.bounds().0, piece.bounds().1);
+        }
         ui.horizontal(|ui| {
             ui.label("Kampuh mm");
             ui.add(egui::DragValue::new(&mut piece.seam_allowance).range(0.0..=50.0));
@@ -555,7 +567,15 @@ impl Admin {
                 self.canvas.fit();
             }
             ui.checkbox(&mut self.canvas.grid, "Grid");
+            ui.checkbox(&mut self.canvas.grid_cm, "cm");
             ui.checkbox(&mut self.canvas.dimensions, "Dimensi cm");
+            ui.checkbox(&mut self.canvas.seam_allowance, "Kampuh");
+            ui.checkbox(&mut self.canvas.notches, "Notch");
+            ui.checkbox(&mut self.canvas.grainline, "Grainline");
+            ui.checkbox(&mut self.canvas.construction_lines, "Garis dalam");
+            if let Some(zoom) = self.canvas.zoom_percent() {
+                ui.label(format!("{zoom:.0}%"));
+            }
         });
         if d.work.pieces.is_empty() {
             return;
@@ -565,7 +585,7 @@ impl Admin {
         let items: Vec<_> = d.work.pieces.iter().zip(shifts.iter().copied()).collect();
         let selected_shift = shifts[self.piece];
         let mut handles = Vec::new();
-        if self.piece_selected {
+        if !d.work.pieces.is_empty() {
             let piece = &d.work.pieces[self.piece];
             for (i, vertex) in piece.outline.iter().enumerate() {
                 if let Some([a, b]) = vertex.curve {
@@ -593,12 +613,9 @@ impl Admin {
             .iter()
             .map(|(_, point)| crate::canvas::shifted(*point, selected_shift))
             .collect();
-        let frame = self.canvas.show(
-            ui,
-            &items,
-            self.piece_selected.then_some(self.piece),
-            &display_handles,
-        );
+        let frame = self
+            .canvas
+            .show(ui, &items, Some(self.piece), &display_handles);
         drop(items);
 
         let pointer = frame.response.interact_pointer_pos();
@@ -660,7 +677,6 @@ impl Admin {
                         self.selected_vertices.insert(i);
                     }
                     self.vertex = i;
-                    self.piece_selected = true;
                     if frame.response.drag_started() {
                         self.drag_vertices = self
                             .selected_vertices
@@ -672,7 +688,10 @@ impl Admin {
                     if let Some((index, t, distance)) =
                         closest_edge(piece, &frame, selected_shift, at)
                     {
-                        if self.piece_selected && distance <= HIT && (0.02..0.98).contains(&t) {
+                        if self.selected_vertices.len() == 1
+                            && distance <= HIT
+                            && (0.02..0.98).contains(&t)
+                        {
                             if let Some(inserted) = piece.split_edge_at(index, t) {
                                 self.vertex = inserted;
                                 self.selected_vertices.clear();
@@ -681,16 +700,13 @@ impl Admin {
                         } else {
                             if let Some(index) = piece_under_pointer {
                                 self.piece = index;
-                                self.piece_selected = true;
                                 self.vertex = 0;
                                 self.selected_vertices.clear();
                             } else {
-                                self.piece_selected = false;
                                 self.selected_vertices.clear();
                             }
                         }
                     } else {
-                        self.piece_selected = false;
                         self.selected_vertices.clear();
                     }
                 }
@@ -704,44 +720,46 @@ impl Admin {
         ) {
             let world = frame.world(at);
             let mut local = geometry::pt(world.x - selected_shift.x, world.y - selected_shift.y);
-            match handle {
-                Handle::Vertex(active) => {
-                    let initial = self
-                        .drag_vertices
-                        .iter()
-                        .find(|(index, _)| *index == active)
-                        .map(|(_, point)| *point)
-                        .unwrap_or(piece.outline[active].point);
-                    let mut delta = geometry::pt(local.x - start.x, local.y - start.y);
-                    if self.snap_grid {
-                        let target = geometry::pt(
-                            (initial.x + delta.x).round(),
-                            (initial.y + delta.y).round(),
-                        );
-                        delta = geometry::pt(target.x - initial.x, target.y - initial.y);
+            if !piece.locked {
+                match handle {
+                    Handle::Vertex(active) => {
+                        let initial = self
+                            .drag_vertices
+                            .iter()
+                            .find(|(index, _)| *index == active)
+                            .map(|(_, point)| *point)
+                            .unwrap_or(piece.outline[active].point);
+                        let mut delta = geometry::pt(local.x - start.x, local.y - start.y);
+                        if self.snap_grid {
+                            let target = geometry::pt(
+                                (initial.x + delta.x).round(),
+                                (initial.y + delta.y).round(),
+                            );
+                            delta = geometry::pt(target.x - initial.x, target.y - initial.y);
+                        }
+                        for &(index, point) in &self.drag_vertices {
+                            move_vertex(
+                                piece,
+                                index,
+                                geometry::pt(point.x + delta.x, point.y + delta.y),
+                            );
+                        }
                     }
-                    for &(index, point) in &self.drag_vertices {
-                        move_vertex(
-                            piece,
-                            index,
-                            geometry::pt(point.x + delta.x, point.y + delta.y),
-                        );
+                    Handle::Control(index, control) => {
+                        if self.snap_grid {
+                            local = geometry::pt(local.x.round(), local.y.round());
+                        }
+                        if let Some(curve) = &mut piece.outline[index].curve {
+                            curve[control] = local;
+                        }
                     }
-                }
-                Handle::Control(index, control) => {
-                    if self.snap_grid {
-                        local = geometry::pt(local.x.round(), local.y.round());
-                    }
-                    if let Some(curve) = &mut piece.outline[index].curve {
-                        curve[control] = local;
-                    }
-                }
-                Handle::Grain(end) => {
-                    if self.snap_grid {
-                        local = geometry::pt(local.x.round(), local.y.round());
-                    }
-                    if let Some(grainline) = &mut piece.grainline {
-                        grainline[end] = local;
+                    Handle::Grain(end) => {
+                        if self.snap_grid {
+                            local = geometry::pt(local.x.round(), local.y.round());
+                        }
+                        if let Some(grainline) = &mut piece.grainline {
+                            grainline[end] = local;
+                        }
                     }
                 }
             }

@@ -8,6 +8,8 @@ fn piece(id: &str, name: &str, sides: &[Side], grain: [Point; 2], material: &str
     Piece {
         id: id.into(),
         name: name.into(),
+        visible: true,
+        locked: false,
         outline: sides
             .iter()
             .map(|&(x, y, edge, curve)| Vertex {

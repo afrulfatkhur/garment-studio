@@ -22,6 +22,10 @@ pub struct Notch {
 pub struct Piece {
     pub id: String,
     pub name: String,
+    #[serde(default = "default_visible")]
+    pub visible: bool,
+    #[serde(default)]
+    pub locked: bool,
     /// Garis jahit. Garis potong = outline + seam_allowance.
     pub outline: Vec<Vertex>,
     pub seam_allowance: f64,
@@ -45,6 +49,10 @@ pub struct Template {
 }
 
 const CURVE_STEPS: usize = 16;
+
+fn default_visible() -> bool {
+    true
+}
 
 impl Piece {
     pub fn control_points(&self, i: usize) -> [Point; 4] {
@@ -107,7 +115,7 @@ impl Piece {
 
     /// Sisipkan titik pada parameter kurva dan pecah kurva tanpa mengubah bentuk.
     pub fn split_edge_at(&mut self, i: usize, t: f64) -> Option<usize> {
-        if i >= self.outline.len() || !t.is_finite() || !(0.0..1.0).contains(&t) {
+        if i >= self.outline.len() || !t.is_finite() || !(0.0 < t && t < 1.0) {
             return None;
         }
         let p = self.control_points(i);
@@ -228,6 +236,8 @@ impl Piece {
         Self {
             id,
             name: name.into(),
+            visible: true,
+            locked: false,
             outline: vec![
                 corner(0.0, 0.0, "atas"),
                 corner(w, 0.0, "kanan"),

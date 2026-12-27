@@ -31,6 +31,8 @@ impl From<LegacyTemplate> for Template {
         let piece = |p: OldPiece| Piece {
             id: p.id,
             name: p.name,
+            visible: true,
+            locked: false,
             outline: p
                 .outline
                 .iter()

@@ -85,12 +85,17 @@ fn extent(items: &[(&Piece, Point)]) -> (Point, Point) {
     geometry::bounds(&corners)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_piece(
     painter: &egui::Painter,
     piece: &Piece,
     screen: impl Fn(Point) -> Pos2,
     selected: bool,
     detail: bool,
+    seam_allowance: bool,
+    construction_lines: bool,
+    grainline: bool,
+    notches: bool,
 ) {
     let poly = piece.polygon();
     let points: Vec<Pos2> = poly.iter().map(|&p| screen(p)).collect();
@@ -113,29 +118,35 @@ fn draw_piece(
         return;
     }
     let thin = Stroke::new(1.0_f32, FAINT);
-    if piece.seam_allowance > 0.0 {
+    if seam_allowance && piece.seam_allowance > 0.0 {
         let cut = geometry::offset(&poly, piece.seam_allowance);
         painter.add(Shape::closed_line(
             cut.into_iter().map(&screen).collect(),
             thin,
         ));
     }
-    for line in &piece.internal_lines {
-        painter.add(Shape::line(line.iter().map(|&p| screen(p)).collect(), thin));
+    if construction_lines {
+        for line in &piece.internal_lines {
+            painter.add(Shape::line(line.iter().map(|&p| screen(p)).collect(), thin));
+        }
     }
-    if let Some([a, b]) = piece.grainline {
-        // Kepala panah berukuran tetap, tidak membesar mengikuti panjang garis.
-        let (from, to) = (screen(a), screen(b));
-        let line = Stroke::new(1.0_f32, FAINT);
-        let back = (from - to).normalized() * 8.0;
-        let side = back.rot90() * 0.5;
-        painter.line_segment([from, to], line);
-        painter.line_segment([to, to + back + side], line);
-        painter.line_segment([to, to + back - side], line);
+    if grainline {
+        if let Some([a, b]) = piece.grainline {
+            // Kepala panah berukuran tetap, tidak membesar mengikuti panjang garis.
+            let (from, to) = (screen(a), screen(b));
+            let line = Stroke::new(1.0_f32, FAINT);
+            let back = (from - to).normalized() * 8.0;
+            let side = back.rot90() * 0.5;
+            painter.line_segment([from, to], line);
+            painter.line_segment([to, to + back + side], line);
+            painter.line_segment([to, to + back - side], line);
+        }
     }
-    for notch in &piece.notches {
-        if let Some(p) = piece.notch_point(notch) {
-            painter.circle_filled(screen(p), 3.0, INK);
+    if notches {
+        for notch in &piece.notches {
+            if let Some(p) = piece.notch_point(notch) {
+                painter.circle_filled(screen(p), 3.0, INK);
+            }
         }
     }
 }
@@ -153,29 +164,43 @@ pub fn preview(ui: &mut egui::Ui, template: &Template, size: Vec2) {
     let painter = ui.painter_at(rect);
     for (piece, shift) in items {
         let screen = |p| camera.to_screen(rect.min, shifted(p, shift));
-        draw_piece(&painter, piece, screen, false, false);
+        draw_piece(
+            &painter, piece, screen, false, false, false, false, false, false,
+        );
     }
 }
 
 pub struct Canvas {
     camera: Option<Camera>,
+    fit_request: Option<(Point, Point)>,
     /// Seretan yang sedang berjalan dimulai di atas pegangan, jadi tidak menggeser kanvas.
     grabbed: bool,
     pub grid: bool,
+    pub grid_cm: bool,
     pub rulers: bool,
     pub names: bool,
     pub dimensions: bool,
+    pub seam_allowance: bool,
+    pub notches: bool,
+    pub grainline: bool,
+    pub construction_lines: bool,
 }
 
 impl Default for Canvas {
     fn default() -> Self {
         Self {
             camera: None,
+            fit_request: None,
             grabbed: false,
             grid: true,
+            grid_cm: false,
             rulers: true,
             names: true,
             dimensions: false,
+            seam_allowance: true,
+            notches: true,
+            grainline: true,
+            construction_lines: true,
         }
     }
 }
@@ -198,6 +223,15 @@ impl Frame {
 impl Canvas {
     pub fn fit(&mut self) {
         self.camera = None;
+        self.fit_request = None;
+    }
+
+    pub fn zoom_to_selection(&mut self, lo: Point, hi: Point) {
+        self.fit_request = Some((lo, hi));
+    }
+
+    pub fn zoom_percent(&self) -> Option<f32> {
+        self.camera.map(|camera| camera.scale * 100.0)
     }
 
     /// Gambar komponen. Seretan yang berawal di salah satu titik `handles` tidak menggeser kanvas.
@@ -208,36 +242,50 @@ impl Canvas {
         selected: Option<usize>,
         handles: &[Point],
     ) -> Frame {
-        let (response, painter) =
-            ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
+        let (response, painter) = ui.allocate_painter(
+            ui.available_size(),
+            egui::Sense::click_and_drag().union(egui::Sense::drag()),
+        );
         let rect = response.rect;
         let (lo, hi) = extent(items);
+        let fit_bounds = self.fit_request.take().unwrap_or((lo, hi));
+        let pan_mode =
+            ui.input(|input| input.pointer.middle_down() || input.key_down(egui::Key::Space));
         let mut camera = self
             .camera
-            .unwrap_or_else(|| Camera::fit(lo, hi, rect.size(), 40.0));
+            .unwrap_or_else(|| Camera::fit(fit_bounds.0, fit_bounds.1, rect.size(), 40.0));
         if response.drag_started() {
-            // Diperiksa sebelum kamera bergeser, memakai titik tekan awal.
-            self.grabbed = ui.input(|i| i.pointer.press_origin()).is_some_and(|at| {
-                handles
-                    .iter()
-                    .any(|&p| camera.to_screen(rect.min, p).distance(at) <= HIT)
-            });
+            let press = ui.input(|input| input.pointer.press_origin());
+            self.grabbed = pan_mode
+                || press.is_some_and(|at| {
+                    handles
+                        .iter()
+                        .any(|&p| camera.to_screen(rect.min, p).distance(at) <= HIT)
+                });
         }
-        if response.dragged() && !self.grabbed {
+        if response.dragged() && (pan_mode || !self.grabbed) {
             camera.offset += response.drag_delta();
         }
         if let Some(at) = response.hover_pos() {
-            let (scroll, pinch) = ui.input(|i| (i.raw_scroll_delta.y, i.zoom_delta()));
+            let (scroll, pinch) = ui.input(|input| (input.raw_scroll_delta.y, input.zoom_delta()));
             camera.zoom_at(rect.min, at, (scroll * 0.002).exp() * pinch);
         }
         self.camera = Some(camera);
         painter.rect_filled(rect, 0.0, Color32::from_rgb(246, 247, 249));
 
-        // Jarak garis dipilih agar tidak terlalu rapat.
-        let step = [10.0, 50.0, 100.0, 500.0, 1000.0, 5000.0]
+        let grid_steps = if self.grid_cm {
+            [10.0, 50.0, 100.0, 500.0, 1000.0, 5000.0]
+        } else {
+            [1.0, 10.0, 50.0, 100.0, 500.0, 1000.0]
+        };
+        let step = grid_steps
             .into_iter()
             .find(|s| *s as f32 * camera.scale >= 40.0)
-            .unwrap_or(5000.0);
+            .unwrap_or(1000.0);
+        let unit_scale = if self.grid_cm { 10.0 } else { 1.0 };
+        let unit_suffix = if self.grid_cm { " cm" } else { " mm" };
+
+        // Jarak garis dipilih agar tidak terlalu rapat.
         let (min, max) = (
             camera.to_world(rect.min, rect.min),
             camera.to_world(rect.min, rect.max),
@@ -265,7 +313,7 @@ impl Canvas {
                 painter.vline(sx, rect.y_range(), Stroke::new(1.0_f32, GRID));
             }
             if self.rulers && sx > rect.left() + RULER {
-                let text = format!("{}", (x / 10.0).round());
+                let text = format!("{:.0}{unit_suffix}", x / unit_scale);
                 let at = pos2(sx, rect.top() + 3.0);
                 painter.text(
                     at,
@@ -282,7 +330,7 @@ impl Canvas {
                 painter.hline(rect.x_range(), sy, Stroke::new(1.0_f32, GRID));
             }
             if self.rulers && sy > rect.top() + RULER {
-                let text = format!("{}", (y / 10.0).round());
+                let text = format!("{:.0}{unit_suffix}", y / unit_scale);
                 let at = pos2(rect.left() + 2.0, sy);
                 painter.text(
                     at,
@@ -294,8 +342,21 @@ impl Canvas {
             }
         }
         for (i, (piece, shift)) in items.iter().enumerate() {
+            if !piece.visible {
+                continue;
+            }
             let screen = |p| camera.to_screen(rect.min, shifted(p, *shift));
-            draw_piece(&painter, piece, screen, selected == Some(i), true);
+            draw_piece(
+                &painter,
+                piece,
+                screen,
+                selected == Some(i),
+                true,
+                self.seam_allowance,
+                self.construction_lines,
+                self.grainline,
+                self.notches,
+            );
             let (lo, hi) = piece.bounds();
             let mut label = Vec::new();
             if self.names {
@@ -317,6 +378,13 @@ impl Canvas {
                 INK,
             );
         }
+        painter.text(
+            rect.right_top() + vec2(-8.0, 6.0),
+            Align2::RIGHT_TOP,
+            format!("Zoom {:.0}%", camera.scale * 100.0),
+            FontId::proportional(11.0),
+            INK,
+        );
         Frame {
             response,
             camera,
