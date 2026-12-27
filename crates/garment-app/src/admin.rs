@@ -1,15 +1,17 @@
 //! Pattern Admin (hanya dengan `--admin`): draf, edit geometri, terbitkan.
 use crate::{
     canvas::{Canvas, HIT},
+    draw::{Draw, Drawn},
     icons::Icon,
     status_bar, theme,
     toolbar::{self, item, unavailable, Tool},
+    transform::{self, Op, Transform},
     widgets::{self, Size},
 };
 use anyhow::Result;
 use eframe::egui::{self, Stroke};
 use garment_pattern::{geometry, validate, Entry, Library, Notch, Piece, Point, Status, Template};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 struct Draft {
     saved: Template,
@@ -68,7 +70,19 @@ pub struct Admin {
     queued: Option<Command>,
     /// Dok menampilkan daftar pola, bukan objek yang dibuka.
     show_library: bool,
-    clipboard: Option<Piece>,
+    clipboard: Vec<(Piece, Point)>,
+    /// Komponen terpilih tambahan selain `piece`.
+    also: HashSet<usize>,
+    /// Posisi tampil per ID komponen, tetap selama draf terbuka.
+    shifts: HashMap<String, Point>,
+    draw: Draw,
+    transform: Transform,
+    /// Komponen sedang digeser: titik dunia terakhir.
+    moving: Option<Point>,
+    /// Rotasi dengan seretan: template awal dan sudut awal (radian).
+    turning: Option<(Template, f64)>,
+    pivot_drag: bool,
+    note: Option<String>,
 }
 
 fn resize_bounds(
@@ -100,6 +114,26 @@ fn resize_bounds(
             | ResizeHandle::Bottom
             | ResizeHandle::BottomLeft
     );
+    let corner = matches!(
+        handle,
+        ResizeHandle::TopLeft
+            | ResizeHandle::TopRight
+            | ResizeHandle::BottomRight
+            | ResizeHandle::BottomLeft
+    );
+    if symmetric && corner {
+        let half_width = ((hi.x - lo.x) / 2.0).max(min_size / 2.0);
+        let half_height = ((hi.y - lo.y) / 2.0).max(min_size / 2.0);
+        let scale_x = (pointer.x - center.x).abs() / half_width;
+        let scale_y = (pointer.y - center.y).abs() / half_height;
+        let scale = scale_x.max(scale_y).max(min_size / (2.0 * half_width));
+        let width = half_width * scale;
+        let height = half_height * scale;
+        return (
+            geometry::pt(center.x - width, center.y - height),
+            geometry::pt(center.x + width, center.y + height),
+        );
+    }
     if horizontal {
         let left = matches!(
             handle,
@@ -206,6 +240,7 @@ fn closest_edge(
             }
         }
     }
+
     closest
 }
 
@@ -259,6 +294,182 @@ impl Admin {
         self.draft.as_ref().is_some_and(|d| d.work != d.saved)
     }
 
+    /// Posisi tampil; komponen baru memakai tata letak otomatis sekali saja.
+    fn shifts_for(&mut self, pieces: &[Piece]) -> Vec<Point> {
+        let auto = crate::canvas::layout(pieces);
+        pieces
+            .iter()
+            .zip(auto)
+            .map(|(p, s)| *self.shifts.entry(p.id.clone()).or_insert(s))
+            .collect()
+    }
+
+    fn selection(&self, count: usize) -> Vec<usize> {
+        let mut all: Vec<usize> = self.also.iter().copied().chain([self.piece]).collect();
+        all.retain(|&i| i < count);
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    fn choose(&mut self, index: usize, extend: bool) {
+        if !extend {
+            self.also.clear();
+        } else if index != self.piece {
+            if !self.also.remove(&index) {
+                self.also.insert(self.piece);
+            } else {
+                return;
+            }
+        }
+        self.also.remove(&index);
+        self.piece = index;
+        self.vertex = 0;
+        self.selected_vertices.clear();
+        self.transform.custom = None;
+    }
+
+    fn operate(&mut self, op: Op) {
+        let Some(template) = self.draft.as_ref().map(|d| d.work.clone()) else {
+            return;
+        };
+        let shifts = self.shifts_for(&template.pieces);
+        let selection = self.selection(template.pieces.len());
+        let (lo, hi) = transform::bounds(&template, &selection, &shifts);
+        let pivot = self.transform.pivot(lo, hi);
+        if let Some(d) = &mut self.draft {
+            match transform::apply(&mut d.work, &selection, &shifts, pivot, op) {
+                Ok(()) => {
+                    if matches!(op, Op::Scale(..)) {
+                        (self.transform.sx, self.transform.sy) = (100.0, 100.0);
+                    }
+                }
+                Err(e) => self.note = Some(e),
+            }
+        }
+    }
+
+    fn copy_selection(&mut self) {
+        let Some(pieces) = self.draft.as_ref().map(|d| d.work.pieces.clone()) else {
+            return;
+        };
+        let shifts = self.shifts_for(&pieces);
+        self.clipboard = self
+            .selection(pieces.len())
+            .into_iter()
+            .map(|i| (pieces[i].clone(), shifts[i]))
+            .collect();
+    }
+
+    /// Tempel salinan, digeser 20 mm dari aslinya di layar.
+    fn paste(&mut self, items: Vec<(Piece, Point)>) {
+        let Some(d) = &mut self.draft else { return };
+        let mut added = Vec::new();
+        for (mut copy, shift) in items {
+            if d.work.pieces.len() >= 64 {
+                self.note = Some("Maksimal 64 komponen".into());
+                break;
+            }
+            copy.id = format!("piece-{}", next_piece(&d.work));
+            copy.name = format!("{} salinan", copy.name);
+            self.shifts.insert(
+                copy.id.clone(),
+                geometry::pt(shift.x + 20.0, shift.y + 20.0),
+            );
+            d.work.pieces.push(copy);
+            added.push(d.work.pieces.len() - 1);
+        }
+        if let Some(&first) = added.first() {
+            self.piece = first;
+            self.also = added.into_iter().skip(1).collect();
+            self.selected_vertices.clear();
+        }
+    }
+
+    fn duplicate(&mut self) {
+        let keep = std::mem::take(&mut self.clipboard);
+        self.copy_selection();
+        let items = std::mem::replace(&mut self.clipboard, keep);
+        self.paste(items);
+    }
+
+    fn delete_selection(&mut self) {
+        let Some(count) = self.draft.as_ref().map(|d| d.work.pieces.len()) else {
+            return;
+        };
+        let selection = self.selection(count);
+        let Some(d) = &mut self.draft else { return };
+        if self.canvas.tool == Tool::Node && !self.selected_vertices.is_empty() {
+            let Some(piece) = d.work.pieces.get_mut(self.piece) else {
+                return;
+            };
+            let mut remove: Vec<usize> = self.selected_vertices.drain().collect();
+            remove.sort_unstable_by(|a, b| b.cmp(a));
+            for i in remove {
+                piece.remove_vertex(i);
+            }
+            self.vertex = 0;
+            return;
+        }
+        if selection.len() >= d.work.pieces.len() {
+            self.note = Some("Pola harus punya minimal satu komponen".into());
+            return;
+        }
+        for i in selection.into_iter().rev() {
+            d.work.pieces.remove(i);
+        }
+        self.also.clear();
+        self.piece = self.piece.min(d.work.pieces.len() - 1);
+        self.selected_vertices.clear();
+    }
+
+    /// Masukkan hasil alat gambar ke draf.
+    fn insert(&mut self, drawn: Drawn) {
+        let Some(template) = self.draft.as_ref().map(|d| d.work.clone()) else {
+            return;
+        };
+        let shifts = self.shifts_for(&template.pieces);
+        let Some(d) = &mut self.draft else { return };
+        match drawn {
+            Drawn::Closed(outline, name) => {
+                let n = next_piece(&d.work);
+                let mut piece =
+                    Piece::rectangle(format!("piece-{n}"), &format!("{name} {n}"), 10.0, 10.0);
+                piece.outline = outline;
+                if let Some(e) = garment_pattern::shapes::check(&d.work, &piece).first() {
+                    self.note = Some(format!("Bentuk tidak dibuat â€” {e}"));
+                    return;
+                }
+                if d.work.pieces.len() >= 64 {
+                    self.note = Some("Maksimal 64 komponen".into());
+                    return;
+                }
+                // Koordinat dunia disimpan apa adanya, sehingga tidak melompat.
+                self.shifts.insert(piece.id.clone(), geometry::pt(0.0, 0.0));
+                d.work.pieces.push(piece);
+                self.piece = d.work.pieces.len() - 1;
+                self.also.clear();
+                self.vertex = 0;
+                self.selected_vertices.clear();
+            }
+            Drawn::Open(points) => {
+                let shift = shifts[self.piece];
+                let line: Vec<Point> = points
+                    .iter()
+                    .map(|p| geometry::pt(p.x - shift.x, p.y - shift.y))
+                    .collect();
+                let piece = &mut d.work.pieces[self.piece];
+                let poly = piece.polygon();
+                if line.iter().all(|&p| geometry::contains(&poly, p)) {
+                    piece.internal_lines.push(line);
+                } else {
+                    self.note =
+                        Some("Garis terbuka harus seluruhnya di dalam komponen terpilih".into());
+                }
+            }
+        }
+    }
+
     pub fn discard(&mut self) {
         self.draft = None;
         self.picked = None;
@@ -274,6 +485,9 @@ impl Admin {
         self.picked = None;
         self.piece = 0;
         self.vertex = 0;
+        self.also.clear();
+        self.shifts.clear();
+        self.draw.cancel();
         self.selected_vertices.clear();
         self.canvas.fit();
         self.canvas.tool = Tool::Node;
@@ -293,6 +507,7 @@ impl Admin {
                     self.draft = None;
                     self.picked = Some(entry);
                     self.piece = 0;
+                    self.also.clear();
                     self.selected_vertices.clear();
                     self.canvas.fit();
                     self.canvas.tool = Tool::Select;
@@ -343,6 +558,7 @@ impl Admin {
                 if let Some(d) = &mut self.draft {
                     if let Some(previous) = d.undo.pop() {
                         d.redo.push(std::mem::replace(&mut d.work, previous));
+                        self.also.clear();
                     }
                 }
             }
@@ -350,6 +566,7 @@ impl Admin {
                 if let Some(d) = &mut self.draft {
                     if let Some(next) = d.redo.pop() {
                         d.undo.push(std::mem::replace(&mut d.work, next));
+                        self.also.clear();
                     }
                 }
             }
@@ -359,40 +576,83 @@ impl Admin {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) -> Option<Command> {
-        if ctx.wants_keyboard_input() || !ctx.input(|i| i.modifiers.command) {
+        use egui::{Event, Key};
+        if ctx.wants_keyboard_input() {
             return None;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
-            return Some(Command::Undo);
+        let (command, shift, events) =
+            ctx.input(|i| (i.modifiers.command, i.modifiers.shift, i.events.clone()));
+        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+        // Salin/potong/tempel datang sebagai event khusus, bukan penekanan tombol.
+        let mut copied = false;
+        for event in &events {
+            match event {
+                Event::Copy => {
+                    self.copy_selection();
+                    copied = true;
+                }
+                Event::Cut => {
+                    self.copy_selection();
+                    self.canvas.tool = Tool::Select;
+                    self.delete_selection();
+                    copied = true;
+                }
+                Event::Paste(_) => self.paste(self.clipboard.clone()),
+                _ => {}
+            }
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Y)) {
-            return Some(Command::Redo);
+        if copied && !self.clipboard.is_empty() {
+            // Event tempel hanya muncul bila clipboard sistem berisi teks.
+            ctx.copy_text("Komponen Garment Studio".into());
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::S)) {
-            return Some(Command::Save);
-        }
-        let Some(draft) = &mut self.draft else {
+        if command {
+            if pressed(Key::Z) {
+                return Some(Command::Undo);
+            }
+            if pressed(Key::Y) {
+                return Some(Command::Redo);
+            }
+            if pressed(Key::S) {
+                return Some(Command::Save);
+            }
+            if pressed(Key::D) {
+                self.duplicate();
+            }
+            if pressed(Key::A) {
+                if let Some(d) = &self.draft {
+                    self.also = (0..d.work.pieces.len()).collect();
+                }
+            }
             return None;
-        };
-        if ctx.input(|i| i.key_pressed(egui::Key::C)) {
-            self.clipboard = draft.work.pieces.get(self.piece).cloned();
-        } else if ctx.input(|i| i.key_pressed(egui::Key::X)) {
-            self.clipboard = draft.work.pieces.get(self.piece).cloned();
-            if draft.work.pieces.len() > 1 {
-                draft.work.pieces.remove(self.piece);
-                self.piece = self.piece.min(draft.work.pieces.len() - 1);
-                self.selected_vertices.clear();
+        }
+        if pressed(Key::Plus) || pressed(Key::Equals) {
+            self.canvas.zoom_step = Some(1.25);
+        }
+        if pressed(Key::Minus) {
+            self.canvas.zoom_step = Some(0.8);
+        }
+        self.draft.as_ref()?;
+        for (key, tool) in [
+            (Key::V, Tool::Select),
+            (Key::N, Tool::Node),
+            (Key::R, if shift { Tool::Rotate } else { Tool::Rect }),
+            (Key::E, Tool::Ellipse),
+            (Key::L, Tool::Line),
+            (Key::P, Tool::Pen),
+            (Key::S, Tool::Scale),
+        ] {
+            if pressed(key) {
+                self.canvas.tool = tool;
+                self.show_library = false;
             }
-        } else if ctx.input(|i| i.key_pressed(egui::Key::V)) {
-            if let Some(mut copy) = self.clipboard.clone() {
-                let id = next_piece(&draft.work);
-                copy.id = format!("piece-{id}");
-                copy.name = format!("{} salinan", copy.name);
-                copy.translate(geometry::pt(20.0, 20.0));
-                draft.work.pieces.push(copy);
-                self.piece = draft.work.pieces.len() - 1;
-                self.selected_vertices.clear();
-            }
+        }
+        if pressed(Key::Delete) || pressed(Key::Backspace) {
+            self.delete_selection();
+        }
+        if pressed(Key::Escape) && !self.draw.cancel() {
+            self.also.clear();
+            self.selected_vertices.clear();
+            self.turning = None;
         }
         None
     }
@@ -438,6 +698,7 @@ impl Admin {
                             }
                             return;
                         }
+                        self.transform_panels(ui);
                         if self.draft.is_some() {
                             widgets::section(ui, "Komponen", true, |ui| self.components(ui));
                         }
@@ -467,7 +728,7 @@ impl Admin {
         }
         match command {
             Some(c) => self.run(library, c),
-            None => Ok(None),
+            None => Ok(self.note.take()),
         }
     }
 
@@ -476,7 +737,12 @@ impl Admin {
             return;
         }
         if let (Some(d), Some(world)) = (&self.draft, self.canvas.cursor) {
-            if let Some(shift) = crate::canvas::layout(&d.work.pieces).get(self.piece) {
+            if let Some(shift) = d
+                .work
+                .pieces
+                .get(self.piece)
+                .and_then(|p| self.shifts.get(&p.id))
+            {
                 let (x, y) = (world.x - shift.x, world.y - shift.y);
                 widgets::muted(ui, format!("X {x:.1}  Y {y:.1} mm"));
                 ui.separator();
@@ -523,6 +789,30 @@ impl Admin {
             );
         }
         widgets::muted(ui, self.canvas.tool.hint());
+    }
+
+    fn transform_panels(&mut self, ui: &mut egui::Ui) {
+        let tool = self.canvas.tool;
+        if !matches!(tool, Tool::Scale | Tool::Rotate) {
+            return;
+        }
+        let Some(template) = self.draft.as_ref().map(|d| d.work.clone()) else {
+            return;
+        };
+        let shifts = self.shifts_for(&template.pieces);
+        let selection = self.selection(template.pieces.len());
+        let (lo, hi) = transform::bounds(&template, &selection, &shifts);
+        widgets::title(ui, tool.name());
+        widgets::muted(ui, format!("{} komponen terpilih", selection.len()));
+        let op = if tool == Tool::Scale {
+            self.transform.scale_panel(ui, hi.x - lo.x, hi.y - lo.y)
+        } else {
+            self.transform.rotate_panel(ui)
+        };
+        if let Some(op) = op {
+            self.operate(op);
+        }
+        ui.separator();
     }
 
     fn pattern_list(&mut self, ui: &mut egui::Ui, entries: &[Entry]) -> Option<Command> {
@@ -583,17 +873,17 @@ impl Admin {
                 if widgets::tool_button(ui, Size::Small, lock, tip, true, p.locked).clicked() {
                     p.locked = !p.locked;
                 }
-                if ui.selectable_label(self.piece == i, &p.name).clicked() {
-                    select = Some(i);
+                let on = self.piece == i || self.also.contains(&i);
+                if ui.selectable_label(on, &p.name).clicked() {
+                    select = Some((i, ui.input(|input| input.modifiers.shift)));
                 }
             });
         }
-        if let Some(i) = select {
-            self.piece = i;
-            self.vertex = 0;
-            self.selected_vertices.clear();
-            self.canvas.fit();
+        if let Some((i, extend)) = select {
+            self.choose(i, extend);
         }
+        let Some(d) = &mut self.draft else { return };
+        let mut copy_wanted = false;
         let count = d.work.pieces.len();
         self.piece = self.piece.min(count.saturating_sub(1));
         ui.horizontal_wrapped(|ui| {
@@ -610,24 +900,26 @@ impl Admin {
                 self.selected_vertices.clear();
                 self.canvas.fit();
             }
-            if widgets::icon_button(ui, Icon::Duplicate, "Duplikat komponen", count > 1, false)
-                .clicked()
+            if widgets::icon_button(
+                ui,
+                Icon::Duplicate,
+                "Duplikat terpilih (Ctrl+D)",
+                true,
+                false,
+            )
+            .clicked()
             {
-                let mut copy = d.work.pieces[self.piece].clone();
-                copy.id = format!("piece-{}", next_piece(&d.work));
-                copy.name = format!("{} salinan", copy.name);
-                d.work.pieces.push(copy);
-                self.piece = d.work.pieces.len() - 1;
-                self.vertex = 0;
-                self.selected_vertices.clear();
+                copy_wanted = true;
             }
             if widgets::icon_button(ui, Icon::Up, "Naikkan urutan", self.piece > 0, false).clicked()
             {
+                self.also.clear();
                 d.work.pieces.swap(self.piece, self.piece - 1);
                 self.piece -= 1;
             }
             let down = self.piece + 1 < d.work.pieces.len();
             if widgets::icon_button(ui, Icon::Down, "Turunkan urutan", down, false).clicked() {
+                self.also.clear();
                 d.work.pieces.swap(self.piece, self.piece + 1);
                 self.piece += 1;
             }
@@ -635,17 +927,21 @@ impl Admin {
             if widgets::icon_button(
                 ui,
                 Icon::Trash,
-                "Hapus komponen (bisa diurungkan)",
+                "Hapus komponen (bisa diurangkan)",
                 many,
                 false,
             )
             .clicked()
             {
+                self.also.clear();
                 d.work.pieces.remove(self.piece);
                 self.piece = self.piece.min(d.work.pieces.len() - 1);
                 self.selected_vertices.clear();
             }
         });
+        if copy_wanted {
+            self.duplicate();
+        }
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context) -> Option<Command> {
@@ -929,10 +1225,6 @@ impl Admin {
             } else {
                 unavailable(Icon::Node, "Edit titik — buka draf dulu")
             },
-            unavailable(
-                Icon::Move,
-                "Seret komponen belum tersedia — ubah X/Y di toolbar alat Pilih",
-            ),
             view(
                 Icon::Pan,
                 "Geser kanvas (juga Spasi+seret / tombol tengah)",
@@ -950,7 +1242,6 @@ impl Admin {
                 "Tambah titik di sisi terpilih",
                 Rail::AddVertex,
             ),
-            unavailable(Icon::Line, "Gambar garis — belum tersedia"),
             edit(
                 Icon::Bezier,
                 "Ubah sisi terpilih: lurus ↔ lengkung Bézier",
@@ -985,12 +1276,38 @@ impl Admin {
             edit(Icon::Notch, "Tambah notch di sisi terpilih", Rail::Notch),
             edit(Icon::Seam, "Tampilkan/sembunyikan garis kampuh", Rail::Seam),
         ];
-        let Some(chosen) = toolbar::rail(ctx, &[general, pattern]) else {
+        let make = |icon, tip, t: Tool| {
+            if draft {
+                item(icon, tip, Rail::Use(t)).active(tool == t)
+            } else {
+                unavailable(icon, "Buka draf untuk menggambar")
+            }
+        };
+        let shape = vec![
+            make(Icon::Rectangle, "Persegi (R)", Tool::Rect),
+            make(Icon::Rounded, "Persegi bulat", Tool::Rounded),
+            make(Icon::Ellipse, "Elips (E)", Tool::Ellipse),
+            make(Icon::Circle, "Lingkaran", Tool::Circle),
+            make(Icon::Polygon, "Poligon", Tool::Polygon),
+        ];
+        let drawing = vec![
+            make(Icon::Line, "Garis dalam (L)", Tool::Line),
+            make(Icon::Polyline, "Polyline dalam", Tool::Polyline),
+            make(Icon::Pencil, "Pensil", Tool::Pencil),
+            make(Icon::Pen, "Pena Bezier (P)", Tool::Pen),
+        ];
+        let change = vec![
+            make(Icon::Scale, "Skala (S)", Tool::Scale),
+            make(Icon::Rotate, "Rotasi dan cermin (Shift+R)", Tool::Rotate),
+        ];
+        let groups = [general, shape, drawing, change, pattern];
+        let Some(chosen) = toolbar::rail(ctx, &groups) else {
             return;
         };
         match chosen {
             Rail::Use(tool) => {
                 self.canvas.tool = tool;
+                self.show_library = false;
                 self.drag = None;
                 self.drag_vertices.clear();
             }
@@ -1043,7 +1360,9 @@ impl Admin {
                 self.queued = Some(Command::Redo);
             }
             ui.separator();
-            let shifts = crate::canvas::layout(&d.work.pieces);
+            let pieces = d.work.pieces.clone();
+            let shifts = self.shifts_for(&pieces);
+            let Some(d) = &mut self.draft else { return };
             if let Some(piece) = d.work.pieces.get_mut(self.piece) {
                 let (lo, hi) = piece.bounds();
                 let shift = shifts[self.piece];
@@ -1200,7 +1519,15 @@ impl Admin {
                             piece.visible = !piece.visible;
                         }
                     }
-                    Tool::Pan | Tool::Zoom => {}
+                    Tool::Rounded => {
+                        widgets::muted(ui, "Radius sudut");
+                        ui.add(
+                            egui::DragValue::new(&mut self.draw.radius)
+                                .range(0.0..=1000.0)
+                                .suffix(" mm"),
+                        );
+                    }
+                    _ => widgets::muted(ui, tool.name()),
                 }
                 if matches!(tool, Tool::Node | Tool::Select) {
                     ui.separator();
@@ -1237,6 +1564,60 @@ impl Admin {
         });
     }
 
+    fn turn(
+        &mut self,
+        ui: &egui::Ui,
+        frame: &crate::canvas::Frame,
+        shifts: &[Point],
+        selection: &[usize],
+    ) {
+        let Some(d) = &mut self.draft else { return };
+        let base = self.turning.as_ref().map_or(&d.work, |t| &t.0);
+        let (lo, hi) = transform::bounds(base, selection, shifts);
+        let pivot = self.transform.pivot(lo, hi);
+        let centre = frame.screen(pivot);
+        let color = theme::palette(ui).accent;
+        frame
+            .painter
+            .circle_stroke(centre, 6.0, Stroke::new(1.5_f32, color));
+        frame.painter.circle_filled(centre, 2.0, color);
+        let origin = ui.input(|i| i.pointer.press_origin());
+        let pointer = frame.response.interact_pointer_pos();
+        let angle = |at: egui::Pos2| {
+            let v = at - centre;
+            f64::from(v.y).atan2(f64::from(v.x))
+        };
+        if frame.response.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(at) = origin {
+                self.pivot_drag = at.distance(centre) <= HIT;
+                if !self.pivot_drag {
+                    // Pivot dikunci selama memutar agar tidak bergeser mengikuti kotak batas.
+                    self.transform.custom = Some(pivot);
+                    self.turning = Some((d.work.clone(), angle(at)));
+                }
+            }
+        }
+        if let Some(at) = pointer.filter(|_| frame.response.dragged()) {
+            if self.pivot_drag {
+                self.transform.custom = Some(frame.world(at));
+            } else if let Some((start, from)) = &self.turning {
+                let mut degrees = (angle(at) - from).to_degrees();
+                if ui.input(|i| i.modifiers.shift) {
+                    degrees = (degrees / 15.0).round() * 15.0;
+                }
+                let mut next = start.clone();
+                match transform::apply(&mut next, selection, shifts, pivot, Op::Rotate(degrees)) {
+                    Ok(()) => d.work = next,
+                    Err(e) => self.note = Some(e),
+                }
+            }
+        }
+        if frame.response.drag_stopped() {
+            self.pivot_drag = false;
+            self.turning = None;
+        }
+    }
+
     fn editor(&mut self, ui: &mut egui::Ui) {
         if let Some(picked) = self.picked.as_ref().map(|entry| &entry.template) {
             let shifts = crate::canvas::layout(&picked.pieces);
@@ -1263,7 +1644,10 @@ impl Admin {
             return;
         }
         self.piece = self.piece.min(d.work.pieces.len() - 1);
-        let shifts = crate::canvas::layout(&d.work.pieces);
+        let pieces = d.work.pieces.clone();
+        let shifts = self.shifts_for(&pieces);
+        let selection = self.selection(pieces.len());
+        let Some(d) = &mut self.draft else { return };
         let items: Vec<_> = d.work.pieces.iter().zip(shifts.iter().copied()).collect();
         let selected_shift = shifts[self.piece];
         let mut handles = Vec::new();
@@ -1325,10 +1709,33 @@ impl Admin {
             .iter()
             .map(|(_, point)| crate::canvas::shifted(*point, selected_shift))
             .collect();
+        let world_of = |i: usize| -> Vec<Point> {
+            pieces[i]
+                .polygon()
+                .into_iter()
+                .map(|p| crate::canvas::shifted(p, shifts[i]))
+                .collect()
+        };
+        self.canvas.capture = tool.draws() || tool == Tool::Rotate;
+        self.canvas.solid = if tool == Tool::Select {
+            selection.iter().map(|&i| world_of(i)).collect()
+        } else {
+            Vec::new()
+        };
         let frame = self
             .canvas
             .show(ui, &items, Some(self.piece), &display_handles);
         drop(items);
+        for &i in selection
+            .iter()
+            .filter(|&&i| i != self.piece || selection.len() > 1)
+        {
+            let line = world_of(i).into_iter().map(|p| frame.screen(p)).collect();
+            frame.painter.add(egui::Shape::closed_line(
+                line,
+                Stroke::new(2.0_f32, p.accent),
+            ));
+        }
 
         let pointer = frame.response.interact_pointer_pos();
         let origin = ui.input(|i| i.pointer.press_origin());
@@ -1341,17 +1748,64 @@ impl Admin {
                 geometry::contains(&other.polygon(), local).then_some(index)
             })
         });
-        if tool != Tool::Node {
-            // Alat lain tidak mengubah geometri.
-            if tool == Tool::Select && frame.response.clicked() {
-                if let Some(index) = piece_under_pointer {
-                    self.piece = index;
-                    self.vertex = 0;
-                    self.selected_vertices.clear();
-                }
+        if tool.draws() {
+            if let Some(drawn) = self.draw.update(ui, &frame, tool) {
+                self.insert(drawn);
             }
             return;
         }
+        self.draw.cancel();
+        if tool == Tool::Rotate {
+            self.turn(ui, &frame, &shifts, &selection);
+            return;
+        }
+        if tool == Tool::Scale {
+            let (lo, hi) = transform::bounds(&d.work, &selection, &shifts);
+            let at = frame.screen(self.transform.pivot(lo, hi));
+            frame
+                .painter
+                .circle_stroke(at, 5.0, Stroke::new(1.5_f32, p.accent));
+        }
+        if matches!(tool, Tool::Select | Tool::Scale) && frame.response.clicked() {
+            if let Some(index) = piece_under_pointer {
+                let extend = ui.input(|input| input.modifiers.shift);
+                self.choose(index, extend);
+            }
+            return;
+        }
+        if tool == Tool::Select {
+            // Seret badan komponen = geser; seret pegangan = ubah ukuran (di bawah).
+            let on_handle = origin.is_some_and(|at| {
+                display_handles
+                    .iter()
+                    .any(|&h| frame.screen(h).distance(at) <= HIT)
+            });
+            if frame.response.drag_started_by(egui::PointerButton::Primary) && !on_handle {
+                if let (Some(index), Some(at)) = (piece_under_pointer, origin) {
+                    if !selection.contains(&index) {
+                        self.choose(index, false);
+                    }
+                    self.moving = Some(frame.world(at));
+                }
+            }
+            if let (Some(last), Some(at)) = (self.moving, pointer) {
+                let now = frame.world(at);
+                if now != last {
+                    self.operate(Op::Move(now.x - last.x, now.y - last.y));
+                    self.moving = Some(now);
+                }
+            }
+            if frame.response.drag_stopped() {
+                self.moving = None;
+            }
+            if self.moving.is_some() {
+                return;
+            }
+        }
+        if !matches!(tool, Tool::Select | Tool::Node) {
+            return;
+        }
+        let Some(d) = &mut self.draft else { return };
         let piece = &mut d.work.pieces[self.piece];
         let screen = |point| frame.screen(crate::canvas::shifted(point, selected_shift));
         for (i, vertex) in piece.outline.iter().enumerate() {
@@ -1418,7 +1872,7 @@ impl Admin {
                 geometry::pt(world.x - selected_shift.x, world.y - selected_shift.y)
             });
         }
-        if frame.response.drag_started() || frame.response.clicked() {
+        if tool == Tool::Node && (frame.response.drag_started() || frame.response.clicked()) {
             if let Some(at) = origin.or(pointer) {
                 if let Some(Handle::Vertex(i)) = hit(at) {
                     let shift = ui.input(|input| input.modifiers.shift);

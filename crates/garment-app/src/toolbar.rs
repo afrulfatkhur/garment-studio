@@ -14,27 +14,69 @@ pub enum Tool {
     Node,
     Pan,
     Zoom,
+    Rect,
+    Rounded,
+    Ellipse,
+    Circle,
+    Polygon,
+    Line,
+    Polyline,
+    Pencil,
+    Pen,
+    Scale,
+    Rotate,
 }
 
 impl Tool {
+    /// Alat yang membuat bentuk baru.
+    pub fn draws(self) -> bool {
+        use Tool::*;
+        matches!(
+            self,
+            Rect | Rounded | Ellipse | Circle | Polygon | Line | Polyline | Pencil | Pen
+        )
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Tool::Select => "Pilih komponen",
             Tool::Node => "Edit titik",
             Tool::Pan => "Geser kanvas",
             Tool::Zoom => "Zoom",
+            Tool::Rect => "Persegi",
+            Tool::Rounded => "Persegi bulat",
+            Tool::Ellipse => "Elips",
+            Tool::Circle => "Lingkaran",
+            Tool::Polygon => "Poligon",
+            Tool::Line => "Garis",
+            Tool::Polyline => "Polyline",
+            Tool::Pencil => "Pensil",
+            Tool::Pen => "Pena Bezier",
+            Tool::Scale => "Skala",
+            Tool::Rotate => "Rotasi",
         }
     }
 
     /// Petunjuk singkat untuk status bar.
     pub fn hint(self) -> &'static str {
         match self {
-            Tool::Select => "Klik komponen untuk memilih · seret untuk menggeser",
+            Tool::Select => "Klik memilih · Shift+klik pilih banyak · seret menggeser · kotak kecil mengubah ukuran",
             Tool::Node => {
                 "Seret titik · Shift+klik pilih banyak · klik sisi menambah titik (1 titik terpilih)"
             }
             Tool::Pan => "Seret untuk menggeser · roda mouse untuk zoom",
             Tool::Zoom => "Klik untuk memperbesar · Shift+klik untuk memperkecil",
+            Tool::Rect | Tool::Rounded | Tool::Ellipse | Tool::Circle => {
+                "Seret untuk menggambar · Shift proporsional · Ctrl dari tengah · Esc batal"
+            }
+            Tool::Line => "Seret di dalam komponen · Shift sudut 45° · Ctrl dari tengah",
+            Tool::Polygon | Tool::Polyline => {
+                "Klik menambah titik · Enter / klik ganda selesai · Esc batal"
+            }
+            Tool::Pencil => "Seret bebas · akhiri di titik awal untuk menutup bentuk",
+            Tool::Pen => "Klik / seret menambah jangkar · klik jangkar pertama atau Enter menutup",
+            Tool::Scale => "Atur ukuran di dok kanan, lalu Terapkan skala",
+            Tool::Rotate => "Seret untuk memutar · Shift snap 15° · seret pivot untuk memindahkan",
         }
     }
 }

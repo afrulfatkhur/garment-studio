@@ -12,3 +12,4 @@ pub use legacy::LegacyTemplate;
 pub use library::{Entry, Key, Library, Status};
 pub use model::{Notch, Piece, Template, Vertex};
 pub use validate::{is_loadable, validate};
+pub mod shapes;

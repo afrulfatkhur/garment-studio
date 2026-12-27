@@ -233,7 +233,7 @@ impl Piece {
         self.transform_points(|p| pt(center.x - (p.y - center.y), center.y + (p.x - center.x)));
     }
 
-    fn transform_points(&mut self, transform: impl Fn(Point) -> Point) {
+    pub fn transform_points(&mut self, transform: impl Fn(Point) -> Point) {
         let map = |p: &mut Point| *p = transform(*p);
         for vertex in &mut self.outline {
             map(&mut vertex.point);

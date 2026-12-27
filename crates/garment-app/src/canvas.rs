@@ -189,6 +189,10 @@ pub struct Canvas {
     pub construction_lines: bool,
     /// Faktor zoom dari tombol toolbar, diterapkan di tengah kanvas.
     pub zoom_step: Option<f32>,
+    /// Alat aktif memakai seretan sendiri, jadi kanvas tidak digeser.
+    pub capture: bool,
+    /// Area (mm, dunia) yang bila diseret tidak menggeser kanvas.
+    pub solid: Vec<Vec<Point>>,
     /// Posisi penunjuk di atas kanvas, untuk status bar.
     pub cursor: Option<Point>,
 }
@@ -210,6 +214,8 @@ impl Default for Canvas {
             grainline: true,
             construction_lines: true,
             zoom_step: None,
+            capture: false,
+            solid: Vec::new(),
             cursor: None,
         }
     }
@@ -267,6 +273,11 @@ impl Canvas {
         if response.drag_started() {
             let press = ui.input(|input| input.pointer.press_origin());
             self.grabbed = pan_mode
+                || self.capture
+                || press.is_some_and(|at| {
+                    let world = camera.to_world(rect.min, at);
+                    self.solid.iter().any(|a| geometry::contains(a, world))
+                })
                 || press.is_some_and(|at| {
                     handles
                         .iter()
