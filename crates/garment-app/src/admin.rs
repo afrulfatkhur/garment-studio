@@ -19,10 +19,29 @@ struct Draft {
 }
 
 #[derive(Clone, Copy)]
+enum DragAxis {
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy)]
 enum Handle {
     Vertex(usize),
     Control(usize, usize),
     Grain(usize),
+    Resize(ResizeHandle),
+}
+
+#[derive(Clone, Copy)]
+enum ResizeHandle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
 }
 
 #[derive(Default)]
@@ -36,6 +55,8 @@ pub struct Admin {
     drag: Option<Handle>,
     drag_start: Option<Point>,
     drag_vertices: Vec<(usize, Point)>,
+    drag_bounds: Option<(Point, Point)>,
+    drag_axis: Option<DragAxis>,
     snap_grid: bool,
     gesture: bool,
     canvas: Canvas,
@@ -47,6 +68,69 @@ pub struct Admin {
     queued: Option<Command>,
     /// Dok menampilkan daftar pola, bukan objek yang dibuka.
     show_library: bool,
+    clipboard: Option<Piece>,
+}
+
+fn resize_bounds(
+    original: (Point, Point),
+    handle: ResizeHandle,
+    pointer: Point,
+    symmetric: bool,
+) -> (Point, Point) {
+    let (lo, hi) = original;
+    let center = geometry::pt((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0);
+    let mut next_lo = lo;
+    let mut next_hi = hi;
+    let min_size = 1.0;
+    let horizontal = matches!(
+        handle,
+        ResizeHandle::TopLeft
+            | ResizeHandle::TopRight
+            | ResizeHandle::BottomRight
+            | ResizeHandle::BottomLeft
+            | ResizeHandle::Left
+            | ResizeHandle::Right
+    );
+    let vertical = matches!(
+        handle,
+        ResizeHandle::TopLeft
+            | ResizeHandle::Top
+            | ResizeHandle::TopRight
+            | ResizeHandle::BottomRight
+            | ResizeHandle::Bottom
+            | ResizeHandle::BottomLeft
+    );
+    if horizontal {
+        let left = matches!(
+            handle,
+            ResizeHandle::TopLeft | ResizeHandle::BottomLeft | ResizeHandle::Left
+        );
+        if symmetric {
+            let extent = (pointer.x - center.x).abs().max(min_size / 2.0);
+            next_lo.x = center.x - extent;
+            next_hi.x = center.x + extent;
+        } else if left {
+            next_lo.x = pointer.x.min(hi.x - min_size);
+        } else {
+            next_hi.x = pointer.x.max(lo.x + min_size);
+        }
+    }
+    if vertical {
+        let top = matches!(
+            handle,
+            ResizeHandle::TopLeft | ResizeHandle::Top | ResizeHandle::TopRight
+        );
+        if symmetric {
+            let extent = (pointer.y - center.y).abs().max(min_size / 2.0);
+            next_lo.y = center.y - extent;
+            next_hi.y = center.y + extent;
+        } else if top {
+            next_lo.y = pointer.y.min(hi.y - min_size);
+        } else {
+            next_hi.y = pointer.y.max(lo.y + min_size);
+        }
+    }
+    (next_lo, next_hi)
 }
 
 /// Perintah rel alat.
@@ -274,11 +358,50 @@ impl Admin {
         Ok(message)
     }
 
+    fn shortcuts(&mut self, ctx: &egui::Context) -> Option<Command> {
+        if ctx.wants_keyboard_input() || !ctx.input(|i| i.modifiers.command) {
+            return None;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Z)) {
+            return Some(Command::Undo);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Y)) {
+            return Some(Command::Redo);
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::S)) {
+            return Some(Command::Save);
+        }
+        let Some(draft) = &mut self.draft else {
+            return None;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::C)) {
+            self.clipboard = draft.work.pieces.get(self.piece).cloned();
+        } else if ctx.input(|i| i.key_pressed(egui::Key::X)) {
+            self.clipboard = draft.work.pieces.get(self.piece).cloned();
+            if draft.work.pieces.len() > 1 {
+                draft.work.pieces.remove(self.piece);
+                self.piece = self.piece.min(draft.work.pieces.len() - 1);
+                self.selected_vertices.clear();
+            }
+        } else if ctx.input(|i| i.key_pressed(egui::Key::V)) {
+            if let Some(mut copy) = self.clipboard.clone() {
+                let id = next_piece(&draft.work);
+                copy.id = format!("piece-{id}");
+                copy.name = format!("{} salinan", copy.name);
+                copy.translate(geometry::pt(20.0, 20.0));
+                draft.work.pieces.push(copy);
+                self.piece = draft.work.pieces.len() - 1;
+                self.selected_vertices.clear();
+            }
+        }
+        None
+    }
+
     /// Menggambar seluruh layar admin. Mengembalikan pesan status.
     pub fn show(&mut self, ctx: &egui::Context, library: &Library) -> Result<Option<String>> {
         let entries = library.all()?;
-        let mut command = None;
         let before = self.draft.as_ref().map(|d| d.work.clone());
+        let mut command = self.shortcuts(ctx);
 
         toolbar::context_bar(ctx, |ui| self.controls(ui));
         self.rail(ctx);
@@ -946,6 +1069,41 @@ impl Admin {
                         if point != piece.outline[i].point {
                             move_vertex(piece, i, point);
                         }
+                        if self.selected_vertices.len() == 2 {
+                            let mut selected: Vec<usize> =
+                                self.selected_vertices.iter().copied().collect();
+                            selected.sort_unstable();
+                            let first = piece.outline[selected[0]].point;
+                            let second = piece.outline[selected[1]].point;
+                            let delta = geometry::pt(second.x - first.x, second.y - first.y);
+                            let current = delta.distance(geometry::pt(0.0, 0.0));
+                            let mut distance = current;
+                            ui.horizontal(|ui| {
+                                ui.label("Jarak");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut distance)
+                                            .range(0.1..=100_000.0)
+                                            .suffix(" mm"),
+                                    )
+                                    .changed()
+                                {
+                                    let direction = if current > 1e-9 {
+                                        geometry::pt(delta.x / current, delta.y / current)
+                                    } else {
+                                        geometry::pt(1.0, 0.0)
+                                    };
+                                    move_vertex(
+                                        piece,
+                                        selected[1],
+                                        geometry::pt(
+                                            first.x + direction.x * distance,
+                                            first.y + direction.y * distance,
+                                        ),
+                                    );
+                                }
+                            });
+                        }
                         if button(ui, Icon::AddVertex, "Tambah titik", true) {
                             piece.split_edge(i);
                             self.vertex = i + 1;
@@ -1133,6 +1291,35 @@ impl Admin {
                     .enumerate()
                     .map(|(i, v)| (Handle::Vertex(i), v.point)),
             );
+        } else if tool == Tool::Select {
+            let (lo, hi) = d.work.pieces[self.piece].bounds();
+            let mid_x = (lo.x + hi.x) / 2.0;
+            let mid_y = (lo.y + hi.y) / 2.0;
+            handles.extend([
+                (Handle::Resize(ResizeHandle::TopLeft), lo),
+                (Handle::Resize(ResizeHandle::Top), geometry::pt(mid_x, lo.y)),
+                (
+                    Handle::Resize(ResizeHandle::TopRight),
+                    geometry::pt(hi.x, lo.y),
+                ),
+                (
+                    Handle::Resize(ResizeHandle::Right),
+                    geometry::pt(hi.x, mid_y),
+                ),
+                (Handle::Resize(ResizeHandle::BottomRight), hi),
+                (
+                    Handle::Resize(ResizeHandle::Bottom),
+                    geometry::pt(mid_x, hi.y),
+                ),
+                (
+                    Handle::Resize(ResizeHandle::BottomLeft),
+                    geometry::pt(lo.x, hi.y),
+                ),
+                (
+                    Handle::Resize(ResizeHandle::Left),
+                    geometry::pt(lo.x, mid_y),
+                ),
+            ]);
         }
         let display_handles: Vec<Point> = handles
             .iter()
@@ -1196,6 +1383,19 @@ impl Admin {
                         egui::StrokeKind::Middle,
                     );
                 }
+                Handle::Resize(_) => {
+                    frame.painter.rect_filled(
+                        egui::Rect::from_center_size(screen(point), egui::vec2(8.0, 8.0)),
+                        1.0,
+                        p.canvas,
+                    );
+                    frame.painter.rect_stroke(
+                        egui::Rect::from_center_size(screen(point), egui::vec2(8.0, 8.0)),
+                        1.0,
+                        outline,
+                        egui::StrokeKind::Middle,
+                    );
+                }
                 _ => {
                     frame.painter.circle(screen(point), 4.0, p.piece, outline);
                 }
@@ -1211,6 +1411,8 @@ impl Admin {
         };
         if frame.response.drag_started() {
             self.drag = origin.and_then(hit);
+            self.drag_axis = None;
+            self.drag_bounds = matches!(self.drag, Some(Handle::Resize(_))).then(|| piece.bounds());
             self.drag_start = origin.map(|at| {
                 let world = frame.world(at);
                 geometry::pt(world.x - selected_shift.x, world.y - selected_shift.y)
@@ -1280,6 +1482,21 @@ impl Admin {
                             .map(|(_, point)| *point)
                             .unwrap_or(piece.outline[active].point);
                         let mut delta = geometry::pt(local.x - start.x, local.y - start.y);
+                        if ui.input(|input| input.modifiers.shift) {
+                            let axis = *self.drag_axis.get_or_insert_with(|| {
+                                if delta.x.abs() >= delta.y.abs() {
+                                    DragAxis::Horizontal
+                                } else {
+                                    DragAxis::Vertical
+                                }
+                            });
+                            match axis {
+                                DragAxis::Horizontal => delta.y = 0.0,
+                                DragAxis::Vertical => delta.x = 0.0,
+                            }
+                        } else {
+                            self.drag_axis = None;
+                        }
                         if self.snap_grid {
                             let target = geometry::pt(
                                 (initial.x + delta.x).round(),
@@ -1311,13 +1528,26 @@ impl Admin {
                             grainline[end] = local;
                         }
                     }
+                    Handle::Resize(resize) => {
+                        if let Some(original) = self.drag_bounds {
+                            let (new_lo, new_hi) = resize_bounds(
+                                original,
+                                resize,
+                                local,
+                                ui.input(|input| input.modifiers.shift),
+                            );
+                            piece.scale_to_bounds(new_lo, new_hi);
+                        }
+                    }
                 }
             }
         }
         if frame.response.drag_stopped() {
             self.drag = None;
             self.drag_start = None;
+            self.drag_axis = None;
             self.drag_vertices.clear();
+            self.drag_bounds = None;
         }
     }
 }

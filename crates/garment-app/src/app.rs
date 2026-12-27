@@ -943,9 +943,17 @@ impl eframe::App for App {
         }
         let menu = self.menu(ctx);
         self.status_bar(ctx);
+        let open_shortcut = !ctx.wants_keyboard_input()
+            && ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::O));
+        let save_shortcut = !ctx.wants_keyboard_input()
+            && ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::S));
         let designer =
             self.session.is_none() && self.screen == Screen::Designer && self.admin.is_some();
-        let mut action = menu;
+        let mut action = if !designer && save_shortcut {
+            Some(Action::Save)
+        } else {
+            open_shortcut.then_some(Action::Browse).or(menu)
+        };
         if designer {
             if let Some(admin) = &mut self.admin {
                 match admin.show(ctx, &self.library) {

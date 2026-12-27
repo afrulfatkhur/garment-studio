@@ -101,7 +101,7 @@ impl Piece {
         geometry::bounds(&self.polygon())
     }
 
-    /// Koordinat tekstur 0..1 relatif terhadap kotak batas, proporsi dipertahankan.
+    /// Koordinat teksur 0..1 relatif terhadap kotak batas, proporsi dipertahankan.
     pub fn uv(&self, p: Point) -> (f64, f64) {
         let (lo, hi) = self.bounds();
         let size = (hi.x - lo.x).max(hi.y - lo.y).max(1e-9);
@@ -150,6 +150,32 @@ impl Piece {
             },
         );
         Some(i + 1)
+    }
+
+    /// Scales every geometric element into the requested bounding box.
+    /// Bounds are normalized and clamped so the piece never gets a zero size.
+    pub fn scale_to_bounds(&mut self, requested_lo: Point, requested_hi: Point) {
+        let (lo, hi) = self.bounds();
+        let target_lo = pt(
+            requested_lo.x.min(requested_hi.x),
+            requested_lo.y.min(requested_hi.y),
+        );
+        let target_hi = pt(
+            requested_lo.x.max(requested_hi.x),
+            requested_lo.y.max(requested_hi.y),
+        );
+        let source_w = (hi.x - lo.x).max(1e-9);
+        let source_h = (hi.y - lo.y).max(1e-9);
+        let target_w = (target_hi.x - target_lo.x).max(1.0);
+        let target_h = (target_hi.y - target_lo.y).max(1.0);
+        let sx = target_w / source_w;
+        let sy = target_h / source_h;
+        self.transform_points(|p| {
+            pt(
+                target_lo.x + (p.x - lo.x) * sx,
+                target_lo.y + (p.y - lo.y) * sy,
+            )
+        });
     }
 
     /// Hapus titik ke-i. Sisi sebelumnya menjadi lurus.

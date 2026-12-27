@@ -141,6 +141,27 @@ fn piece_transforms_include_curves_and_technical_lines() {
 }
 
 #[test]
+fn scale_to_bounds_resizes_all_geometry_without_zero_dimensions() {
+    let mut piece = Piece::rectangle("piece".into(), "Resize", 100.0, 50.0);
+    piece.outline[0].curve = Some([p(20.0, 10.0), p(80.0, 10.0)]);
+    piece
+        .internal_lines
+        .push(vec![p(10.0, 20.0), p(90.0, 20.0)]);
+    piece.grainline = Some([p(50.0, 5.0), p(50.0, 45.0)]);
+
+    piece.scale_to_bounds(p(20.0, 30.0), p(220.0, 130.0));
+    let (lo, hi) = piece.bounds();
+    assert_eq!(lo, p(20.0, 30.0));
+    assert_eq!(hi, p(220.0, 130.0));
+    assert_eq!(piece.internal_lines[0][0], p(40.0, 70.0));
+    assert_eq!(piece.grainline, Some([p(120.0, 40.0), p(120.0, 120.0)]));
+
+    piece.scale_to_bounds(p(10.0, 10.0), p(10.0, 10.0));
+    let (lo, hi) = piece.bounds();
+    assert!(hi.x - lo.x >= 1.0 && hi.y - lo.y >= 1.0);
+}
+
+#[test]
 fn validation_reports_duplicate_outline_anchors() {
     let mut t = basic_tee_m();
     t.pieces[0].outline[2].point = t.pieces[0].outline[0].point;
