@@ -5,16 +5,30 @@ use eframe::egui::{
 use std::{path::Path, sync::Arc};
 
 pub struct Palette {
+    /// Latar aplikasi (layar tanpa kanvas).
     pub bg: Color32,
+    /// Menu, toolbar, rel alat, dan status bar.
+    pub toolbar: Color32,
+    /// Panel dok, dialog, dan kartu.
     pub surface: Color32,
-    pub sidebar: Color32,
+    /// Ruang kerja kanvas.
+    pub canvas: Color32,
+    /// Isi komponen pola di kanvas.
+    pub piece: Color32,
     pub text: Color32,
     pub muted: Color32,
     pub border: Color32,
+    /// Garis penanda pilihan dan fokus.
     pub accent: Color32,
-    pub on_accent: Color32,
+    /// Isi tombol utama dan teks di atasnya.
+    pub primary: Color32,
+    pub on_primary: Color32,
+    /// Latar alat aktif.
     pub selected: Color32,
+    /// Teks pada item terpilih.
+    pub on_selected: Color32,
     pub hover: Color32,
+    pub pressed: Color32,
     pub success: Color32,
     pub warning: Color32,
     pub error: Color32,
@@ -27,39 +41,49 @@ const fn rgb(v: u32) -> Color32 {
 }
 
 pub const LIGHT: Palette = Palette {
-    bg: rgb(0xF5F7FA),
-    surface: rgb(0xFFFFFF),
-    sidebar: rgb(0xFFFFFF),
-    text: rgb(0x202938),
-    muted: rgb(0x667085),
-    border: rgb(0xE4E7EC),
-    accent: rgb(0x2563EB),
-    on_accent: rgb(0xFFFFFF),
-    selected: rgb(0xDCE8FD),
-    hover: rgb(0xEEF2F8),
-    success: rgb(0x16A34A),
-    warning: rgb(0xD97706),
-    error: rgb(0xDC2626),
-    grid: rgb(0xEAECF0),
-    faint: rgb(0x98A2B3),
+    bg: rgb(0xE9EAEC),
+    toolbar: rgb(0xF4F4F4),
+    surface: rgb(0xFAFAFA),
+    canvas: rgb(0xDADDE1),
+    piece: rgb(0xFFFFFF),
+    text: rgb(0x242424),
+    muted: rgb(0x5E5E5E),
+    border: rgb(0xC8C8C8),
+    accent: rgb(0x3B82F6),
+    primary: rgb(0x2563EB),
+    on_primary: rgb(0xFFFFFF),
+    selected: rgb(0xDCEBFA),
+    on_selected: rgb(0x174EA6),
+    hover: rgb(0xE6E7E9),
+    pressed: rgb(0xD4D6DA),
+    success: rgb(0x15803D),
+    warning: rgb(0xB45309),
+    error: rgb(0xC81E1E),
+    grid: rgb(0xCBCFD5),
+    faint: rgb(0x6B7280),
 };
 
 pub const DARK: Palette = Palette {
-    bg: rgb(0x111827),
-    surface: rgb(0x182230),
-    sidebar: rgb(0x151E2B),
-    text: rgb(0xF3F4F6),
-    muted: rgb(0x9CA3AF),
-    border: rgb(0x2D3748),
+    bg: rgb(0x252525),
+    toolbar: rgb(0x303030),
+    surface: rgb(0x2B2B2B),
+    canvas: rgb(0x1E1E1E),
+    piece: rgb(0x2B2B2B),
+    text: rgb(0xEAEAEA),
+    muted: rgb(0xA8A8A8),
+    border: rgb(0x454545),
     accent: rgb(0x60A5FA),
-    on_accent: rgb(0x0B1220),
-    selected: rgb(0x23395C),
-    hover: rgb(0x222E40),
+    primary: rgb(0x60A5FA),
+    on_primary: rgb(0x10151C),
+    selected: rgb(0x3B4655),
+    on_selected: rgb(0xBFDBFE),
+    hover: rgb(0x3A3A3A),
+    pressed: rgb(0x474747),
     success: rgb(0x4ADE80),
     warning: rgb(0xFBBF24),
-    error: rgb(0xF87171),
-    grid: rgb(0x243042),
-    faint: rgb(0x718096),
+    error: rgb(0xF88B8B),
+    grid: rgb(0x2C2C2C),
+    faint: rgb(0x8A8A8A),
 };
 
 pub fn of(dark: bool) -> &'static Palette {
@@ -80,25 +104,19 @@ pub fn semibold() -> FontFamily {
 
 fn fonts() -> FontDefinitions {
     let mut f = FontDefinitions::default();
-    let data: [(&str, &'static [u8]); 3] = [
+    let data: [(&str, &'static [u8]); 2] = [
         ("inter", include_bytes!("../assets/Inter-Regular.ttf")),
         (
             "inter-semibold",
             include_bytes!("../assets/Inter-SemiBold.ttf"),
         ),
-        ("lucide", include_bytes!("../assets/lucide.ttf")),
     ];
     for (name, bytes) in data {
-        let mut font = FontData::from_static(bytes);
-        if name == "lucide" {
-            // Ikon Lucide duduk di atas garis dasar; turunkan agar sejajar teks.
-            font.tweak.y_offset_factor = 0.12;
-        }
-        f.font_data.insert(name.into(), Arc::new(font));
+        f.font_data
+            .insert(name.into(), Arc::new(FontData::from_static(bytes)));
     }
     let proportional = f.families.entry(FontFamily::Proportional).or_default();
     proportional.insert(0, "inter".into());
-    proportional.insert(1, "lucide".into());
     let mut strong = proportional.clone();
     strong[0] = "inter-semibold".into();
     f.families.insert(semibold(), strong);
@@ -111,27 +129,33 @@ fn visuals(p: &Palette, dark: bool) -> egui::Visuals {
     } else {
         egui::Visuals::light()
     };
-    v.panel_fill = p.bg;
+    v.panel_fill = p.surface;
     v.window_fill = p.surface;
-    v.extreme_bg_color = p.surface;
+    // Latar kolom isian.
+    v.extreme_bg_color = p.piece;
+    if dark {
+        v.extreme_bg_color = p.canvas;
+    }
     v.faint_bg_color = p.hover;
     v.window_stroke = egui::Stroke::new(1.0_f32, p.border);
+    v.window_corner_radius = egui::CornerRadius::same(4);
+    v.menu_corner_radius = egui::CornerRadius::same(3);
     v.selection.bg_fill = p.selected;
-    v.selection.stroke = egui::Stroke::new(1.5_f32, p.accent);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, p.on_selected);
     v.hyperlink_color = p.accent;
     v.warn_fg_color = p.warning;
     v.error_fg_color = p.error;
-    let radius = egui::CornerRadius::same(6);
+    let radius = egui::CornerRadius::same(2);
     let w = &mut v.widgets;
-    for (state, fill, border) in [
-        (&mut w.noninteractive, p.surface, p.border),
-        (&mut w.inactive, p.surface, p.border),
-        (&mut w.hovered, p.hover, p.accent),
-        (&mut w.active, p.selected, p.accent),
-        (&mut w.open, p.hover, p.border),
+    for (state, fill, weak, border) in [
+        (&mut w.noninteractive, p.surface, p.surface, p.border),
+        (&mut w.inactive, p.hover, p.toolbar, p.border),
+        (&mut w.hovered, p.hover, p.hover, p.faint),
+        (&mut w.active, p.pressed, p.pressed, p.accent),
+        (&mut w.open, p.hover, p.hover, p.border),
     ] {
         state.bg_fill = fill;
-        state.weak_bg_fill = fill;
+        state.weak_bg_fill = weak;
         state.bg_stroke = egui::Stroke::new(1.0_f32, border);
         state.fg_stroke.color = p.text;
         state.corner_radius = radius;
@@ -146,16 +170,19 @@ pub fn install(ctx: &egui::Context) {
     for (theme, dark) in [(Theme::Light, false), (Theme::Dark, true)] {
         ctx.style_mut_of(theme, |s| {
             s.visuals = visuals(of(dark), dark);
-            s.spacing.item_spacing = egui::vec2(8.0, 8.0);
-            s.spacing.button_padding = egui::vec2(12.0, 6.0);
-            s.spacing.interact_size.y = 30.0;
-            s.spacing.window_margin = egui::Margin::same(20);
+            s.spacing.item_spacing = egui::vec2(6.0, 4.0);
+            s.spacing.button_padding = egui::vec2(8.0, 3.0);
+            s.spacing.interact_size = egui::vec2(32.0, 24.0);
+            s.spacing.indent = 12.0;
+            s.spacing.icon_width = 14.0;
+            s.spacing.window_margin = egui::Margin::same(14);
+            s.spacing.menu_margin = egui::Margin::same(4);
             s.text_styles = [
-                (TextStyle::Heading, FontId::new(24.0, semibold())),
-                (TextStyle::Body, FontId::proportional(14.0)),
-                (TextStyle::Button, FontId::proportional(13.5)),
-                (TextStyle::Small, FontId::proportional(12.0)),
-                (TextStyle::Monospace, FontId::monospace(13.0)),
+                (TextStyle::Heading, FontId::new(17.0, semibold())),
+                (TextStyle::Body, FontId::proportional(13.0)),
+                (TextStyle::Button, FontId::proportional(13.0)),
+                (TextStyle::Small, FontId::proportional(11.5)),
+                (TextStyle::Monospace, FontId::monospace(12.0)),
             ]
             .into();
         });
@@ -185,6 +212,40 @@ pub fn save(path: &Path, preference: egui::ThemePreference) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let luminance = |c: Color32| {
+            let part = |v: u8| {
+                let v = f32::from(v) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(c.r()) + 0.7152 * part(c.g()) + 0.0722 * part(c.b())
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_and_icons_are_readable_in_both_themes() {
+        for p in [&LIGHT, &DARK] {
+            for back in [p.bg, p.toolbar, p.surface, p.hover, p.selected, p.pressed] {
+                assert!(contrast(p.text, back) >= 4.5);
+            }
+            for back in [p.bg, p.toolbar, p.surface] {
+                assert!(contrast(p.muted, back) >= 4.5);
+                assert!(contrast(p.error, back) >= 4.5);
+            }
+            assert!(contrast(p.on_primary, p.primary) >= 4.5);
+            assert!(contrast(p.on_selected, p.selected) >= 4.5);
+            // Penanda non-teks: garis alat aktif dan garis komponen.
+            assert!(contrast(p.accent, p.toolbar) >= 3.0);
+            assert!(contrast(p.faint, p.piece) >= 3.0);
+        }
+    }
 
     #[test]
     fn preference_roundtrips_and_defaults_to_system() {

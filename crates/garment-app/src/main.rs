@@ -3,9 +3,12 @@
 mod admin;
 mod app;
 mod canvas;
+mod icons;
 mod logging;
+mod status_bar;
 mod templates;
 mod theme;
+mod toolbar;
 mod viewer;
 mod widgets;
 

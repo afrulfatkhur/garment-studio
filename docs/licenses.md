@@ -291,4 +291,4 @@ lisensi SPDX tiap crate, **bukan** isi file lisensinya. Ini bukan nasihat hukum.
 ## Aset font bawaan (`crates/garment-app/assets`)
 
 - Inter 4.1 (SIL OFL 1.1), lihat `Inter-LICENSE.txt`. Glyph area privat (U+E000–F8FF) dibuang agar tidak bentrok dengan ikon.
-- Lucide 0.460.0 (ISC), lihat `Lucide-LICENSE.txt`.
+- Ikon antarmuka: gambar asli Garment Studio di `src/icons.rs`; tidak ada pustaka ikon pihak ketiga.

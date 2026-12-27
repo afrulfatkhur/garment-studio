@@ -1,5 +1,8 @@
 //! Kanvas pola 2D: kamera, grid, penggaris, dan gambar komponen. Skala sama untuk semua komponen.
-use crate::theme::{self, Palette};
+use crate::{
+    theme::{self, Palette},
+    toolbar::Tool,
+};
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Pos2, Rect, Shape, Stroke, Vec2};
 use garment_pattern::{geometry, Piece, Point, Template};
 
@@ -100,7 +103,7 @@ fn draw_piece(
     let fill = if selected {
         colors.selected
     } else {
-        colors.surface
+        colors.piece
     };
     let mut mesh = egui::Mesh::default();
     for &p in &points {
@@ -170,6 +173,7 @@ pub fn preview(ui: &mut egui::Ui, template: &Template, size: Vec2) {
 }
 
 pub struct Canvas {
+    pub tool: Tool,
     camera: Option<Camera>,
     fit_request: Option<(Point, Point)>,
     /// Seretan yang sedang berjalan dimulai di atas pegangan, jadi tidak menggeser kanvas.
@@ -192,6 +196,7 @@ pub struct Canvas {
 impl Default for Canvas {
     fn default() -> Self {
         Self {
+            tool: Tool::default(),
             camera: None,
             fit_request: None,
             grabbed: false,
@@ -254,8 +259,8 @@ impl Canvas {
         let rect = response.rect;
         let (lo, hi) = extent(items);
         let fit_bounds = self.fit_request.take().unwrap_or((lo, hi));
-        let pan_mode =
-            ui.input(|input| input.pointer.middle_down() || input.key_down(egui::Key::Space));
+        let pan_mode = self.tool == Tool::Pan
+            || ui.input(|input| input.pointer.middle_down() || input.key_down(egui::Key::Space));
         let mut camera = self
             .camera
             .unwrap_or_else(|| Camera::fit(fit_bounds.0, fit_bounds.1, rect.size(), 40.0));
@@ -275,13 +280,19 @@ impl Canvas {
             let (scroll, pinch) = ui.input(|input| (input.raw_scroll_delta.y, input.zoom_delta()));
             camera.zoom_at(rect.min, at, (scroll * 0.002).exp() * pinch);
         }
+        if self.tool == Tool::Zoom && response.clicked() {
+            if let Some(at) = response.interact_pointer_pos() {
+                let out = ui.input(|input| input.modifiers.shift);
+                camera.zoom_at(rect.min, at, if out { 0.8 } else { 1.25 });
+            }
+        }
         if let Some(factor) = self.zoom_step.take() {
             camera.zoom_at(rect.min, rect.center(), factor);
         }
         self.camera = Some(camera);
         self.cursor = response.hover_pos().map(|at| camera.to_world(rect.min, at));
         let colors = theme::palette(ui);
-        painter.rect_filled(rect, 0.0, colors.bg);
+        painter.rect_filled(rect, 0.0, colors.canvas);
 
         let grid_steps = if self.grid_cm {
             [10.0, 50.0, 100.0, 500.0, 1000.0, 5000.0]
@@ -304,51 +315,15 @@ impl Canvas {
             let first = (a / step).ceil() as i64;
             (first..=(b / step).floor() as i64).map(move |i| i as f64 * step)
         };
-        if self.rulers {
-            let bar = colors.surface;
-            painter.rect_filled(
-                Rect::from_min_size(rect.min, vec2(rect.width(), RULER)),
-                0.0,
-                bar,
-            );
-            painter.rect_filled(
-                Rect::from_min_size(rect.min, vec2(RULER, rect.height())),
-                0.0,
-                bar,
-            );
-        }
-        for x in ticks(min.x, max.x) {
-            let sx = camera.to_screen(rect.min, geometry::pt(x, 0.0)).x;
-            if self.grid {
-                painter.vline(sx, rect.y_range(), Stroke::new(1.0_f32, colors.grid));
+        if self.grid {
+            let line = Stroke::new(1.0_f32, colors.grid);
+            for x in ticks(min.x, max.x) {
+                let sx = camera.to_screen(rect.min, geometry::pt(x, 0.0)).x;
+                painter.vline(sx, rect.y_range(), line);
             }
-            if self.rulers && sx > rect.left() + RULER {
-                let text = format!("{:.0}{unit_suffix}", x / unit_scale);
-                let at = pos2(sx, rect.top() + 3.0);
-                painter.text(
-                    at,
-                    Align2::CENTER_TOP,
-                    text,
-                    FontId::proportional(10.0),
-                    colors.muted,
-                );
-            }
-        }
-        for y in ticks(min.y, max.y) {
-            let sy = camera.to_screen(rect.min, geometry::pt(0.0, y)).y;
-            if self.grid {
-                painter.hline(rect.x_range(), sy, Stroke::new(1.0_f32, colors.grid));
-            }
-            if self.rulers && sy > rect.top() + RULER {
-                let text = format!("{:.0}{unit_suffix}", y / unit_scale);
-                let at = pos2(rect.left() + 2.0, sy);
-                painter.text(
-                    at,
-                    Align2::LEFT_CENTER,
-                    text,
-                    FontId::proportional(10.0),
-                    colors.muted,
-                );
+            for y in ticks(min.y, max.y) {
+                let sy = camera.to_screen(rect.min, geometry::pt(0.0, y)).y;
+                painter.hline(rect.x_range(), sy, line);
             }
         }
         for (i, (piece, shift)) in items.iter().enumerate() {
@@ -389,6 +364,59 @@ impl Canvas {
                 colors.text,
             );
         }
+        // Penggaris digambar terakhir agar tidak tertimpa komponen.
+        if self.rulers {
+            let bar = colors.toolbar;
+            let edge = Stroke::new(1.0_f32, colors.border);
+            painter.rect_filled(
+                Rect::from_min_size(rect.min, vec2(rect.width(), RULER)),
+                0.0,
+                bar,
+            );
+            painter.rect_filled(
+                Rect::from_min_size(rect.min, vec2(RULER, rect.height())),
+                0.0,
+                bar,
+            );
+            painter.hline(rect.x_range(), rect.top() + RULER, edge);
+            painter.vline(rect.left() + RULER, rect.y_range(), edge);
+            let label = |at: Pos2, anchor: Align2, value: f64| {
+                painter.text(
+                    at,
+                    anchor,
+                    format!("{:.0}", value / unit_scale),
+                    FontId::proportional(9.5),
+                    colors.muted,
+                );
+            };
+            for x in ticks(min.x, max.x) {
+                let sx = camera.to_screen(rect.min, geometry::pt(x, 0.0)).x;
+                if sx > rect.left() + RULER {
+                    painter.vline(sx, rect.top() + 14.0..=rect.top() + RULER, edge);
+                    label(pos2(sx + 2.0, rect.top() + 2.0), Align2::LEFT_TOP, x);
+                }
+            }
+            for y in ticks(min.y, max.y) {
+                let sy = camera.to_screen(rect.min, geometry::pt(0.0, y)).y;
+                if sy > rect.top() + RULER {
+                    painter.hline(rect.left() + 14.0..=rect.left() + RULER, sy, edge);
+                    label(pos2(rect.left() + 1.0, sy - 1.0), Align2::LEFT_BOTTOM, y);
+                }
+            }
+            painter.text(
+                rect.min + Vec2::splat(RULER / 2.0),
+                Align2::CENTER_CENTER,
+                unit_suffix.trim(),
+                FontId::proportional(9.5),
+                colors.muted,
+            );
+        }
+        painter.rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(1.0_f32, colors.border),
+            egui::StrokeKind::Inside,
+        );
         Frame {
             response,
             camera,

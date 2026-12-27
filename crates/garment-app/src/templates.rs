@@ -1,8 +1,5 @@
 //! Halaman Pattern Library.
-use crate::{
-    canvas, theme,
-    widgets::{self, icon},
-};
+use crate::{canvas, icons::Icon, theme, widgets};
 use eframe::egui::{self, RichText};
 use garment_pattern::Template;
 
@@ -27,7 +24,7 @@ pub fn show(ui: &mut egui::Ui, templates: &[Template], filter: &mut Filter) -> O
     if templates.is_empty() {
         widgets::empty_state(
             ui,
-            icon::SHAPES,
+            Icon::Library,
             "Belum ada pola yang diterbitkan",
             "Pola muncul di sini setelah diterbitkan.",
         );
@@ -46,15 +43,15 @@ pub fn show(ui: &mut egui::Ui, templates: &[Template], filter: &mut Filter) -> O
             ui.horizontal_wrapped(|ui| {
                 for t in shown {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(314.0, 0.0),
+                        egui::vec2(262.0, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             widgets::card(ui, |ui| {
-                                ui.set_width(280.0);
-                                canvas::preview(ui, t, egui::vec2(280.0, 200.0));
+                                ui.set_width(240.0);
+                                canvas::preview(ui, t, egui::vec2(240.0, 170.0));
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&t.name).family(theme::semibold()).size(16.0),
+                                        RichText::new(&t.name).family(theme::semibold()),
                                     )
                                     .truncate(),
                                 );
@@ -69,14 +66,12 @@ pub fn show(ui: &mut egui::Ui, templates: &[Template], filter: &mut Filter) -> O
                                     ),
                                 );
                                 let color = theme::palette(ui).success;
-                                widgets::badge(ui, icon::CHECK, "Terbit", color);
+                                widgets::badge(ui, Icon::Check, "Terbit", color);
                                 ui.horizontal(|ui| {
-                                    if widgets::primary(ui, icon::FILE_PLUS, "Pakai", true)
-                                        .clicked()
-                                    {
+                                    if widgets::primary(ui, Icon::New, "Pakai", true).clicked() {
                                         choice = Some(Choice::Select(Box::new(t.clone())));
                                     }
-                                    if widgets::button(ui, icon::EYE, "Lihat pola").clicked() {
+                                    if widgets::button(ui, Icon::Eye, "Lihat pola").clicked() {
                                         choice = Some(Choice::Preview(Box::new(t.clone())));
                                     }
                                 });

@@ -1,8 +1,10 @@
 //! Pattern Admin (hanya dengan `--admin`): draf, edit geometri, terbitkan.
 use crate::{
     canvas::{Canvas, HIT},
-    theme,
-    widgets::{self, icon},
+    icons::Icon,
+    status_bar, theme,
+    toolbar::{self, item, unavailable, Tool},
+    widgets::{self, Size},
 };
 use anyhow::Result;
 use eframe::egui::{self, Stroke};
@@ -43,6 +45,20 @@ pub struct Admin {
     confirm: Option<Confirm>,
     /// Perintah dari toolbar kanvas, dijalankan setelah semua panel digambar.
     queued: Option<Command>,
+    /// Dok menampilkan daftar pola, bukan objek yang dibuka.
+    show_library: bool,
+}
+
+/// Perintah rel alat.
+#[derive(Clone, Copy)]
+enum Rail {
+    Use(Tool),
+    AddVertex,
+    ToggleCurve,
+    Construction,
+    Grainline,
+    Notch,
+    Seam,
 }
 
 #[derive(Clone, Copy)]
@@ -109,12 +125,43 @@ fn closest_edge(
     closest
 }
 
-fn status_label(status: Status) -> (&'static str, &'static str) {
+fn status_label(status: Status) -> (Icon, &'static str) {
     match status {
-        Status::Draft => (icon::DESIGNER, "Draf"),
-        Status::Published => (icon::CHECK, "Terbit"),
-        Status::Retired => (icon::ARCHIVE, "Nonaktif"),
+        Status::Draft => (Icon::Node, "Draf"),
+        Status::Published => (Icon::Check, "Terbit"),
+        Status::Retired => (Icon::Archive, "Nonaktif"),
     }
+}
+
+fn toggle_curve(piece: &mut Piece, i: usize) {
+    let [_, c1, c2, _] = piece.control_points(i);
+    let curve = &mut piece.outline[i].curve;
+    *curve = if curve.is_some() {
+        None
+    } else {
+        Some([c1, c2])
+    };
+}
+
+fn add_grainline(piece: &mut Piece) {
+    let (lo, hi) = piece.bounds();
+    let x = (lo.x + hi.x) / 2.0;
+    piece.grainline = Some([geometry::pt(x, lo.y + 10.0), geometry::pt(x, hi.y - 10.0)]);
+}
+
+fn add_notch(piece: &mut Piece, edge: &str) {
+    piece.notches.push(Notch {
+        edge: edge.into(),
+        t: 0.5,
+    });
+}
+
+fn add_construction_line(piece: &mut Piece) {
+    let (lo, hi) = piece.bounds();
+    let y = (lo.y + hi.y) / 2.0;
+    piece
+        .internal_lines
+        .push(vec![geometry::pt(lo.x, y), geometry::pt(hi.x, y)]);
 }
 
 fn next_piece(t: &Template) -> usize {
@@ -145,6 +192,8 @@ impl Admin {
         self.vertex = 0;
         self.selected_vertices.clear();
         self.canvas.fit();
+        self.canvas.tool = Tool::Node;
+        self.show_library = false;
     }
 
     fn run(&mut self, library: &Library, command: Command) -> Result<Option<String>> {
@@ -162,6 +211,8 @@ impl Admin {
                     self.piece = 0;
                     self.selected_vertices.clear();
                     self.canvas.fit();
+                    self.canvas.tool = Tool::Select;
+                    self.show_library = false;
                 }
             }
             Command::Create => {
@@ -229,38 +280,53 @@ impl Admin {
         let mut command = None;
         let before = self.draft.as_ref().map(|d| d.work.clone());
 
-        egui::SidePanel::left("admin_list")
-            .default_width(236.0)
-            .width_range(220.0..=300.0)
+        toolbar::context_bar(ctx, |ui| self.controls(ui));
+        self.rail(ctx);
+        let p = theme::of(ctx.style().visuals.dark_mode);
+
+        egui::SidePanel::right("admin_dock")
+            .default_width(290.0)
+            .width_range(260.0..=400.0)
             .show(ctx, |ui| {
+                let open = self.draft.is_some() || self.picked.is_some();
+                let library_tab = self.show_library || !open;
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            open,
+                            egui::SelectableLabel::new(!library_tab, "Objek & properti"),
+                        )
+                        .clicked()
+                    {
+                        self.show_library = false;
+                    }
+                    if ui.selectable_label(library_tab, "Pustaka pola").clicked() {
+                        self.show_library = true;
+                    }
+                });
+                ui.separator();
                 egui::ScrollArea::vertical()
+                    .id_salt(library_tab)
                     .auto_shrink(false)
                     .show(ui, |ui| {
-                        widgets::section(ui, "Pola", true, |ui| {
+                        if library_tab {
                             if let Some(c) = self.pattern_list(ui, &entries) {
                                 command = Some(c);
                             }
-                        });
+                            return;
+                        }
                         if self.draft.is_some() {
                             widgets::section(ui, "Komponen", true, |ui| self.components(ui));
                         }
-                    });
-            });
-
-        egui::SidePanel::right("admin_edit")
-            .default_width(300.0)
-            .width_range(280.0..=380.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
                         if let Some(c) = self.fields(ui) {
                             command = Some(c);
                         }
                     });
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| self.editor(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.canvas))
+            .show(ctx, |ui| self.editor(ui));
         command = self.queued.take().or(command);
         command = self.confirm_dialog(ctx).or(command);
 
@@ -283,6 +349,16 @@ impl Admin {
     }
 
     pub fn status(&self, ui: &mut egui::Ui) {
+        if self.draft.is_none() && self.picked.is_none() {
+            return;
+        }
+        if let (Some(d), Some(world)) = (&self.draft, self.canvas.cursor) {
+            if let Some(shift) = crate::canvas::layout(&d.work.pieces).get(self.piece) {
+                let (x, y) = (world.x - shift.x, world.y - shift.y);
+                widgets::muted(ui, format!("X {x:.1}  Y {y:.1} mm"));
+                ui.separator();
+            }
+        }
         if let Some(zoom) = self.canvas.zoom_percent() {
             widgets::muted(ui, format!("Zoom {zoom:.0}%"));
             ui.separator();
@@ -291,20 +367,39 @@ impl Admin {
         let grid = if self.canvas.grid { "aktif" } else { "mati" };
         let snap = if self.snap_grid { " · Snap 1 mm" } else { "" };
         widgets::muted(ui, format!("Satuan {unit} · Grid {grid}{snap}"));
-        let Some(d) = &self.draft else { return };
-        if let (Some(world), Some(shift)) = (
-            self.canvas.cursor,
-            crate::canvas::layout(&d.work.pieces).get(self.piece),
-        ) {
+        if self.draft.is_some() {
             ui.separator();
-            let (x, y) = (world.x - shift.x, world.y - shift.y);
-            widgets::muted(ui, format!("X {x:.1}  Y {y:.1} mm"));
+            let p = theme::palette(ui);
+            if self.is_dirty() {
+                widgets::badge(ui, Icon::Warning, "Belum disimpan", p.warning);
+            } else {
+                widgets::badge(ui, Icon::Check, "Tersimpan", p.success);
+            }
         }
-        ui.separator();
-        widgets::muted(
-            ui,
-            format!("{} titik dipilih", self.selected_vertices.len()),
-        );
+    }
+
+    pub fn status_left(&self, ui: &mut egui::Ui) {
+        let template = self
+            .draft
+            .as_ref()
+            .map(|d| &d.work)
+            .or(self.picked.as_ref().map(|p| &p.template));
+        let Some(template) = template else {
+            widgets::muted(ui, "Pilih atau buat pola di dok Pustaka pola.");
+            return;
+        };
+        status_bar::field(ui, self.canvas.tool.name());
+        status_bar::field(ui, format!("{} {}", template.name, template.size));
+        if let Some(piece) = template.pieces.get(self.piece) {
+            status_bar::field(ui, piece.name.as_str());
+        }
+        if self.canvas.tool == Tool::Node {
+            status_bar::field(
+                ui,
+                format!("{} titik dipilih", self.selected_vertices.len()),
+            );
+        }
+        widgets::muted(ui, self.canvas.tool.hint());
     }
 
     fn pattern_list(&mut self, ui: &mut egui::Ui, entries: &[Entry]) -> Option<Command> {
@@ -321,12 +416,12 @@ impl Admin {
                 .map(|d| &d.saved)
                 .or(self.picked.as_ref().map(|p| &p.template))
                 .is_some_and(|o| o.key() == t.key());
-            let (glyph, status) = status_label(e.status);
-            let label = format!("{} {} · v{}\n{glyph} {status}", t.name, t.size, t.version);
+            let (_, status) = status_label(e.status);
+            let label = format!("{} {} · v{}\n{status}", t.name, t.size, t.version);
             let button = egui::Button::new(label)
                 .selected(open)
                 .wrap_mode(egui::TextWrapMode::Wrap)
-                .min_size(egui::vec2(ui.available_width(), 44.0));
+                .min_size(egui::vec2(ui.available_width(), 36.0));
             if ui.add(button).clicked() {
                 command = Some(Command::Open(e.clone()));
             }
@@ -338,7 +433,7 @@ impl Admin {
         let size = ui.label("Ukuran");
         ui.add(egui::TextEdit::singleline(&mut self.new_size).desired_width(f32::INFINITY))
             .labelled_by(size.id);
-        if widgets::button(ui, icon::PLUS, "Template baru").clicked() {
+        if widgets::button(ui, Icon::Plus, "Template baru").clicked() {
             command = Some(Command::Create);
         }
         command
@@ -350,19 +445,19 @@ impl Admin {
         for (i, p) in d.work.pieces.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 let (eye, tip) = if p.visible {
-                    (icon::EYE, "Sembunyikan")
+                    (Icon::Eye, "Sembunyikan")
                 } else {
-                    (icon::EYE_OFF, "Tampilkan")
+                    (Icon::EyeOff, "Tampilkan")
                 };
-                if widgets::icon_button(ui, eye, tip, true, false).clicked() {
+                if widgets::tool_button(ui, Size::Small, eye, tip, true, false).clicked() {
                     p.visible = !p.visible;
                 }
                 let (lock, tip) = if p.locked {
-                    (icon::LOCK, "Buka kunci")
+                    (Icon::Lock, "Buka kunci")
                 } else {
-                    (icon::UNLOCK, "Kunci (tidak bisa diseret)")
+                    (Icon::Unlock, "Kunci (tidak bisa diseret)")
                 };
-                if widgets::icon_button(ui, lock, tip, true, p.locked).clicked() {
+                if widgets::tool_button(ui, Size::Small, lock, tip, true, p.locked).clicked() {
                     p.locked = !p.locked;
                 }
                 if ui.selectable_label(self.piece == i, &p.name).clicked() {
@@ -379,7 +474,7 @@ impl Admin {
         let count = d.work.pieces.len();
         self.piece = self.piece.min(count.saturating_sub(1));
         ui.horizontal_wrapped(|ui| {
-            if widgets::icon_button(ui, icon::PLUS, "Komponen baru", count < 64, false).clicked() {
+            if widgets::icon_button(ui, Icon::Plus, "Komponen baru", count < 64, false).clicked() {
                 let n = next_piece(&d.work);
                 d.work.pieces.push(Piece::rectangle(
                     format!("piece-{n}"),
@@ -392,7 +487,8 @@ impl Admin {
                 self.selected_vertices.clear();
                 self.canvas.fit();
             }
-            if widgets::icon_button(ui, icon::COPY, "Duplikat komponen", count > 1, false).clicked()
+            if widgets::icon_button(ui, Icon::Duplicate, "Duplikat komponen", count > 1, false)
+                .clicked()
             {
                 let mut copy = d.work.pieces[self.piece].clone();
                 copy.id = format!("piece-{}", next_piece(&d.work));
@@ -402,20 +498,20 @@ impl Admin {
                 self.vertex = 0;
                 self.selected_vertices.clear();
             }
-            if widgets::icon_button(ui, icon::UP, "Naikkan urutan", self.piece > 0, false).clicked()
+            if widgets::icon_button(ui, Icon::Up, "Naikkan urutan", self.piece > 0, false).clicked()
             {
                 d.work.pieces.swap(self.piece, self.piece - 1);
                 self.piece -= 1;
             }
             let down = self.piece + 1 < d.work.pieces.len();
-            if widgets::icon_button(ui, icon::DOWN, "Turunkan urutan", down, false).clicked() {
+            if widgets::icon_button(ui, Icon::Down, "Turunkan urutan", down, false).clicked() {
                 d.work.pieces.swap(self.piece, self.piece + 1);
                 self.piece += 1;
             }
             let many = d.work.pieces.len() > 1;
             if widgets::icon_button(
                 ui,
-                icon::TRASH,
+                Icon::Trash,
                 "Hapus komponen (bisa diurungkan)",
                 many,
                 false,
@@ -436,12 +532,12 @@ impl Admin {
             Confirm::Discard => ("Draf pola belum disimpan. Buang perubahan?", "Buang"),
         };
         let mut command = None;
-        let response = egui::Modal::new(egui::Id::new("admin_confirm")).show(ctx, |ui| {
+        let response = widgets::modal(ctx, "admin_confirm").show(ctx, |ui| {
             ui.set_width(380.0);
             widgets::title(ui, "Konfirmasi");
             ui.label(text);
             ui.horizontal(|ui| {
-                if widgets::danger(ui, icon::WARNING, label).clicked() {
+                if widgets::danger(ui, Icon::Warning, label).clicked() {
                     command = Some(match confirm {
                         Confirm::Retire => Command::Retire,
                         Confirm::Discard => Command::Close,
@@ -468,17 +564,19 @@ impl Admin {
                     picked.template.name, picked.template.size, picked.template.version
                 ),
             );
-            let (glyph, status) = status_label(picked.status);
-            widgets::badge(ui, glyph, status, p.muted);
-            ui.label(format!("{}  Versi terbit tidak bisa diubah.", icon::LOCK));
-            if widgets::primary(ui, icon::PLUS, "Buat versi baru", true).clicked() {
+            let (icon, status) = status_label(picked.status);
+            widgets::badge(ui, icon, status, p.muted);
+            widgets::note(ui, Icon::Lock, "Versi terbit tidak bisa diubah.", p.muted);
+            if widgets::primary(ui, Icon::Plus, "Buat versi baru", true).clicked() {
                 command = Some(Command::NewVersion);
             }
-            if widgets::button(ui, icon::COPY, "Salin ke ukuran (isi di kiri)").clicked() {
+            if widgets::button(ui, Icon::Duplicate, "Salin ke ukuran (isi di Pustaka pola)")
+                .clicked()
+            {
                 command = Some(Command::NewSize);
             }
             if picked.status == Status::Published
-                && widgets::danger(ui, icon::ARCHIVE, "Nonaktifkan").clicked()
+                && widgets::danger(ui, Icon::Archive, "Nonaktifkan").clicked()
             {
                 self.confirm = Some(Confirm::Retire);
             }
@@ -487,7 +585,7 @@ impl Admin {
         let Some(d) = &mut self.draft else {
             widgets::empty_state(
                 ui,
-                icon::DESIGNER,
+                Icon::Node,
                 "Belum ada pola dibuka",
                 "Pilih pola di kiri.",
             );
@@ -497,11 +595,11 @@ impl Admin {
         let dirty = d.work != d.saved;
         widgets::title(ui, &format!("Draf versi {}", d.work.version));
         if !errors.is_empty() {
-            widgets::badge(ui, icon::ALERT, "Pola tidak valid", p.error);
+            widgets::badge(ui, Icon::Alert, "Pola tidak valid", p.error);
         } else if dirty {
-            widgets::badge(ui, icon::WARNING, "Belum disimpan", p.warning);
+            widgets::badge(ui, Icon::Warning, "Belum disimpan", p.warning);
         } else {
-            widgets::badge(ui, icon::CHECK, "Tersimpan", p.success);
+            widgets::badge(ui, Icon::Check, "Tersimpan", p.success);
         }
         let save_reason = if !errors.is_empty() {
             "Pola masih punya galat validasi."
@@ -514,17 +612,17 @@ impl Admin {
             "Simpan draf dulu sebelum menerbitkan."
         };
         ui.horizontal(|ui| {
-            if widgets::primary(ui, icon::SAVE, "Simpan draf", dirty && errors.is_empty())
+            if widgets::primary(ui, Icon::Save, "Simpan draf", dirty && errors.is_empty())
                 .on_disabled_hover_text(save_reason)
                 .clicked()
             {
                 command = Some(Command::Save);
             }
             if ui
-                .add_enabled(
-                    !dirty && errors.is_empty(),
-                    egui::Button::new(format!("{}  Terbitkan", icon::PUBLISH)),
-                )
+                .add_enabled_ui(!dirty && errors.is_empty(), |ui| {
+                    widgets::button(ui, Icon::Publish, "Terbitkan")
+                })
+                .inner
                 .on_disabled_hover_text(publish_reason)
                 .clicked()
             {
@@ -540,7 +638,7 @@ impl Admin {
             widgets::muted(ui, "Terbitkan nonaktif: simpan draf dulu.");
         }
         let close = if dirty { "Buang perubahan" } else { "Tutup" };
-        if widgets::button(ui, icon::CLOSE, close).clicked() {
+        if widgets::button(ui, Icon::Close, close).clicked() {
             if dirty {
                 self.confirm = Some(Confirm::Discard);
             } else {
@@ -550,7 +648,7 @@ impl Admin {
         if !errors.is_empty() {
             widgets::section(ui, "Validasi", true, |ui| {
                 for e in &errors {
-                    ui.colored_label(p.error, format!("{}  {e}", icon::ALERT));
+                    widgets::note(ui, Icon::Alert, &e.to_string(), p.error);
                 }
             });
         }
@@ -647,142 +745,337 @@ impl Admin {
         widgets::section(ui, "Grainline", false, |ui| {
             if piece.grainline.is_some() {
                 widgets::muted(ui, "Seret kedua ujungnya di kanvas.");
-            } else if widgets::button(ui, icon::PLUS, "Grainline").clicked() {
-                let (lo, hi) = piece.bounds();
-                let x = (lo.x + hi.x) / 2.0;
-                piece.grainline =
-                    Some([geometry::pt(x, lo.y + 10.0), geometry::pt(x, hi.y - 10.0)]);
+            } else if widgets::button(ui, Icon::Plus, "Grainline").clicked() {
+                add_grainline(piece);
             }
         });
         widgets::section(ui, "Notch", false, |ui| {
             widgets::muted(ui, format!("Sisi: {edge}"));
             ui.horizontal(|ui| {
-                if widgets::button(ui, icon::PLUS, "Notch").clicked() {
-                    piece.notches.push(Notch {
-                        edge: edge.clone(),
-                        t: 0.5,
-                    });
+                if widgets::button(ui, Icon::Plus, "Notch").clicked() {
+                    add_notch(piece, &edge);
                 }
-                if widgets::button(ui, icon::TRASH, "Hapus notch sisi").clicked() {
+                if widgets::button(ui, Icon::Trash, "Hapus notch sisi").clicked() {
                     piece.notches.retain(|n| n.edge != edge);
                 }
             });
         });
         widgets::section(ui, "Garis konstruksi", false, |ui| {
             widgets::muted(ui, format!("{} garis", piece.internal_lines.len()));
-            if widgets::button(ui, icon::PLUS, "Garis konstruksi").clicked() {
-                let (lo, hi) = piece.bounds();
-                let y = (lo.y + hi.y) / 2.0;
-                piece
-                    .internal_lines
-                    .push(vec![geometry::pt(lo.x, y), geometry::pt(hi.x, y)]);
+            if widgets::button(ui, Icon::Plus, "Garis konstruksi").clicked() {
+                add_construction_line(piece);
             }
         });
         command
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
-        let Some(d) = &mut self.draft else { return };
-        let shifts = crate::canvas::layout(&d.work.pieces);
-        let Some(piece) = d.work.pieces.get_mut(self.piece) else {
+    /// Perintah yang berlaku untuk titik atau komponen terpilih.
+    fn rail(&mut self, ctx: &egui::Context) {
+        let tool = self.canvas.tool;
+        let draft = self.draft.is_some();
+        let open = draft || self.picked.is_some();
+        let grain = self
+            .draft
+            .as_ref()
+            .and_then(|d| d.work.pieces.get(self.piece))
+            .is_some_and(|p| p.grainline.is_some());
+        let curved = self
+            .draft
+            .as_ref()
+            .and_then(|d| d.work.pieces.get(self.piece))
+            .and_then(|p| p.outline.get(self.vertex))
+            .is_some_and(|v| v.curve.is_some());
+        let view = |icon, tip, t: Tool| {
+            if open {
+                item(icon, tip, Rail::Use(t)).active(tool == t)
+            } else {
+                unavailable(icon, "Buka pola dulu")
+            }
+        };
+        let edit = |icon, tip, action| {
+            if draft {
+                item(icon, tip, action)
+            } else {
+                unavailable(icon, "Buka draf untuk mengedit pola")
+            }
+        };
+        let general = vec![
+            view(Icon::Select, "Pilih komponen", Tool::Select),
+            if draft {
+                item(Icon::Node, "Edit titik", Rail::Use(Tool::Node)).active(tool == Tool::Node)
+            } else {
+                unavailable(Icon::Node, "Edit titik — buka draf dulu")
+            },
+            unavailable(
+                Icon::Move,
+                "Seret komponen belum tersedia — ubah X/Y di toolbar alat Pilih",
+            ),
+            view(
+                Icon::Pan,
+                "Geser kanvas (juga Spasi+seret / tombol tengah)",
+                Tool::Pan,
+            ),
+            view(
+                Icon::Zoom,
+                "Zoom: klik / Shift+klik (juga roda mouse)",
+                Tool::Zoom,
+            ),
+        ];
+        let pattern = vec![
+            edit(
+                Icon::AddVertex,
+                "Tambah titik di sisi terpilih",
+                Rail::AddVertex,
+            ),
+            unavailable(Icon::Line, "Gambar garis — belum tersedia"),
+            edit(
+                Icon::Bezier,
+                "Ubah sisi terpilih: lurus ↔ lengkung Bézier",
+                Rail::ToggleCurve,
+            ),
+            if curved {
+                edit(
+                    Icon::SplitCurve,
+                    "Belah kurva terpilih di tengah",
+                    Rail::AddVertex,
+                )
+            } else {
+                unavailable(Icon::SplitCurve, "Belah kurva — pilih sisi lengkung dulu")
+            },
+            unavailable(
+                Icon::Measure,
+                "Ukur — belum tersedia; lihat panjang sisi di toolbar",
+            ),
+            edit(
+                Icon::Construction,
+                "Tambah garis konstruksi",
+                Rail::Construction,
+            ),
+            if grain {
+                unavailable(
+                    Icon::Grainline,
+                    "Grainline sudah ada — seret ujungnya di kanvas",
+                )
+            } else {
+                edit(Icon::Grainline, "Tambah grainline", Rail::Grainline)
+            },
+            edit(Icon::Notch, "Tambah notch di sisi terpilih", Rail::Notch),
+            edit(Icon::Seam, "Tampilkan/sembunyikan garis kampuh", Rail::Seam),
+        ];
+        let Some(chosen) = toolbar::rail(ctx, &[general, pattern]) else {
             return;
         };
-        let i = self.vertex.min(piece.outline.len().saturating_sub(1));
-        ui.horizontal_wrapped(|ui| {
-            let button = |ui: &mut egui::Ui, glyph: &str, tip: &str, enabled: bool| {
-                widgets::icon_button(ui, glyph, tip, enabled, false).clicked()
-            };
-            if button(ui, icon::UNDO, "Urungkan", !d.undo.is_empty()) {
+        match chosen {
+            Rail::Use(tool) => {
+                self.canvas.tool = tool;
+                self.drag = None;
+                self.drag_vertices.clear();
+            }
+            Rail::Seam => self.canvas.seam_allowance = !self.canvas.seam_allowance,
+            edit => {
+                let Some(piece) = self
+                    .draft
+                    .as_mut()
+                    .and_then(|d| d.work.pieces.get_mut(self.piece))
+                else {
+                    return;
+                };
+                let i = self.vertex.min(piece.outline.len().saturating_sub(1));
+                match edit {
+                    Rail::AddVertex => {
+                        piece.split_edge(i);
+                        self.vertex = i + 1;
+                        self.selected_vertices.clear();
+                        self.selected_vertices.insert(i + 1);
+                    }
+                    Rail::ToggleCurve => toggle_curve(piece, i),
+                    Rail::Construction => add_construction_line(piece),
+                    Rail::Grainline => add_grainline(piece),
+                    Rail::Notch => {
+                        let edge = piece.outline[i].edge.clone();
+                        add_notch(piece, &edge);
+                    }
+                    Rail::Use(_) | Rail::Seam => {}
+                }
+            }
+        }
+    }
+
+    /// Isi toolbar kontekstual sesuai alat aktif.
+    fn controls(&mut self, ui: &mut egui::Ui) {
+        let tool = self.canvas.tool;
+        if self.draft.is_none() && self.picked.is_none() {
+            widgets::muted(ui, "Pattern Designer — belum ada pola dibuka");
+            return;
+        }
+        let button = |ui: &mut egui::Ui, icon, tip: &str, enabled: bool| {
+            widgets::icon_button(ui, icon, tip, enabled, false).clicked()
+        };
+        let mut focus = None;
+        if let Some(d) = &mut self.draft {
+            if button(ui, Icon::Undo, "Urungkan", !d.undo.is_empty()) {
                 self.queued = Some(Command::Undo);
             }
-            if button(ui, icon::REDO, "Ulangi", !d.redo.is_empty()) {
+            if button(ui, Icon::Redo, "Ulangi", !d.redo.is_empty()) {
                 self.queued = Some(Command::Redo);
             }
             ui.separator();
-            if button(ui, icon::PLUS, "Tambah titik", true) {
-                piece.split_edge(i);
-                self.vertex = i + 1;
-                self.selected_vertices.clear();
-                self.selected_vertices.insert(i + 1);
-            }
-            let can_remove = piece.outline.len() > 3;
-            if button(
-                ui,
-                icon::MINUS,
-                "Hapus titik terpilih (minimal 3 titik)",
-                can_remove,
-            ) {
-                let mut remove: Vec<usize> = if self.selected_vertices.is_empty() {
-                    vec![i]
-                } else {
-                    self.selected_vertices.iter().copied().collect()
-                };
-                remove.sort_unstable_by(|a, b| b.cmp(a));
-                for index in remove {
-                    if piece.outline.len() <= 3 {
-                        break;
-                    }
-                    piece.remove_vertex(index);
-                }
-                self.vertex = self.vertex.min(piece.outline.len() - 1);
-                self.selected_vertices.clear();
-                self.selected_vertices.insert(self.vertex);
-            }
-            let index = self.vertex.min(piece.outline.len().saturating_sub(1));
-            let curved = piece.outline.get(index).is_some_and(|v| v.curve.is_some());
-            let tip = if curved {
-                "Jadikan sisi lurus"
-            } else {
-                "Jadikan sisi lengkung"
-            };
-            if widgets::icon_button(ui, icon::CURVE, tip, true, curved).clicked() {
-                let [_, c1, c2, _] = piece.control_points(index);
-                let curve = &mut piece.outline[index].curve;
-                *curve = if curve.is_some() {
-                    None
-                } else {
-                    Some([c1, c2])
-                };
-            }
-            ui.separator();
-            if button(ui, icon::ROTATE, "Putar 90°", true) {
-                piece.rotate_clockwise();
-            }
-            if button(ui, icon::MIRROR_H, "Cermin kiri/kanan", true) {
-                piece.mirror_horizontal();
-            }
-            if button(ui, icon::MIRROR_V, "Cermin atas/bawah", true) {
-                piece.mirror_vertical();
-            }
-            ui.separator();
-            if button(ui, icon::ZOOM_OUT, "Perkecil", true) {
-                self.canvas.zoom_step = Some(0.8);
-            }
-            if button(ui, icon::ZOOM_IN, "Perbesar", true) {
-                self.canvas.zoom_step = Some(1.25);
-            }
-            if button(ui, icon::FIT, "Paskan semua", true) {
-                self.canvas.fit();
-            }
-            if button(ui, icon::FOCUS, "Zoom ke komponen", true) {
+            let shifts = crate::canvas::layout(&d.work.pieces);
+            if let Some(piece) = d.work.pieces.get_mut(self.piece) {
                 let (lo, hi) = piece.bounds();
                 let shift = shifts[self.piece];
-                self.canvas.zoom_to_selection(
+                focus = Some((
                     crate::canvas::shifted(lo, shift),
                     crate::canvas::shifted(hi, shift),
-                );
+                ));
+                let i = self.vertex.min(piece.outline.len().saturating_sub(1));
+                match tool {
+                    Tool::Node => {
+                        let mut point = piece.outline[i].point;
+                        widgets::muted(ui, "Titik");
+                        ui.add(
+                            egui::DragValue::new(&mut point.x)
+                                .prefix("X ")
+                                .suffix(" mm"),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut point.y)
+                                .prefix("Y ")
+                                .suffix(" mm"),
+                        );
+                        if point != piece.outline[i].point {
+                            move_vertex(piece, i, point);
+                        }
+                        if button(ui, Icon::AddVertex, "Tambah titik", true) {
+                            piece.split_edge(i);
+                            self.vertex = i + 1;
+                            self.selected_vertices.clear();
+                            self.selected_vertices.insert(i + 1);
+                        }
+                        let can_remove = piece.outline.len() > 3;
+                        if button(
+                            ui,
+                            Icon::RemoveVertex,
+                            "Hapus titik terpilih (minimal 3 titik)",
+                            can_remove,
+                        ) {
+                            let mut remove: Vec<usize> = if self.selected_vertices.is_empty() {
+                                vec![i]
+                            } else {
+                                self.selected_vertices.iter().copied().collect()
+                            };
+                            remove.sort_unstable_by(|a, b| b.cmp(a));
+                            for index in remove {
+                                if piece.outline.len() <= 3 {
+                                    break;
+                                }
+                                piece.remove_vertex(index);
+                            }
+                            self.vertex = self.vertex.min(piece.outline.len() - 1);
+                            self.selected_vertices.clear();
+                            self.selected_vertices.insert(self.vertex);
+                        }
+                        let index = self.vertex.min(piece.outline.len().saturating_sub(1));
+                        let curved = piece.outline[index].curve.is_some();
+                        let tip = if curved {
+                            "Jadikan sisi lurus"
+                        } else {
+                            "Jadikan sisi lengkung"
+                        };
+                        if widgets::icon_button(ui, Icon::Bezier, tip, true, curved).clicked() {
+                            toggle_curve(piece, index);
+                        }
+                        ui.separator();
+                        if let Some(length) = piece.edge_length(&piece.outline[index].edge) {
+                            widgets::muted(ui, format!("Sisi {:.2} cm", length / 10.0));
+                        }
+                        widgets::muted(ui, "Kampuh");
+                        ui.add(
+                            egui::DragValue::new(&mut piece.seam_allowance)
+                                .range(0.0..=50.0)
+                                .suffix(" mm"),
+                        );
+                    }
+                    Tool::Select => {
+                        let mut position = [lo.x, lo.y];
+                        let x = ui
+                            .add(egui::DragValue::new(&mut position[0]).prefix("X "))
+                            .changed();
+                        let y = ui
+                            .add(egui::DragValue::new(&mut position[1]).prefix("Y "))
+                            .changed();
+                        if x || y {
+                            piece.translate(geometry::pt(position[0] - lo.x, position[1] - lo.y));
+                        }
+                        widgets::muted(
+                            ui,
+                            format!(
+                                "L {:.1} cm   T {:.1} cm",
+                                (hi.x - lo.x) / 10.0,
+                                (hi.y - lo.y) / 10.0
+                            ),
+                        );
+                        ui.separator();
+                        if button(ui, Icon::Rotate, "Putar 90°", true) {
+                            piece.rotate_clockwise();
+                        }
+                        if button(ui, Icon::MirrorH, "Cermin kiri/kanan", true) {
+                            piece.mirror_horizontal();
+                        }
+                        if button(ui, Icon::MirrorV, "Cermin atas/bawah", true) {
+                            piece.mirror_vertical();
+                        }
+                        let (icon, tip) = if piece.locked {
+                            (Icon::Lock, "Buka kunci")
+                        } else {
+                            (Icon::Unlock, "Kunci (tidak bisa diseret)")
+                        };
+                        if widgets::icon_button(ui, icon, tip, true, piece.locked).clicked() {
+                            piece.locked = !piece.locked;
+                        }
+                        let (icon, tip) = if piece.visible {
+                            (Icon::Eye, "Sembunyikan")
+                        } else {
+                            (Icon::EyeOff, "Tampilkan")
+                        };
+                        if button(ui, icon, tip, true) {
+                            piece.visible = !piece.visible;
+                        }
+                    }
+                    Tool::Pan | Tool::Zoom => {}
+                }
+                if matches!(tool, Tool::Node | Tool::Select) {
+                    ui.separator();
+                }
             }
+        } else {
+            widgets::muted(ui, "Versi terbit (baca saja)");
             ui.separator();
-            ui.menu_button(format!("{}  Tampilan", icon::EYE), |ui| {
-                ui.checkbox(&mut self.canvas.grid, "Grid");
-                ui.checkbox(&mut self.canvas.grid_cm, "Satuan cm");
-                ui.checkbox(&mut self.canvas.rulers, "Penggaris");
-                ui.checkbox(&mut self.canvas.dimensions, "Dimensi");
-                ui.checkbox(&mut self.canvas.seam_allowance, "Kampuh");
-                ui.checkbox(&mut self.canvas.notches, "Notch");
-                ui.checkbox(&mut self.canvas.grainline, "Grainline");
-                ui.checkbox(&mut self.canvas.construction_lines, "Garis dalam");
-            });
+        }
+        if button(ui, Icon::ZoomOut, "Perkecil", true) {
+            self.canvas.zoom_step = Some(0.8);
+        }
+        if button(ui, Icon::ZoomIn, "Perbesar", true) {
+            self.canvas.zoom_step = Some(1.25);
+        }
+        if button(ui, Icon::Fit, "Paskan semua", true) {
+            self.canvas.fit();
+        }
+        if button(ui, Icon::Focus, "Zoom ke komponen", focus.is_some()) {
+            if let Some((lo, hi)) = focus {
+                self.canvas.zoom_to_selection(lo, hi);
+            }
+        }
+        ui.separator();
+        ui.menu_button("Tampilan", |ui| {
+            ui.checkbox(&mut self.canvas.grid, "Grid");
+            ui.checkbox(&mut self.canvas.grid_cm, "Satuan cm");
+            ui.checkbox(&mut self.canvas.rulers, "Penggaris");
+            ui.checkbox(&mut self.canvas.dimensions, "Dimensi");
+            ui.checkbox(&mut self.canvas.seam_allowance, "Kampuh");
+            ui.checkbox(&mut self.canvas.notches, "Notch");
+            ui.checkbox(&mut self.canvas.grainline, "Grainline");
+            ui.checkbox(&mut self.canvas.construction_lines, "Garis dalam");
         });
     }
 
@@ -790,10 +1083,22 @@ impl Admin {
         if let Some(picked) = self.picked.as_ref().map(|entry| &entry.template) {
             let shifts = crate::canvas::layout(&picked.pieces);
             let items: Vec<_> = picked.pieces.iter().zip(shifts).collect();
-            self.canvas.show(ui, &items, None, &[]);
+            let selected = Some(self.piece);
+            let frame = self.canvas.show(ui, &items, selected, &[]);
+            if frame.response.clicked() && self.canvas.tool == Tool::Select {
+                if let Some(at) = frame.response.interact_pointer_pos() {
+                    let world = frame.world(at);
+                    if let Some(hit) = items.iter().position(|(piece, shift)| {
+                        let local = geometry::pt(world.x - shift.x, world.y - shift.y);
+                        geometry::contains(&piece.polygon(), local)
+                    }) {
+                        self.piece = hit;
+                    }
+                }
+            }
             return;
         }
-        self.toolbar(ui);
+        let tool = self.canvas.tool;
         let p = theme::palette(ui);
         let Some(d) = &mut self.draft else { return };
         if d.work.pieces.is_empty() {
@@ -804,7 +1109,8 @@ impl Admin {
         let items: Vec<_> = d.work.pieces.iter().zip(shifts.iter().copied()).collect();
         let selected_shift = shifts[self.piece];
         let mut handles = Vec::new();
-        if !d.work.pieces.is_empty() {
+        // Pegangan titik hanya ada pada alat Edit titik.
+        if tool == Tool::Node {
             let piece = &d.work.pieces[self.piece];
             for (i, vertex) in piece.outline.iter().enumerate() {
                 if let Some([a, b]) = vertex.curve {
@@ -848,6 +1154,17 @@ impl Admin {
                 geometry::contains(&other.polygon(), local).then_some(index)
             })
         });
+        if tool != Tool::Node {
+            // Alat lain tidak mengubah geometri.
+            if tool == Tool::Select && frame.response.clicked() {
+                if let Some(index) = piece_under_pointer {
+                    self.piece = index;
+                    self.vertex = 0;
+                    self.selected_vertices.clear();
+                }
+            }
+            return;
+        }
         let piece = &mut d.work.pieces[self.piece];
         let screen = |point| frame.screen(crate::canvas::shifted(point, selected_shift));
         for (i, vertex) in piece.outline.iter().enumerate() {
@@ -862,12 +1179,27 @@ impl Admin {
             }
         }
         for &(handle, point) in &handles {
-            let color = match handle {
-                Handle::Vertex(i) if self.selected_vertices.contains(&i) => p.accent,
-                Handle::Vertex(_) => p.text,
-                _ => p.faint,
-            };
-            frame.painter.circle_filled(screen(point), 5.0, color);
+            // Titik sisi berbentuk persegi, titik kontrol dan grainline bulat.
+            let outline = Stroke::new(1.0_f32, p.text);
+            match handle {
+                Handle::Vertex(i) => {
+                    let fill = if self.selected_vertices.contains(&i) {
+                        p.accent
+                    } else {
+                        p.piece
+                    };
+                    frame.painter.rect(
+                        egui::Rect::from_center_size(screen(point), egui::vec2(9.0, 9.0)),
+                        0.0,
+                        fill,
+                        outline,
+                        egui::StrokeKind::Middle,
+                    );
+                }
+                _ => {
+                    frame.painter.circle(screen(point), 4.0, p.piece, outline);
+                }
+            }
         }
 
         let hit = |at: egui::Pos2| {
