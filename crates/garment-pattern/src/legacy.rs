@@ -51,6 +51,9 @@ impl From<LegacyTemplate> for Template {
             internal_paths: Vec::new(),
             grainline: None,
             material: String::new(),
+            allowances: Default::default(),
+            quantity: 1,
+            code: String::new(),
         };
         Template {
             id: old.id,
@@ -60,6 +63,7 @@ impl From<LegacyTemplate> for Template {
             version: old.version,
             pieces: old.pieces.into_iter().map(piece).collect(),
             pdf_imports: Vec::new(),
+            seams: Vec::new(),
         }
     }
 }

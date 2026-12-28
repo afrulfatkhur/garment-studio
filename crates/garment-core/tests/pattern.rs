@@ -87,3 +87,23 @@ fn legacy_v1_project_is_not_given_a_pattern() {
     let s = Session::open(&file).unwrap();
     assert!(!s.is_dirty() && s.project().pattern.is_none());
 }
+
+#[test]
+fn sewing_and_annotations_survive_save_and_reopen() {
+    use garment_pattern::sewing::{self, EdgeRef};
+    let mut t = basic_tee_m();
+    let edge = |i: usize| EdgeRef {
+        piece: t.pieces[i].id.clone(),
+        edge: t.pieces[i].outline[0].edge.clone(),
+    };
+    let (a, b) = (edge(0), edge(1));
+    sewing::add(&mut t, a, b).unwrap();
+    t.pieces[0].quantity = 2;
+    t.pieces[0].allowances.insert("leher".into(), 7.0);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("jahit.gstudio");
+    let r = Recovery::start(&dir.path().join("rec")).unwrap();
+    let mut s = Session::from_template(t.clone());
+    s.save(Some(&file), &r).unwrap();
+    assert_eq!(load(&file).unwrap().pattern, Some(t));
+}

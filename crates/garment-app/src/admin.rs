@@ -11,6 +11,7 @@ use crate::{
 use anyhow::Result;
 use eframe::egui::{self, Stroke};
 use garment_pattern::pdf::{self, CalibrationUnit, ImportedPage, PdfInfo};
+use garment_pattern::sewing::EdgeRef;
 use garment_pattern::{
     geometry, recognition, validate, Entry, HandleMode, Library, Notch, PdfImportRecord, Piece,
     PieceCategory, Point, Status, Template,
@@ -133,6 +134,12 @@ pub struct Admin {
     pivot_drag: bool,
     note: Option<String>,
     pdf_dialog: Option<PdfDialog>,
+    /// Sisi pertama yang menunggu pasangan.
+    sew_first: Option<EdgeRef>,
+    seam_selected: Option<u32>,
+    hide_seams: bool,
+    choosing: bool,
+    new_name: String,
 }
 
 fn resize_bounds(
@@ -236,6 +243,8 @@ enum Confirm {
 }
 
 enum Command {
+    Open(Box<Entry>),
+    Create,
     NewVersion,
     NewSize,
     Retire,
@@ -246,8 +255,24 @@ enum Command {
     Close,
 }
 
+mod open;
+mod props;
+mod sew;
+
 fn move_vertex(piece: &mut Piece, i: usize, to: Point) {
     piece.move_anchor(i, to);
+}
+
+/// Jarak penunjuk ke ruas a–b di layar.
+fn segment_distance(at: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
+    let delta = b - a;
+    let length = delta.length_sq();
+    let along = if length > 0.0 {
+        ((at - a).dot(delta) / length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    at.distance(a + delta * along)
 }
 
 fn closest_edge(
@@ -280,7 +305,7 @@ fn closest_edge(
             } else {
                 0.0
             };
-            let distance = a.distance(a + delta * along);
+            let distance = segment_distance(at, a, b);
             (f64::from(along), distance)
         };
         if closest.is_none_or(|candidate: (usize, f64, f32)| distance < candidate.2) {
@@ -318,6 +343,7 @@ fn add_notch(piece: &mut Piece, edge: &str) {
     piece.notches.push(Notch {
         edge: edge.into(),
         t: 0.5,
+        kind: Default::default(),
     });
 }
 
@@ -831,6 +857,7 @@ impl Admin {
                             version: 1,
                             pieces: imported.pieces,
                             pdf_imports: vec![record],
+                            seams: Vec::new(),
                         });
                         self.canvas.fit();
                         self.note = Some(format!(
@@ -869,6 +896,8 @@ impl Admin {
         self.also.clear();
         self.shifts.clear();
         self.draw.cancel();
+        self.sew_first = None;
+        self.seam_selected = None;
         self.selected_vertices.clear();
         self.canvas.fit();
         self.canvas.tool = Tool::Node;
@@ -878,6 +907,21 @@ impl Admin {
     fn run(&mut self, library: &Library, command: Command) -> Result<Option<String>> {
         let mut message = None;
         match command {
+            Command::Open(entry) => {
+                if entry.status == Status::Draft {
+                    self.edit(entry.template);
+                } else {
+                    self.discard();
+                    self.picked = Some(*entry);
+                    self.canvas.fit();
+                    self.canvas.tool = Tool::Select;
+                }
+            }
+            Command::Create => {
+                let t = library.create(self.new_name.trim(), self.new_size.trim())?;
+                self.new_name.clear();
+                self.edit(t);
+            }
             Command::NewVersion => {
                 if let Some(p) = &self.picked {
                     let t = library.new_version(&p.template.id, &p.template.size)?;
@@ -994,6 +1038,7 @@ impl Admin {
             (Key::E, Tool::Ellipse),
             (Key::L, Tool::Line),
             (Key::P, Tool::Pen),
+            (Key::J, Tool::Sew),
             (Key::S, Tool::Scale),
         ] {
             if pressed(key) {
@@ -1008,6 +1053,7 @@ impl Admin {
             self.also.clear();
             self.selected_vertices.clear();
             self.turning = None;
+            self.sew_first = None;
         }
         None
     }
@@ -1031,14 +1077,12 @@ impl Admin {
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .show(ui, |ui| {
-                        if !self.draft.is_some() && self.picked.is_none() {
-                            widgets::muted(
-                                ui,
-                                "Pilih template melalui menu Pattern Library untuk mulai mengedit.",
-                            );
+                        if self.draft.is_none() && self.picked.is_none() {
+                            widgets::muted(ui, "Tekan \"Buka pola…\" untuk mulai mengedit.");
                             return;
                         }
                         self.transform_panels(ui);
+                        self.seam_panel(ui);
                         if self.draft.is_some() {
                             widgets::section(ui, "Komponen", true, |ui| self.components(ui));
                         }
@@ -1050,7 +1094,19 @@ impl Admin {
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(p.canvas))
-            .show(ctx, |ui| self.editor(ui));
+            .show(ctx, |ui| {
+                if self.draft.is_none() && self.picked.is_none() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(80.0);
+                        if widgets::primary(ui, Icon::Open, "Buka pola…", true).clicked() {
+                            self.choosing = true;
+                        }
+                    });
+                } else {
+                    self.editor(ui);
+                }
+            });
+        command = self.open_dialog(ctx, library)?.or(command);
         command = self.queued.take().or(command);
         command = self.confirm_dialog(ctx).or(command);
 
@@ -1112,10 +1168,7 @@ impl Admin {
             .map(|d| &d.work)
             .or(self.picked.as_ref().map(|p| &p.template));
         let Some(template) = template else {
-            widgets::muted(
-                ui,
-                "Pilih template melalui menu Pattern Library untuk mulai mengedit.",
-            );
+            widgets::muted(ui, "Tekan \"Buka pola…\" untuk mulai mengedit.");
             return;
         };
         status_bar::field(ui, self.canvas.tool.name());
@@ -1348,9 +1401,8 @@ impl Admin {
             if widgets::primary(ui, Icon::Plus, "Buat versi baru", true).clicked() {
                 command = Some(Command::NewVersion);
             }
-            if widgets::button(ui, Icon::Duplicate, "Salin ke ukuran (isi di Pustaka pola)")
-                .clicked()
-            {
+            ui.add(egui::TextEdit::singleline(&mut self.new_size).hint_text("Ukuran baru"));
+            if widgets::button(ui, Icon::Duplicate, "Salin ke ukuran").clicked() {
                 command = Some(Command::NewSize);
             }
             if picked.status == Status::Published
@@ -1365,7 +1417,7 @@ impl Admin {
                 ui,
                 Icon::Node,
                 "Belum ada pola dibuka",
-                "Pilih pola di kiri.",
+                "Tekan \"Buka pola…\".",
             );
             return None;
         };
@@ -1481,10 +1533,6 @@ impl Admin {
                 piece.area() / 100.0,
                 piece.perimeter() / 10.0
             ));
-            ui.horizontal(|ui| {
-                ui.label("Bahan");
-                ui.text_edit_singleline(&mut piece.material);
-            });
         });
         self.vertex = self.vertex.min(piece.outline.len().saturating_sub(1));
         let i = self.vertex;
@@ -1525,30 +1573,13 @@ impl Admin {
             ui.checkbox(&mut self.snap_grid, "Snap titik 1 mm");
         });
         let edge = piece.outline.get(i)?.edge.clone();
-        widgets::section(ui, "Kampuh", false, |ui| {
-            ui.add(
-                egui::DragValue::new(&mut piece.seam_allowance)
-                    .range(0.0..=50.0)
-                    .suffix(" mm"),
-            );
-        });
-        widgets::section(ui, "Grainline", false, |ui| {
-            if piece.grainline.is_some() {
-                widgets::muted(ui, "Seret kedua ujungnya di kanvas.");
-            } else if widgets::button(ui, Icon::Plus, "Grainline").clicked() {
-                add_grainline(piece);
-            }
-        });
-        widgets::section(ui, "Notch", false, |ui| {
-            widgets::muted(ui, format!("Sisi: {edge}"));
-            ui.horizontal(|ui| {
-                if widgets::button(ui, Icon::Plus, "Notch").clicked() {
-                    add_notch(piece, &edge);
-                }
-                if widgets::button(ui, Icon::Trash, "Hapus notch sisi").clicked() {
-                    piece.notches.retain(|n| n.edge != edge);
-                }
-            });
+        let size = d.work.size.clone();
+        let piece = d.work.pieces.get_mut(self.piece)?;
+        widgets::section(ui, "Kampuh", false, |ui| props::allowance(ui, piece, i));
+        widgets::section(ui, "Grainline", false, |ui| props::grainline(ui, piece));
+        widgets::section(ui, "Notch", false, |ui| props::notches(ui, piece, &edge));
+        widgets::section(ui, "Anotasi", false, |ui| {
+            props::annotation(ui, piece, &size)
         });
         widgets::section(ui, "Garis konstruksi", false, |ui| {
             widgets::muted(ui, format!("{} garis", piece.internal_lines.len()));
@@ -1654,6 +1685,7 @@ impl Admin {
                 unavailable(icon, "Buka draf untuk menggambar")
             }
         };
+        let sew = vec![make(Icon::Sew, "Jahit dua sisi (J)", Tool::Sew)];
         let shape = vec![
             make(Icon::Rectangle, "Persegi (R)", Tool::Rect),
             make(Icon::Rounded, "Persegi bulat", Tool::Rounded),
@@ -1671,7 +1703,7 @@ impl Admin {
             make(Icon::Scale, "Skala (S)", Tool::Scale),
             make(Icon::Rotate, "Rotasi dan cermin (Shift+R)", Tool::Rotate),
         ];
-        let groups = [general, shape, drawing, change, pattern];
+        let groups = [general, sew, shape, drawing, change, pattern];
         let Some(chosen) = toolbar::rail(ctx, &groups) else {
             return;
         };
@@ -2145,6 +2177,9 @@ impl Admin {
             .canvas
             .show(ui, &items, Some(self.piece), &display_handles);
         drop(items);
+        let template = d.work.clone();
+        self.sew_overlay(ui, &frame, &template, &shifts);
+        let Some(d) = &mut self.draft else { return };
         for &i in selection
             .iter()
             .filter(|&&i| i != self.piece || selection.len() > 1)
@@ -2174,6 +2209,11 @@ impl Admin {
             return;
         }
         self.draw.cancel();
+        if tool == Tool::Sew {
+            self.sew_input(ui, &frame, &shifts);
+            return;
+        }
+        self.sew_first = None;
         if tool == Tool::Rotate {
             self.turn(ui, &frame, &shifts, &selection);
             return;
@@ -2435,6 +2475,13 @@ impl Admin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edge_hit_distance_is_measured_from_the_pointer() {
+        let (a, b) = (egui::pos2(0.0, 0.0), egui::pos2(100.0, 0.0));
+        assert_eq!(super::segment_distance(egui::pos2(50.0, 80.0), a, b), 80.0);
+        assert_eq!(super::segment_distance(egui::pos2(0.0, 30.0), a, b), 30.0);
+    }
 
     #[test]
     fn node_edit_is_restored_by_draft_undo_and_redo() {

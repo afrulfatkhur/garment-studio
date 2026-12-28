@@ -251,6 +251,7 @@ impl Library {
                 400.0,
             )],
             pdf_imports: Vec::new(),
+            seams: Vec::new(),
         };
         self.insert(&t)?;
         Ok(t)

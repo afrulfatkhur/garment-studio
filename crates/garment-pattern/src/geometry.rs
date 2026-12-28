@@ -228,3 +228,45 @@ pub fn offset(poly: &[Point], distance: f64) -> Vec<Point> {
         })
         .collect()
 }
+
+/// Garis potong dengan lebar berbeda per segmen; `distances[i]` milik segmen i → i+1.
+pub fn offset_segments(poly: &[Point], distances: &[f64]) -> Vec<Point> {
+    let n = poly.len();
+    if n < 3 || distances.len() != n {
+        return poly.to_vec();
+    }
+    let sign = if signed_area(poly) >= 0.0 { 1.0 } else { -1.0 };
+    // Segmen yang sudah digeser keluar.
+    let moved: Vec<(Point, Point)> = (0..n)
+        .map(|i| {
+            let (a, b) = (poly[i], poly[(i + 1) % n]);
+            let len = a.distance(b).max(1e-9);
+            let k = sign * distances[i] / len;
+            let (dx, dy) = ((b.y - a.y) * k, -(b.x - a.x) * k);
+            (pt(a.x + dx, a.y + dy), pt(b.x + dx, b.y + dy))
+        })
+        .collect();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = (i + n - 1) % n;
+        let ((a, b), (c, d)) = (moved[prev], moved[i]);
+        let (r, s) = (pt(b.x - a.x, b.y - a.y), pt(d.x - c.x, d.y - c.y));
+        let denom = r.x * s.y - r.y * s.x;
+        let limit = 4.0 * distances[prev].max(distances[i]) + 1e-6;
+        let meet = (denom.abs() > 1e-9).then(|| {
+            let t = ((c.x - a.x) * s.y - (c.y - a.y) * s.x) / denom;
+            pt(a.x + r.x * t, a.y + r.y * t)
+        });
+        match meet {
+            Some(m) if m.distance(poly[i]) <= limit => out.push(m),
+            // Sejajar atau sudut terlalu lancip: potong rata (bevel).
+            _ => {
+                out.push(b);
+                if b.distance(c) > 1e-6 {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}

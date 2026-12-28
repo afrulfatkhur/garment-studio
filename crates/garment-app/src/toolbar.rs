@@ -25,6 +25,7 @@ pub enum Tool {
     Pen,
     Scale,
     Rotate,
+    Sew,
 }
 
 impl Tool {
@@ -54,6 +55,7 @@ impl Tool {
             Tool::Pen => "Pena Bezier",
             Tool::Scale => "Skala",
             Tool::Rotate => "Rotasi",
+            Tool::Sew => "Jahit",
         }
     }
 
@@ -76,6 +78,7 @@ impl Tool {
             Tool::Pencil => "Seret bebas · akhiri di titik awal untuk menutup bentuk",
             Tool::Pen => "Klik / seret menambah jangkar · klik jangkar pertama atau Enter menutup",
             Tool::Scale => "Atur ukuran di dok kanan, lalu Terapkan skala",
+            Tool::Sew => "Klik sisi A lalu sisi B · klik sisi terjahit untuk memilih · Esc batal",
             Tool::Rotate => "Seret untuk memutar · Shift snap 15° · seret pivot untuk memindahkan",
         }
     }

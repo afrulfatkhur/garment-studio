@@ -1,5 +1,9 @@
-use crate::geometry::{self, cubic, pt, Point};
+use crate::{
+    geometry::{self, cubic, pt, Point},
+    sewing::SeamPair,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Titik awal sebuah sisi. Sisi berakhir di titik berikutnya.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -133,6 +137,16 @@ pub struct Notch {
     pub edge: String,
     /// Posisi sepanjang sisi, 0..1 (parameter kurva).
     pub t: f64,
+    #[serde(default)]
+    pub kind: NotchKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum NotchKind {
+    #[default]
+    Single,
+    Double,
+    Special,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -157,6 +171,19 @@ pub struct Piece {
     pub grainline: Option<[Point; 2]>,
     #[serde(default)]
     pub material: String,
+    /// Kampuh khusus per nama sisi (mm); sisi lain memakai `seam_allowance`.
+    #[serde(default)]
+    pub allowances: BTreeMap<String, f64>,
+    /// Jumlah potong.
+    #[serde(default = "one")]
+    pub quantity: u32,
+    /// Nomor identifikasi komponen.
+    #[serde(default)]
+    pub code: String,
+}
+
+fn one() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -211,6 +238,8 @@ pub struct Template {
     pub pieces: Vec<Piece>,
     #[serde(default)]
     pub pdf_imports: Vec<PdfImportRecord>,
+    #[serde(default)]
+    pub seams: Vec<SeamPair>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -375,6 +404,23 @@ impl Piece {
             .collect()
     }
 
+    /// Lebar kampuh sisi ke-i (mm).
+    pub fn allowance(&self, i: usize) -> f64 {
+        self.outline
+            .get(i)
+            .and_then(|v| self.allowances.get(&v.edge))
+            .copied()
+            .unwrap_or(self.seam_allowance)
+    }
+
+    /// Garis potong. Outline (garis jahit) tidak diubah.
+    pub fn cut_line(&self) -> Vec<Point> {
+        let widths: Vec<f64> = (0..self.outline.len())
+            .flat_map(|i| vec![self.allowance(i); self.edge_line(i).len() - 1])
+            .collect();
+        geometry::offset_segments(&self.polygon(), &widths)
+    }
+
     /// Outline tertutup tanpa titik ganda.
     pub fn polygon(&self) -> Vec<Point> {
         (0..self.outline.len())
@@ -462,6 +508,9 @@ impl Piece {
                 notch.t /= t;
             }
         }
+        if let Some(width) = self.allowances.get(&old).copied() {
+            self.allowances.insert(name.clone(), width);
+        }
         self.outline[i].curve = curved.then_some([a, d]);
         self.outline.insert(
             i + 1,
@@ -513,6 +562,7 @@ impl Piece {
         self.outline[prev].curve = None;
         let kept = self.outline[prev].edge.clone();
         self.notches.retain(|x| x.edge != gone && x.edge != kept);
+        self.allowances.remove(&gone);
     }
 
     pub fn translate(&mut self, by: Point) {
@@ -607,6 +657,9 @@ impl Piece {
             internal_paths: Vec::new(),
             grainline: None,
             material: String::new(),
+            allowances: BTreeMap::new(),
+            quantity: 1,
+            code: String::new(),
         }
     }
 }

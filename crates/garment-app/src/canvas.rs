@@ -4,7 +4,7 @@ use crate::{
     toolbar::Tool,
 };
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Pos2, Rect, Shape, Stroke, Vec2};
-use garment_pattern::{geometry, Piece, Point, Template};
+use garment_pattern::{geometry, NotchKind, Piece, Point, Template};
 
 const RULER: f32 = 22.0;
 /// Jarak tangkap pegangan dalam piksel.
@@ -119,12 +119,11 @@ fn draw_piece(
         return;
     }
     let thin = Stroke::new(1.0_f32, colors.faint);
-    if seam_allowance && piece.seam_allowance > 0.0 {
-        let cut = geometry::offset(&poly, piece.seam_allowance);
-        painter.add(Shape::closed_line(
-            cut.into_iter().map(&screen).collect(),
-            thin,
-        ));
+    if seam_allowance && (piece.seam_allowance > 0.0 || !piece.allowances.is_empty()) {
+        // Garis potong putus-putus agar berbeda dari garis jahit tanpa bergantung warna.
+        let mut cut: Vec<Pos2> = piece.cut_line().into_iter().map(&screen).collect();
+        cut.extend(cut.first().copied());
+        painter.extend(Shape::dashed_line(&cut, thin, 7.0, 4.0));
     }
     if construction_lines {
         for line in &piece.internal_lines {
@@ -156,7 +155,20 @@ fn draw_piece(
     if notches {
         for notch in &piece.notches {
             if let Some(p) = piece.notch_point(notch) {
-                painter.circle_filled(screen(p), 3.0, colors.text);
+                let at = screen(p);
+                match notch.kind {
+                    NotchKind::Single => {
+                        painter.circle_filled(at, 3.0, colors.text);
+                    }
+                    NotchKind::Double => {
+                        for dx in [-4.0, 4.0] {
+                            painter.circle_filled(at + vec2(dx, 0.0), 3.0, colors.text);
+                        }
+                    }
+                    NotchKind::Special => {
+                        painter.circle_stroke(at, 5.0, Stroke::new(1.5_f32, colors.text));
+                    }
+                }
             }
         }
     }
@@ -367,7 +379,14 @@ impl Canvas {
             let (lo, hi) = piece.bounds();
             let mut label = Vec::new();
             if self.names {
-                label.push(piece.name.clone());
+                let mut name = piece.name.clone();
+                if !piece.code.is_empty() {
+                    name = format!("{} · {name}", piece.code);
+                }
+                if piece.quantity > 1 {
+                    name = format!("{name} ×{}", piece.quantity);
+                }
+                label.push(name);
             }
             if self.dimensions {
                 let (w, h) = (hi.x - lo.x, hi.y - lo.y);

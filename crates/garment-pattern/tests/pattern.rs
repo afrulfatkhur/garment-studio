@@ -202,6 +202,7 @@ fn splitting_curves_preserves_shape_and_notch_position() {
     piece.notches.push(garment_pattern::Notch {
         edge: piece.outline[0].edge.clone(),
         t: 0.75,
+        kind: Default::default(),
     });
     let original = piece.control_points(0);
     let notch_before = piece.notch_point(&piece.notches[0]).unwrap();

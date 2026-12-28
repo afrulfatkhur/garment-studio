@@ -62,6 +62,12 @@ fn piece_errors(piece: &Piece, out: &mut Vec<String>) {
     if !(0.0..=50.0).contains(&piece.seam_allowance) {
         add("kampuh harus 0 sampai 50 mm");
     }
+    if !piece.allowances.values().all(|w| (0.0..=50.0).contains(w)) {
+        add("kampuh per sisi harus 0 sampai 50 mm");
+    }
+    if !(1..=999).contains(&piece.quantity) {
+        add("jumlah potong harus 1 sampai 999");
+    }
     if !piece
         .notches
         .iter()

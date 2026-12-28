@@ -26,6 +26,9 @@ fn piece(id: &str, name: &str, sides: &[Side], grain: [Point; 2], material: &str
         internal_paths: Vec::new(),
         grainline: Some(grain),
         material: material.into(),
+        allowances: Default::default(),
+        quantity: 1,
+        code: String::new(),
     }
 }
 
@@ -51,6 +54,7 @@ fn body(id: &str, name: &str, neck: f64) -> Piece {
         p.notches.push(Notch {
             edge: edge.into(),
             t: 0.5,
+            kind: Default::default(),
         });
     }
     p
@@ -74,6 +78,7 @@ fn sleeve(id: &str, name: &str) -> Piece {
     p.notches.push(Notch {
         edge: "kepala_depan".into(),
         t: 1.0,
+        kind: Default::default(),
     });
     p
 }
@@ -105,5 +110,6 @@ pub fn basic_tee_m() -> Template {
             collar,
         ],
         pdf_imports: Vec::new(),
+        seams: Vec::new(),
     }
 }

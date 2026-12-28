@@ -296,6 +296,9 @@ fn make_piece(index: usize, path: Vec<Vertex>) -> Option<Piece> {
         internal_paths: Vec::new(),
         grainline: None,
         material: String::new(),
+        allowances: Default::default(),
+        quantity: 1,
+        code: String::new(),
     })
 }
 
