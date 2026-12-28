@@ -1,5 +1,5 @@
 //! PDF metadata and vector-path import. PDF coordinates are converted to mm.
-use crate::{geometry::pt, Piece, PieceCategory, Point, Template, Vertex};
+use crate::{geometry::pt, HandleMode, NativePath, Piece, PieceCategory, Point, Template, Vertex};
 use anyhow::{anyhow, bail, Context, Result};
 use lopdf::{content::Content, Document, Object, ObjectId};
 use serde::{Deserialize, Serialize};
@@ -50,10 +50,53 @@ pub struct PdfInfo {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ImportedPage {
     pub pieces: Vec<Piece>,
-    pub open_paths: Vec<Vec<Point>>,
+    pub open_paths: Vec<NativePath>,
     pub unsupported_operators: Vec<String>,
     pub page_width_mm: f64,
     pub page_height_mm: f64,
+}
+
+impl ImportedPage {
+    pub fn assign_open_paths(&mut self) {
+        let open_paths = std::mem::take(&mut self.open_paths);
+        for path in open_paths {
+            let points = path.tessellate(24);
+            let target = self
+                .pieces
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let score = |piece: &Piece| {
+                        let polygon = piece.polygon();
+                        let inside = points
+                            .iter()
+                            .filter(|&&point| crate::geometry::contains(&polygon, point))
+                            .count();
+                        let (lo, hi) = piece.bounds();
+                        let distance = points
+                            .iter()
+                            .map(|point| {
+                                let dx = (lo.x - point.x).max(0.0).max(point.x - hi.x);
+                                let dy = (lo.y - point.y).max(0.0).max(point.y - hi.y);
+                                dx.hypot(dy)
+                            })
+                            .fold(f64::INFINITY, f64::min);
+                        (inside, distance)
+                    };
+                    let (a_inside, a_distance) = score(a);
+                    let (b_inside, b_distance) = score(b);
+                    b_inside
+                        .cmp(&a_inside)
+                        .then_with(|| a_distance.total_cmp(&b_distance))
+                })
+                .map(|(index, _)| index);
+            if let Some(index) = target {
+                self.pieces[index].internal_paths.push(path);
+            } else {
+                self.open_paths.push(path);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +293,7 @@ fn make_piece(index: usize, path: Vec<Vertex>) -> Option<Piece> {
         seam_allowance: 0.0,
         notches: Vec::new(),
         internal_lines: Vec::new(),
+        internal_paths: Vec::new(),
         grainline: None,
         material: String::new(),
     })
@@ -259,35 +303,6 @@ fn push_path(paths: &mut Vec<(Vec<Vertex>, bool)>, current: &mut Vec<Vertex>, cl
     if !current.is_empty() {
         paths.push((std::mem::take(current), closed));
     }
-}
-
-fn tessellate_path(path: &[Vertex], closed: bool) -> Vec<Point> {
-    let edge_count = if closed {
-        path.len()
-    } else {
-        path.len().saturating_sub(1)
-    };
-    let mut points = Vec::new();
-    for i in 0..edge_count {
-        let start = path[i].point;
-        let end = path[(i + 1) % path.len()].point;
-        if let Some([c1, c2]) = path[i].curve {
-            for step in 0..24 {
-                points.push(crate::geometry::cubic(
-                    [start, c1, c2, end],
-                    step as f64 / 24.0,
-                ));
-            }
-        } else {
-            points.push(start);
-        }
-    }
-    if !closed {
-        if let Some(last) = path.last() {
-            points.push(last.point);
-        }
-    }
-    points
 }
 
 fn parse_operations(
@@ -327,6 +342,7 @@ fn parse_operations(
                     current.push(Vertex {
                         point: transform_point(matrix, page_height, (values[0], values[1]), scale),
                         curve: None,
+                        handle_mode: HandleMode::Corner,
                         edge: String::new(),
                     });
                 }
@@ -336,6 +352,7 @@ fn parse_operations(
                     current.push(Vertex {
                         point: transform_point(matrix, page_height, (values[0], values[1]), scale),
                         curve: None,
+                        handle_mode: HandleMode::Corner,
                         edge: String::new(),
                     });
                 }
@@ -391,6 +408,7 @@ fn parse_operations(
                         current.push(Vertex {
                             point: endpoint,
                             curve: None,
+                            handle_mode: HandleMode::Corner,
                             edge: String::new(),
                         });
                     }
@@ -411,6 +429,7 @@ fn parse_operations(
                         .map(|point| Vertex {
                             point: transform_point(matrix, page_height, point, scale),
                             curve: None,
+                            handle_mode: HandleMode::Corner,
                             edge: String::new(),
                         })
                         .collect();
@@ -468,11 +487,8 @@ pub fn import_page(path: &Path, page_number: u32, scale: f64) -> Result<Imported
                 result.pieces.push(piece);
                 next += 1;
             }
-        } else {
-            let points = tessellate_path(&path, false);
-            if points.len() >= 2 {
-                result.open_paths.push(points);
-            }
+        } else if let Some(native) = NativePath::from_open_vertices(&path) {
+            result.open_paths.push(native);
         }
     }
     Ok(result)
@@ -487,6 +503,7 @@ pub fn append_to_template(template: &mut Template, imported: ImportedPage) -> us
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PathCommand;
 
     #[test]
     fn matrix_composition_and_coordinate_flip_are_stable() {
@@ -518,6 +535,7 @@ mod tests {
         let vertex = |point, curve| Vertex {
             point,
             curve,
+            handle_mode: HandleMode::Corner,
             edge: String::new(),
         };
         let points = vec![
@@ -602,5 +620,92 @@ mod tests {
         assert_eq!(vertices.len(), 4, "{vertices:#?}");
         assert_eq!(vertices[0].curve.unwrap()[0], vertices[0].point);
         assert_eq!(vertices[1].curve.unwrap()[1], vertices[2].point);
+    }
+
+    #[test]
+    fn open_pdf_cubic_paths_remain_native_commands() {
+        use lopdf::content::Operation;
+        let real = |value: f64| Object::Real(value as f32);
+        let operations = vec![
+            Operation::new("m", vec![real(10.0), real(20.0)]),
+            Operation::new(
+                "c",
+                vec![
+                    real(20.0),
+                    real(30.0),
+                    real(40.0),
+                    real(30.0),
+                    real(50.0),
+                    real(20.0),
+                ],
+            ),
+            Operation::new("l", vec![real(70.0), real(10.0)]),
+            Operation::new("S", vec![]),
+        ];
+        let (paths, unsupported) = parse_operations(operations, 400.0, 1.5);
+        assert!(unsupported.is_empty());
+        let (vertices, closed) = &paths[0];
+        assert!(!closed);
+        let native = NativePath::from_open_vertices(vertices).unwrap();
+        assert_eq!(native.commands.len(), 3);
+        let [PathCommand::MoveTo(start), PathCommand::CubicTo {
+            control1,
+            control2,
+            end,
+        }, PathCommand::LineTo(last)] = native.commands.as_slice()
+        else {
+            panic!("expected MoveTo, CubicTo, LineTo");
+        };
+        assert_eq!(
+            *start,
+            transform_point(Matrix::default(), 400.0, (10.0, 20.0), 1.5)
+        );
+        assert_eq!(
+            *control1,
+            transform_point(Matrix::default(), 400.0, (20.0, 30.0), 1.5)
+        );
+        assert_eq!(
+            *control2,
+            transform_point(Matrix::default(), 400.0, (40.0, 30.0), 1.5)
+        );
+        assert_eq!(
+            *end,
+            transform_point(Matrix::default(), 400.0, (50.0, 20.0), 1.5)
+        );
+        assert_eq!(
+            *last,
+            transform_point(Matrix::default(), 400.0, (70.0, 10.0), 1.5)
+        );
+    }
+
+    #[test]
+    fn open_pdf_paths_are_attached_to_the_matching_piece() {
+        let mut second = Piece::rectangle("piece-2".into(), "Sleeve", 100.0, 100.0);
+        second.translate(pt(200.0, 0.0));
+        let mut page = ImportedPage {
+            pieces: vec![
+                Piece::rectangle("piece-1".into(), "Front", 100.0, 100.0),
+                second,
+            ],
+            open_paths: vec![NativePath {
+                commands: vec![
+                    PathCommand::MoveTo(pt(220.0, 20.0)),
+                    PathCommand::CubicTo {
+                        control1: pt(240.0, 10.0),
+                        control2: pt(260.0, 10.0),
+                        end: pt(280.0, 20.0),
+                    },
+                ],
+            }],
+            ..ImportedPage::default()
+        };
+        page.assign_open_paths();
+        assert!(page.open_paths.is_empty());
+        assert!(page.pieces[0].internal_paths.is_empty());
+        assert_eq!(page.pieces[1].internal_paths.len(), 1);
+        assert_eq!(
+            page.pieces[1].internal_paths[0].commands[0],
+            PathCommand::MoveTo(pt(220.0, 20.0))
+        );
     }
 }

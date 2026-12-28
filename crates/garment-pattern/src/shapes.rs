@@ -11,6 +11,7 @@ fn outline(parts: Vec<(Point, Option<[Point; 2]>)>) -> Vec<Vertex> {
         .map(|(i, (point, curve))| Vertex {
             point,
             curve,
+            handle_mode: crate::HandleMode::Corner,
             edge: format!("sisi{}", i + 1),
         })
         .collect()

@@ -62,7 +62,7 @@ impl Tool {
         match self {
             Tool::Select => "Klik memilih · Shift+klik pilih banyak · seret menggeser · kotak kecil mengubah ukuran",
             Tool::Node => {
-                "Seret titik · Shift+klik pilih banyak · klik sisi menambah titik (1 titik terpilih)"
+                "Seret simpul/handle · Shift+klik multi-select · klik sisi menyisipkan simpul"
             }
             Tool::Pan => "Seret untuk menggeser · roda mouse untuk zoom",
             Tool::Zoom => "Klik untuk memperbesar · Shift+klik untuk memperkecil",

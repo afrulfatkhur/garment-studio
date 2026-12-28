@@ -7,6 +7,35 @@ pub struct Point {
     pub y: f64,
 }
 
+pub fn cubic_closest_t(points: [Point; 4], query: Point) -> f64 {
+    const SAMPLES: usize = 32;
+    let mut best = (0.0, f64::INFINITY);
+    for i in 0..=SAMPLES {
+        let t = i as f64 / SAMPLES as f64;
+        let point = cubic(points, t);
+        let distance = (point.x - query.x).powi(2) + (point.y - query.y).powi(2);
+        if distance < best.1 {
+            best = (t, distance);
+        }
+    }
+    let mut lo = (best.0 - 1.0 / SAMPLES as f64).max(0.0);
+    let mut hi = (best.0 + 1.0 / SAMPLES as f64).min(1.0);
+    for _ in 0..24 {
+        let a = lo + (hi - lo) / 3.0;
+        let b = hi - (hi - lo) / 3.0;
+        let pa = cubic(points, a);
+        let pb = cubic(points, b);
+        let da = (pa.x - query.x).powi(2) + (pa.y - query.y).powi(2);
+        let db = (pb.x - query.x).powi(2) + (pb.y - query.y).powi(2);
+        if da <= db {
+            hi = b;
+        } else {
+            lo = a;
+        }
+    }
+    (lo + hi) * 0.5
+}
+
 pub fn cubic_length(p: [Point; 4], tolerance: f64) -> f64 {
     fn recurse(points: [Point; 4], tolerance: f64, depth: u8) -> f64 {
         let chord = points[0].distance(points[3]);

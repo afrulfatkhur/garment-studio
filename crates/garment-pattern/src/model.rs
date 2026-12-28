@@ -7,8 +7,125 @@ pub struct Vertex {
     pub point: Point,
     /// Dua titik kontrol bila sisi melengkung.
     pub curve: Option<[Point; 2]>,
+    #[serde(default)]
+    pub handle_mode: HandleMode,
     /// Nama stabil sisi ini, dipakai oleh jahitan nanti.
     pub edge: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum HandleMode {
+    #[default]
+    Corner,
+    Smooth,
+    Symmetric,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PathCommand {
+    MoveTo(Point),
+    LineTo(Point),
+    CubicTo {
+        control1: Point,
+        control2: Point,
+        end: Point,
+    },
+    ClosePath,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct NativePath {
+    pub commands: Vec<PathCommand>,
+}
+
+impl NativePath {
+    pub fn from_open_vertices(vertices: &[Vertex]) -> Option<Self> {
+        let first = vertices.first()?;
+        let mut commands = vec![PathCommand::MoveTo(first.point)];
+        for i in 0..vertices.len().saturating_sub(1) {
+            let start = &vertices[i];
+            let end = vertices[i + 1].point;
+            if let Some([control1, control2]) = start.curve {
+                commands.push(PathCommand::CubicTo {
+                    control1,
+                    control2,
+                    end,
+                });
+            } else {
+                commands.push(PathCommand::LineTo(end));
+            }
+        }
+        Some(Self { commands })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        matches!(self.commands.last(), Some(PathCommand::ClosePath))
+    }
+
+    pub fn tessellate(&self, steps: usize) -> Vec<Point> {
+        let mut points = Vec::new();
+        let (mut current, mut start) = (None, None);
+        let steps = steps.max(1);
+        for command in &self.commands {
+            match command {
+                PathCommand::MoveTo(point) => {
+                    current = Some(*point);
+                    start = Some(*point);
+                    points.push(*point);
+                }
+                PathCommand::LineTo(end) => {
+                    if current.is_some() {
+                        points.push(*end);
+                        current = Some(*end);
+                    }
+                }
+                PathCommand::CubicTo {
+                    control1,
+                    control2,
+                    end,
+                } => {
+                    if let Some(from) = current {
+                        for step in 1..=steps {
+                            points.push(cubic(
+                                [from, *control1, *control2, *end],
+                                step as f64 / steps as f64,
+                            ));
+                        }
+                        current = Some(*end);
+                    }
+                }
+                PathCommand::ClosePath => {
+                    if let Some(first) = start {
+                        if current.is_some_and(|point| point != first) {
+                            points.push(first);
+                        }
+                        current = Some(first);
+                    }
+                }
+            }
+        }
+        points
+    }
+
+    pub fn transform_points(&mut self, transform: impl Fn(Point) -> Point) {
+        for command in &mut self.commands {
+            match command {
+                PathCommand::MoveTo(point) | PathCommand::LineTo(point) => {
+                    *point = transform(*point)
+                }
+                PathCommand::CubicTo {
+                    control1,
+                    control2,
+                    end,
+                } => {
+                    *control1 = transform(*control1);
+                    *control2 = transform(*control2);
+                    *end = transform(*end);
+                }
+                PathCommand::ClosePath => {}
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,6 +152,8 @@ pub struct Piece {
     pub notches: Vec<Notch>,
     #[serde(default)]
     pub internal_lines: Vec<Vec<Point>>,
+    #[serde(default)]
+    pub internal_paths: Vec<NativePath>,
     pub grainline: Option<[Point; 2]>,
     #[serde(default)]
     pub material: String,
@@ -115,6 +234,116 @@ fn default_visible() -> bool {
 }
 
 impl Piece {
+    pub fn move_anchor(&mut self, i: usize, to: Point) -> bool {
+        if i >= self.outline.len() {
+            return false;
+        }
+        let n = self.outline.len();
+        let from = self.outline[i].point;
+        let shift = |point: &mut Point| {
+            point.x += to.x - from.x;
+            point.y += to.y - from.y;
+        };
+        if let Some(curve) = &mut self.outline[i].curve {
+            shift(&mut curve[0]);
+        }
+        if let Some(curve) = &mut self.outline[(i + n - 1) % n].curve {
+            shift(&mut curve[1]);
+        }
+        self.outline[i].point = to;
+        true
+    }
+
+    pub fn set_handle_mode(&mut self, i: usize, mode: HandleMode) -> bool {
+        if i >= self.outline.len() {
+            return false;
+        }
+        self.outline[i].handle_mode = mode;
+        if mode == HandleMode::Corner || self.outline.len() < 2 {
+            return true;
+        }
+        let previous = (i + self.outline.len() - 1) % self.outline.len();
+        let anchor = self.outline[i].point;
+        let Some(incoming) = self.outline[previous].curve.map(|curve| curve[1]) else {
+            return true;
+        };
+        let Some(outgoing) = self.outline[i].curve.map(|curve| curve[0]) else {
+            return true;
+        };
+        let incoming_length = incoming.distance(anchor);
+        let outgoing_length = outgoing.distance(anchor);
+        let direction = if outgoing_length > 1e-9 {
+            pt(
+                (outgoing.x - anchor.x) / outgoing_length,
+                (outgoing.y - anchor.y) / outgoing_length,
+            )
+        } else if incoming_length > 1e-9 {
+            pt(
+                (anchor.x - incoming.x) / incoming_length,
+                (anchor.y - incoming.y) / incoming_length,
+            )
+        } else {
+            return true;
+        };
+        let incoming_length = if mode == HandleMode::Symmetric {
+            outgoing_length
+        } else {
+            incoming_length
+        };
+        self.outline[previous].curve.as_mut().unwrap()[1] = pt(
+            anchor.x - direction.x * incoming_length,
+            anchor.y - direction.y * incoming_length,
+        );
+        true
+    }
+
+    pub fn move_control(&mut self, i: usize, control: usize, to: Point) -> bool {
+        if i >= self.outline.len() || control > 1 {
+            return false;
+        }
+        let Some(curve) = self.outline[i].curve.as_mut() else {
+            return false;
+        };
+        curve[control] = to;
+        let anchor_index = if control == 0 {
+            i
+        } else {
+            (i + 1) % self.outline.len()
+        };
+        let mode = self.outline[anchor_index].handle_mode;
+        if mode == HandleMode::Corner || self.outline.len() < 2 {
+            return true;
+        }
+        let anchor = self.outline[anchor_index].point;
+        let (opposite_index, opposite_control, active) = if control == 0 {
+            (
+                (anchor_index + self.outline.len() - 1) % self.outline.len(),
+                1,
+                to,
+            )
+        } else {
+            (anchor_index, 0, to)
+        };
+        let Some(opposite_curve) = self.outline[opposite_index].curve.as_mut() else {
+            return true;
+        };
+        let old_length = opposite_curve[opposite_control].distance(anchor);
+        let active_length = active.distance(anchor);
+        if active_length <= 1e-9 {
+            return true;
+        }
+        let length = if mode == HandleMode::Symmetric {
+            active_length
+        } else {
+            old_length
+        };
+        opposite_curve[opposite_control] = pt(
+            anchor.x - (active.x - anchor.x) / active_length * length,
+            anchor.y - (active.y - anchor.y) / active_length * length,
+        );
+        true
+    }
+
     pub fn area(&self) -> f64 {
         geometry::signed_area(&self.polygon()).abs()
     }
@@ -239,6 +468,7 @@ impl Piece {
             Vertex {
                 point: mid,
                 curve: curved.then_some([e, c]),
+                handle_mode: HandleMode::Corner,
                 edge: name,
             },
         );
@@ -302,6 +532,9 @@ impl Piece {
                 shift(point);
             }
         }
+        for path in &mut self.internal_paths {
+            path.transform_points(|p| pt(p.x + by.x, p.y + by.y));
+        }
         if let Some(grainline) = &mut self.grainline {
             shift(&mut grainline[0]);
             shift(&mut grainline[1]);
@@ -340,6 +573,9 @@ impl Piece {
                 map(point);
             }
         }
+        for path in &mut self.internal_paths {
+            path.transform_points(&transform);
+        }
         if let Some(grainline) = &mut self.grainline {
             map(&mut grainline[0]);
             map(&mut grainline[1]);
@@ -350,6 +586,7 @@ impl Piece {
         let corner = |x, y, edge: &str| Vertex {
             point: pt(x, y),
             curve: None,
+            handle_mode: HandleMode::Corner,
             edge: edge.into(),
         };
         Self {
@@ -367,6 +604,7 @@ impl Piece {
             seam_allowance: 10.0,
             notches: Vec::new(),
             internal_lines: Vec::new(),
+            internal_paths: Vec::new(),
             grainline: None,
             material: String::new(),
         }

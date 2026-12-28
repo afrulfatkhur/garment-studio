@@ -1,7 +1,115 @@
-use garment_pattern::{basic_tee_m, geometry, validate, Library, Piece, Point, Status, Template};
+use garment_pattern::{
+    basic_tee_m, geometry, validate, HandleMode, Library, NativePath, PathCommand, Piece, Point,
+    Status, Template,
+};
 
 fn p(x: f64, y: f64) -> Point {
     geometry::pt(x, y)
+}
+
+#[test]
+fn cubic_hit_test_finds_curve_parameter_without_persistent_samples() {
+    let control = [p(0.0, 0.0), p(30.0, -20.0), p(70.0, -20.0), p(100.0, 0.0)];
+    let expected_t = 0.37;
+    let query = geometry::cubic(control, expected_t);
+    let actual_t = geometry::cubic_closest_t(control, query);
+    assert!((actual_t - expected_t).abs() < 1e-4);
+}
+
+#[test]
+fn moving_anchor_and_controls_keeps_native_curve_coordinates() {
+    let mut piece = Piece::rectangle("piece".into(), "Bahu", 200.0, 100.0);
+    piece.outline[0].curve = Some([p(30.0, -20.0), p(70.0, -20.0)]);
+    piece.outline[3].curve = Some([p(-20.0, 80.0), p(-20.0, 20.0)]);
+    let outgoing = piece.outline[0].curve.unwrap()[0];
+    let incoming = piece.outline[3].curve.unwrap()[1];
+    assert!(piece.move_anchor(0, p(10.0, 5.0)));
+    assert_eq!(
+        piece.outline[0].curve.unwrap()[0],
+        p(outgoing.x + 10.0, outgoing.y + 5.0)
+    );
+    assert_eq!(
+        piece.outline[3].curve.unwrap()[1],
+        p(incoming.x + 10.0, incoming.y + 5.0)
+    );
+    assert!(piece.move_control(0, 0, p(45.0, -5.0)));
+    assert_eq!(piece.outline[0].curve.unwrap()[0], p(45.0, -5.0));
+}
+
+#[test]
+fn native_path_validation_reports_degenerate_curve_and_invalid_coordinates() {
+    let mut template = basic_tee_m();
+    template.pieces[0].internal_paths.push(NativePath {
+        commands: vec![
+            PathCommand::MoveTo(p(20.0, 20.0)),
+            PathCommand::CubicTo {
+                control1: p(20.0, 20.0),
+                control2: p(20.0, 20.0),
+                end: p(20.0, 20.0),
+            },
+        ],
+    });
+    assert!(validate(&template)
+        .iter()
+        .any(|issue| issue.contains("Bezier dalam degenerat")));
+    template.pieces[0].internal_paths[0].commands[0] = PathCommand::MoveTo(p(f64::NAN, 20.0));
+    assert!(!garment_pattern::is_loadable(&template));
+}
+
+#[test]
+fn smooth_corner_and_symmetric_handle_modes_are_applied() {
+    let mut piece = Piece::rectangle("piece".into(), "Kerung", 200.0, 100.0);
+    piece.outline[0].curve = Some([p(10.0, 0.0), p(40.0, 20.0)]);
+    piece.outline[3].curve = Some([p(-20.0, 80.0), p(-8.0, 0.0)]);
+    assert!(piece.set_handle_mode(0, HandleMode::Smooth));
+    let incoming = piece.outline[3].curve.unwrap()[1];
+    assert_eq!(incoming.y, 0.0);
+    assert!(incoming.x < 0.0);
+    assert!(piece.set_handle_mode(0, HandleMode::Symmetric));
+    let outgoing = piece.outline[0].curve.unwrap()[0];
+    let incoming = piece.outline[3].curve.unwrap()[1];
+    assert!((outgoing.distance(p(0.0, 0.0)) - incoming.distance(p(0.0, 0.0))).abs() < 1e-9);
+    assert!(piece.move_control(0, 0, p(20.0, 10.0)));
+    assert_eq!(piece.outline[3].curve.unwrap()[1], p(-20.0, -10.0));
+    assert!(piece.set_handle_mode(0, HandleMode::Corner));
+    assert_eq!(piece.outline[0].handle_mode, HandleMode::Corner);
+}
+
+#[test]
+fn native_paths_roundtrip_and_old_piece_json_defaults_new_fields() {
+    let mut template = basic_tee_m();
+    template.pieces[0].internal_paths.push(NativePath {
+        commands: vec![
+            PathCommand::MoveTo(p(20.0, 30.0)),
+            PathCommand::CubicTo {
+                control1: p(45.0, 25.0),
+                control2: p(70.0, 35.0),
+                end: p(90.0, 30.0),
+            },
+        ],
+    });
+    template.pieces[0].outline[0].handle_mode = HandleMode::Smooth;
+    let encoded = serde_json::to_string(&template).unwrap();
+    let decoded: Template = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, template);
+
+    let mut legacy = serde_json::to_value(basic_tee_m()).unwrap();
+    for piece in legacy["pieces"].as_array_mut().unwrap() {
+        piece.as_object_mut().unwrap().remove("internal_paths");
+        for vertex in piece["outline"].as_array_mut().unwrap() {
+            vertex.as_object_mut().unwrap().remove("handle_mode");
+        }
+    }
+    let migrated: Template = serde_json::from_value(legacy).unwrap();
+    assert!(migrated
+        .pieces
+        .iter()
+        .all(|piece| piece.internal_paths.is_empty()));
+    assert!(migrated
+        .pieces
+        .iter()
+        .flat_map(|piece| &piece.outline)
+        .all(|vertex| vertex.handle_mode == HandleMode::Corner));
 }
 
 fn piece<'a>(t: &'a Template, id: &str) -> &'a Piece {
@@ -127,17 +235,47 @@ fn piece_transforms_include_curves_and_technical_lines() {
     piece
         .internal_lines
         .push(vec![p(20.0, 50.0), p(180.0, 50.0)]);
+    piece.internal_paths.push(NativePath {
+        commands: vec![
+            PathCommand::MoveTo(p(20.0, 20.0)),
+            PathCommand::CubicTo {
+                control1: p(50.0, 20.0),
+                control2: p(150.0, 20.0),
+                end: p(180.0, 20.0),
+            },
+        ],
+    });
     piece.mirror_horizontal();
     assert_eq!(piece.outline[0].point, p(200.0, 0.0));
     assert_eq!(piece.grainline, Some([p(100.0, 10.0), p(100.0, 90.0)]));
     assert_eq!(piece.internal_lines[0], [p(180.0, 50.0), p(20.0, 50.0)]);
+    let path_start = match &piece.internal_paths[0].commands[0] {
+        PathCommand::MoveTo(point) => *point,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        piece.internal_paths[0].tessellate(1).first(),
+        Some(&p(180.0, 20.0))
+    );
     let (before_lo, before_hi) = piece.bounds();
+    let center = p(
+        (before_lo.x + before_hi.x) / 2.0,
+        (before_lo.y + before_hi.y) / 2.0,
+    );
     piece.rotate_clockwise();
     let (lo, hi) = piece.bounds();
     assert!((hi.x - lo.x - (before_hi.y - before_lo.y)).abs() < 1e-9);
     assert!((hi.y - lo.y - (before_hi.x - before_lo.x)).abs() < 1e-9);
     piece.translate(p(25.0, 35.0));
     assert!(piece.outline.iter().all(|v| v.point.x >= 25.0));
+    let expected = p(
+        center.x - (path_start.y - center.y) + 25.0,
+        center.y + (path_start.x - center.x) + 35.0,
+    );
+    assert_eq!(
+        piece.internal_paths[0].commands[0],
+        PathCommand::MoveTo(expected)
+    );
 }
 
 #[test]

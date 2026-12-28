@@ -1,4 +1,4 @@
-use crate::{geometry, Piece, Point, Template};
+use crate::{geometry, PathCommand, Piece, Point, Template};
 use std::collections::HashSet;
 
 const LIMIT: f64 = 10_000.0;
@@ -36,6 +36,16 @@ fn piece_errors(piece: &Piece, out: &mut Vec<String>) {
         add("ada sisi lebih pendek dari 1 mm");
     }
     if piece.outline.iter().enumerate().any(|(i, vertex)| {
+        vertex.curve.is_some_and(|[control1, control2]| {
+            let end = piece.outline[(i + 1) % piece.outline.len()].point;
+            [vertex.point, control1, control2, end]
+                .iter()
+                .all(|point| point.distance(vertex.point) < 1e-9)
+        })
+    }) {
+        add("ada kurva Bezier degenerat");
+    }
+    if piece.outline.iter().enumerate().any(|(i, vertex)| {
         piece.outline[..i]
             .iter()
             .any(|other| vertex.point.distance(other.point) < 0.01)
@@ -68,6 +78,73 @@ fn piece_errors(piece: &Piece, out: &mut Vec<String>) {
     if !piece.internal_lines.iter().flatten().all(inside) {
         add("garis dalam keluar dari pola");
     }
+    for path in &piece.internal_paths {
+        let mut current = None;
+        let mut start = None;
+        let mut path_invalid = false;
+        for command in &path.commands {
+            match command {
+                PathCommand::MoveTo(point) => {
+                    if !sane(*point) {
+                        path_invalid = true;
+                    }
+                    current = Some(*point);
+                    start = Some(*point);
+                }
+                PathCommand::LineTo(end) => {
+                    if !sane(*end) {
+                        path_invalid = true;
+                    }
+                    if let Some(from) = current {
+                        if from.distance(*end) < 1.0 {
+                            add("ada sisi garis dalam native lebih pendek dari 1 mm");
+                        }
+                    } else {
+                        path_invalid = true;
+                    }
+                    current = Some(*end);
+                }
+                PathCommand::CubicTo {
+                    control1,
+                    control2,
+                    end,
+                } => {
+                    if ![control1, control2, end]
+                        .into_iter()
+                        .all(|point| sane(*point))
+                    {
+                        path_invalid = true;
+                    }
+                    if let Some(from) = current {
+                        let curve = [from, *control1, *control2, *end];
+                        if geometry::cubic_length(curve, 0.01) < 1.0 {
+                            add("ada segmen Bezier dalam native lebih pendek dari 1 mm");
+                        }
+                        if curve.iter().all(|point| point.distance(curve[0]) < 1e-9) {
+                            add("ada kurva Bezier dalam degenerat");
+                        }
+                    } else {
+                        path_invalid = true;
+                    }
+                    current = Some(*end);
+                }
+                PathCommand::ClosePath => {
+                    if current.is_none() || start.is_none() {
+                        path_invalid = true;
+                    }
+                    current = start;
+                }
+            }
+        }
+        if path.commands.is_empty()
+            || !matches!(path.commands.first(), Some(PathCommand::MoveTo(_)))
+        {
+            path_invalid = true;
+        }
+        if path_invalid {
+            add("jalur native memiliki struktur atau koordinat tidak valid");
+        }
+    }
 }
 
 /// Syarat minimum agar pola bisa dibuka: ukuran wajar dan angka berhingga.
@@ -80,6 +157,19 @@ pub fn is_loadable(t: &Template) -> bool {
                     .iter()
                     .flat_map(|v| std::iter::once(v.point).chain(v.curve.into_iter().flatten()))
                     .all(sane)
+                && p.internal_paths.iter().all(|path| {
+                    path.commands.iter().all(|command| match command {
+                        PathCommand::MoveTo(point) | PathCommand::LineTo(point) => sane(*point),
+                        PathCommand::CubicTo {
+                            control1,
+                            control2,
+                            end,
+                        } => [control1, control2, end]
+                            .into_iter()
+                            .all(|point| sane(*point)),
+                        PathCommand::ClosePath => true,
+                    })
+                })
         })
 }
 

@@ -16,12 +16,14 @@ fn piece(id: &str, name: &str, sides: &[Side], grain: [Point; 2], material: &str
             .map(|&(x, y, edge, curve)| Vertex {
                 point: pt(x, y),
                 curve,
+                handle_mode: crate::HandleMode::Corner,
                 edge: edge.into(),
             })
             .collect(),
         seam_allowance: 10.0,
         notches: Vec::new(),
         internal_lines: Vec::new(),
+        internal_paths: Vec::new(),
         grainline: Some(grain),
         material: material.into(),
     }

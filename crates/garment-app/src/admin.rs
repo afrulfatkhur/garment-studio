@@ -12,8 +12,8 @@ use anyhow::Result;
 use eframe::egui::{self, Stroke};
 use garment_pattern::pdf::{self, CalibrationUnit, ImportedPage, PdfInfo};
 use garment_pattern::{
-    geometry, recognition, validate, Entry, Library, Notch, PdfImportRecord, Piece, PieceCategory,
-    Point, Status, Template,
+    geometry, recognition, validate, Entry, HandleMode, Library, Notch, PdfImportRecord, Piece,
+    PieceCategory, Point, Status, Template,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -26,6 +26,34 @@ struct Draft {
     work: Template,
     undo: Vec<Template>,
     redo: Vec<Template>,
+}
+
+impl Draft {
+    fn record(&mut self, before: Template) {
+        if self.work != before {
+            self.undo.push(before);
+            self.redo.clear();
+            self.undo.drain(..self.undo.len().saturating_sub(100));
+        }
+    }
+
+    fn undo(&mut self) -> bool {
+        if let Some(previous) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.work, previous));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn redo(&mut self) -> bool {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.work, next));
+            true
+        } else {
+            false
+        }
+    }
 }
 
 struct PdfDialog {
@@ -223,19 +251,7 @@ enum Command {
 }
 
 fn move_vertex(piece: &mut Piece, i: usize, to: Point) {
-    let n = piece.outline.len();
-    let from = piece.outline[i].point;
-    let shift = |p: &mut Point| {
-        p.x += to.x - from.x;
-        p.y += to.y - from.y;
-    };
-    if let Some(c) = &mut piece.outline[i].curve {
-        shift(&mut c[0]);
-    }
-    if let Some(c) = &mut piece.outline[(i + n - 1) % n].curve {
-        shift(&mut c[1]);
-    }
-    piece.outline[i].point = to;
+    piece.move_anchor(i, to);
 }
 
 fn closest_edge(
@@ -245,11 +261,22 @@ fn closest_edge(
     at: egui::Pos2,
 ) -> Option<(usize, f64, f32)> {
     let mut closest = None;
+    let world = frame.world(at);
+    let local = geometry::pt(world.x - shift.x, world.y - shift.y);
     for i in 0..piece.outline.len() {
-        let line = piece.edge_line(i);
-        for (segment, points) in line.windows(2).enumerate() {
-            let a = frame.screen(crate::canvas::shifted(points[0], shift));
-            let b = frame.screen(crate::canvas::shifted(points[1], shift));
+        let (t, distance) = if piece.outline[i].curve.is_some() {
+            let t = geometry::cubic_closest_t(piece.control_points(i), local);
+            let point = geometry::cubic(piece.control_points(i), t);
+            (
+                t,
+                frame
+                    .screen(crate::canvas::shifted(point, shift))
+                    .distance(at),
+            )
+        } else {
+            let a = frame.screen(crate::canvas::shifted(piece.outline[i].point, shift));
+            let end = piece.outline[(i + 1) % piece.outline.len()].point;
+            let b = frame.screen(crate::canvas::shifted(end, shift));
             let delta = b - a;
             let length = delta.length_sq();
             let along = if length > 0.0 {
@@ -258,10 +285,10 @@ fn closest_edge(
                 0.0
             };
             let distance = a.distance(a + delta * along);
-            let t = (segment as f64 + f64::from(along)) / (line.len() - 1) as f64;
-            if closest.is_none_or(|candidate: (usize, f64, f32)| distance < candidate.2) {
-                closest = Some((i, t, distance));
-            }
+            (f64::from(along), distance)
+        };
+        if closest.is_none_or(|candidate: (usize, f64, f32)| distance < candidate.2) {
+            closest = Some((i, t, distance));
         }
     }
 
@@ -636,8 +663,9 @@ impl Admin {
                     }
                     for line in &preview.open_paths {
                         let points: Vec<_> = line
-                            .iter()
-                            .map(|&p| preview_transform(preview_rect, page.width_mm, page.height_mm, dialog.preview_zoom, p))
+                            .tessellate(24)
+                            .into_iter()
+                            .map(|p| preview_transform(preview_rect, page.width_mm, page.height_mm, dialog.preview_zoom, p))
                             .collect();
                         if points.len() > 1 {
                             painter.add(egui::Shape::line(
@@ -755,9 +783,7 @@ impl Admin {
                         );
                         return;
                     }
-                    if let Some(first) = imported.pieces.first_mut() {
-                        first.internal_lines.append(&mut imported.open_paths);
-                    }
+                    imported.assign_open_paths();
                     let calibration = match dialog.calibration_points {
                         [Some(a), Some(b)] => Some((
                             a,
@@ -915,16 +941,14 @@ impl Admin {
             }
             Command::Undo => {
                 if let Some(d) = &mut self.draft {
-                    if let Some(previous) = d.undo.pop() {
-                        d.redo.push(std::mem::replace(&mut d.work, previous));
+                    if d.undo() {
                         self.also.clear();
                     }
                 }
             }
             Command::Redo => {
                 if let Some(d) = &mut self.draft {
-                    if let Some(next) = d.redo.pop() {
-                        d.undo.push(std::mem::replace(&mut d.work, next));
+                    if d.redo() {
                         self.also.clear();
                     }
                 }
@@ -1077,9 +1101,7 @@ impl Admin {
         // Satu langkah urungkan per gerakan.
         if let (Some(d), Some(before)) = (&mut self.draft, before) {
             if d.work != before && !self.gesture {
-                d.undo.push(before);
-                d.redo.clear();
-                d.undo.drain(..d.undo.len().saturating_sub(100));
+                d.record(before);
                 self.gesture = true;
             }
         }
@@ -1143,9 +1165,15 @@ impl Admin {
             status_bar::field(ui, piece.name.as_str());
         }
         if self.canvas.tool == Tool::Node {
+            let detail = self
+                .draft
+                .as_ref()
+                .and_then(|draft| draft.work.pieces.get(self.piece))
+                .and_then(|piece| piece.outline.get(self.vertex))
+                .map(|vertex| format!("Simpul {} · {:?}", self.vertex + 1, vertex.handle_mode));
             status_bar::field(
                 ui,
-                format!("{} titik dipilih", self.selected_vertices.len()),
+                detail.unwrap_or_else(|| format!("{} titik dipilih", self.selected_vertices.len())),
             );
         }
         widgets::muted(ui, self.canvas.tool.hint());
@@ -1896,6 +1924,32 @@ impl Admin {
                             toggle_curve(piece, index);
                         }
                         ui.separator();
+                        widgets::muted(ui, "Tipe simpul");
+                        let modes = [
+                            (HandleMode::Corner, "Sudut"),
+                            (HandleMode::Smooth, "Halus"),
+                            (HandleMode::Symmetric, "Simetris"),
+                        ];
+                        let mut selected_mode = piece.outline[index].handle_mode;
+                        ui.horizontal(|ui| {
+                            for (mode, label) in modes {
+                                if ui.selectable_label(selected_mode == mode, label).clicked() {
+                                    selected_mode = mode;
+                                }
+                            }
+                        });
+                        if selected_mode != piece.outline[index].handle_mode {
+                            piece.set_handle_mode(index, selected_mode);
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Pecah pegangan").clicked() {
+                                piece.set_handle_mode(index, HandleMode::Corner);
+                            }
+                            if ui.button("Gabung pegangan").clicked() {
+                                piece.set_handle_mode(index, HandleMode::Smooth);
+                            }
+                        });
+                        ui.separator();
                         if let Some(length) = piece.edge_length(&piece.outline[index].edge) {
                             widgets::muted(ui, format!("Sisi {:.2} cm", length / 10.0));
                         }
@@ -2087,10 +2141,20 @@ impl Admin {
         // Pegangan titik hanya ada pada alat Edit titik.
         if tool == Tool::Node {
             let piece = &d.work.pieces[self.piece];
-            for (i, vertex) in piece.outline.iter().enumerate() {
-                if let Some([a, b]) = vertex.curve {
-                    handles.push((Handle::Control(i, 0), a));
-                    handles.push((Handle::Control(i, 1), b));
+            let show_node = |i: usize| {
+                self.selected_vertices.contains(&i)
+                    || (self.selected_vertices.is_empty() && i == self.vertex)
+            };
+            for i in 0..piece.outline.len() {
+                if !show_node(i) {
+                    continue;
+                }
+                if let Some([outgoing, _]) = piece.outline[i].curve {
+                    handles.push((Handle::Control(i, 0), outgoing));
+                }
+                let previous = (i + piece.outline.len() - 1) % piece.outline.len();
+                if let Some([_, incoming]) = piece.outline[previous].curve {
+                    handles.push((Handle::Control(previous, 1), incoming));
                 }
             }
             if let Some(grain) = piece.grainline {
@@ -2242,14 +2306,23 @@ impl Admin {
         let piece = &mut d.work.pieces[self.piece];
         let screen = |point| frame.screen(crate::canvas::shifted(point, selected_shift));
         for (i, vertex) in piece.outline.iter().enumerate() {
-            if let Some([a, b]) = vertex.curve {
-                let end = piece.outline[(i + 1) % piece.outline.len()].point;
-                for (control, from) in [(a, vertex.point), (b, end)] {
-                    frame.painter.line_segment(
-                        [screen(from), screen(control)],
-                        Stroke::new(1.0_f32, p.accent),
-                    );
-                }
+            let show_node = self.selected_vertices.contains(&i)
+                || (self.selected_vertices.is_empty() && i == self.vertex);
+            if !show_node {
+                continue;
+            }
+            if let Some([control, _]) = vertex.curve {
+                frame.painter.line_segment(
+                    [screen(vertex.point), screen(control)],
+                    Stroke::new(1.0_f32, p.accent),
+                );
+            }
+            let previous = (i + piece.outline.len() - 1) % piece.outline.len();
+            if let Some([_, control]) = piece.outline[previous].curve {
+                frame.painter.line_segment(
+                    [screen(piece.outline[i].point), screen(control)],
+                    Stroke::new(1.0_f32, p.accent),
+                );
             }
         }
         for &(handle, point) in &handles {
@@ -2403,9 +2476,7 @@ impl Admin {
                         if self.snap_grid {
                             local = geometry::pt(local.x.round(), local.y.round());
                         }
-                        if let Some(curve) = &mut piece.outline[index].curve {
-                            curve[control] = local;
-                        }
+                        piece.move_control(index, control, local);
                     }
                     Handle::Grain(end) => {
                         if self.snap_grid {
@@ -2436,5 +2507,31 @@ impl Admin {
             self.drag_vertices.clear();
             self.drag_bounds = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_edit_is_restored_by_draft_undo_and_redo() {
+        let template = garment_pattern::basic_tee_m();
+        let mut draft = Draft {
+            saved: template.clone(),
+            work: template,
+            undo: Vec::new(),
+            redo: Vec::new(),
+        };
+        let before = draft.work.clone();
+        draft.work.pieces[0].outline[0].curve =
+            Some([geometry::pt(180.0, -20.0), geometry::pt(340.0, -20.0)]);
+        draft.work.pieces[0].set_handle_mode(0, HandleMode::Smooth);
+        let edited = draft.work.clone();
+        draft.record(before.clone());
+        assert!(draft.undo());
+        assert_eq!(draft.work, before);
+        assert!(draft.redo());
+        assert_eq!(draft.work, edited);
     }
 }

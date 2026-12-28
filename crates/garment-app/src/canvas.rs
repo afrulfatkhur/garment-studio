@@ -130,6 +130,16 @@ fn draw_piece(
         for line in &piece.internal_lines {
             painter.add(Shape::line(line.iter().map(|&p| screen(p)).collect(), thin));
         }
+        for path in &piece.internal_paths {
+            let points: Vec<_> = path.tessellate(24).into_iter().map(&screen).collect();
+            if points.len() > 1 {
+                if path.is_closed() {
+                    painter.add(Shape::closed_line(points, thin));
+                } else {
+                    painter.add(Shape::line(points, thin));
+                }
+            }
+        }
     }
     if grainline {
         if let Some([a, b]) = piece.grainline {

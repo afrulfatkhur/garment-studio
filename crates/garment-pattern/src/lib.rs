@@ -12,6 +12,9 @@ pub use basic_tee::basic_tee_m;
 pub use geometry::Point;
 pub use legacy::LegacyTemplate;
 pub use library::{Entry, Key, Library, Status};
-pub use model::{Notch, PdfImportRecord, Piece, PieceCategory, Template, Vertex};
+pub use model::{
+    HandleMode, NativePath, Notch, PathCommand, PdfImportRecord, Piece, PieceCategory, Template,
+    Vertex,
+};
 pub use validate::{is_loadable, validate};
 pub mod shapes;

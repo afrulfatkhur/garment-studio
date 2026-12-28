@@ -188,7 +188,9 @@ pub fn save(path: &Path, project: &Project) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use garment_pattern::{basic_tee_m, geometry::pt, PdfImportRecord};
+    use garment_pattern::{
+        basic_tee_m, geometry::pt, HandleMode, NativePath, PathCommand, PdfImportRecord,
+    };
 
     #[test]
     fn roundtrip_and_backup() {
@@ -205,6 +207,34 @@ mod tests {
         fs::copy(f.with_extension("gstudio.bak"), &bak).unwrap();
         assert_eq!(load(&bak).unwrap().name, "Kaos");
         assert_ne!(p.duplicate().id, p.id);
+    }
+
+    #[test]
+    fn native_bezier_controls_and_open_paths_persist_in_gstudio() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("bezier.gstudio");
+        let mut project = Project::new("Pola Bézier");
+        let mut template = basic_tee_m();
+        template.pieces[0].outline[0].curve = Some([pt(180.0, -20.0), pt(340.0, -20.0)]);
+        template.pieces[0].outline[0].handle_mode = HandleMode::Smooth;
+        template.pieces[0].internal_paths.push(NativePath {
+            commands: vec![
+                PathCommand::MoveTo(pt(40.0, 100.0)),
+                PathCommand::CubicTo {
+                    control1: pt(70.0, 90.0),
+                    control2: pt(110.0, 90.0),
+                    end: pt(140.0, 100.0),
+                },
+            ],
+        });
+        project.pattern = Some(template);
+        save(&f, &project).unwrap();
+        let reopened = load(&f).unwrap();
+        assert_eq!(reopened, project);
+        assert_eq!(
+            reopened.pattern.unwrap().pieces[0].outline[0].curve,
+            Some([pt(180.0, -20.0), pt(340.0, -20.0)])
+        );
     }
 
     #[test]

@@ -41,12 +41,14 @@ impl From<LegacyTemplate> for Template {
                 .map(|(i, v)| Vertex {
                     point: pt(v.x, v.y),
                     curve: None,
+                    handle_mode: crate::HandleMode::Corner,
                     edge: format!("sisi-{}", i + 1),
                 })
                 .collect(),
             seam_allowance: 0.0,
             notches: Vec::new(),
             internal_lines: Vec::new(),
+            internal_paths: Vec::new(),
             grainline: None,
             material: String::new(),
         };
