@@ -1002,7 +1002,7 @@ impl Admin {
                     self.delete_selection();
                     copied = true;
                 }
-                Event::Paste(_) => self.paste(self.clipboard.clone()),
+                Event::Paste(_) => self.paste(self.clipboard.clone(), geometry::pt(20.0, 20.0)),
                 _ => {}
             }
         }
