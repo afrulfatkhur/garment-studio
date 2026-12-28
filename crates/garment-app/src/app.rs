@@ -81,7 +81,6 @@ pub struct App {
     recent_by_name: bool,
     new_project_open: bool,
     new_project_name: String,
-    new_project_size: String,
     new_project_error: Option<String>,
 }
 
@@ -121,7 +120,6 @@ impl App {
             recent_by_name: false,
             new_project_open: false,
             new_project_name: String::new(),
-            new_project_size: String::new(),
             new_project_error: None,
             library,
             screen: Screen::Home,
@@ -156,18 +154,13 @@ impl App {
         widgets::modal(ctx, "new-project").show(ctx, |ui| {
             ui.set_width(390.0);
             widgets::title(ui, "Project baru");
-            widgets::muted(ui, "Tentukan nama dan ukuran sebelum memilih pola.");
+            widgets::muted(ui, "Beri nama project, lalu pilih pola dari pustaka di editor.");
             ui.add_space(8.0);
             let name = ui.label("Nama project");
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_project_name).desired_width(f32::INFINITY),
             )
             .labelled_by(name.id);
-            let size = ui.label("Ukuran");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.new_project_size).desired_width(f32::INFINITY),
-            )
-            .labelled_by(size.id);
             if let Some(error) = &self.new_project_error {
                 widgets::note(ui, Icon::Alert, error, theme::palette(ui).error);
             }
@@ -185,16 +178,12 @@ impl App {
             let size = self.new_project_size.trim();
             if name.is_empty() {
                 self.new_project_error = Some("Nama project wajib diisi.".into());
-            } else if size.is_empty() {
-                self.new_project_error = Some("Ukuran wajib dipilih atau diisi.".into());
             } else {
                 let mut session = Session::create();
                 session.rename(name);
-                session.set_size(size);
                 self.session = Some(session);
                 self.new_project_open = false;
                 self.new_project_name.clear();
-                self.new_project_size.clear();
                 self.new_project_error = None;
             }
         }
@@ -692,17 +681,56 @@ impl App {
             let mut name = s.project().name.clone();
             let error = s.validate().err().map(|e| format!("{e:#}"));
             let mut changed = false;
-            self.viewer.dock(ctx, s.project().pattern.as_ref(), |ui| {
-                widgets::section(ui, "Project", true, |ui| {
-                    let label = ui.label("Nama project");
-                    let field = egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY);
-                    changed = ui.add(field).labelled_by(label.id).changed();
-                    if let Some(error) = &error {
-                        let color = theme::palette(ui).error;
-                        widgets::note(ui, Icon::Alert, error, color);
-                    }
+            if let Some(pattern) = s.project().pattern.as_ref() {
+                self.viewer.dock(ctx, Some(pattern), |ui| {
+                    widgets::section(ui, "Project", true, |ui| {
+                        let label = ui.label("Nama project");
+                        let field = egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY);
+                        changed = ui.add(field).labelled_by(label.id).changed();
+                        if let Some(error) = &error {
+                            let color = theme::palette(ui).error;
+                            widgets::note(ui, Icon::Alert, error, color);
+                        }
+                    });
                 });
-            });
+            } else {
+                let mut selected = None;
+                egui::SidePanel::right("project_pattern_library")
+                    .default_width(290.0)
+                    .width_range(250.0..=400.0)
+                    .show(ctx, |ui| {
+                        widgets::section(ui, "Project", true, |ui| {
+                            let label = ui.label("Nama project");
+                            let field = egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY);
+                            changed = ui.add(field).labelled_by(label.id).changed();
+                            if let Some(error) = &error {
+                                let color = theme::palette(ui).error;
+                                widgets::note(ui, Icon::Alert, error, color);
+                            }
+                        });
+                        ui.separator();
+                        widgets::title(ui, "Pustaka pola");
+                        widgets::muted(ui, "Pilih template untuk mulai mengerjakan project.");
+                        let entries = self.library.all().unwrap_or_default();
+                        for entry in entries.iter().filter(|e| e.status == garment_pattern::Status::Published) {
+                            widgets::card(ui, |ui| {
+                                crate::canvas::preview(ui, &entry.template, egui::vec2(ui.available_width(), 88.0));
+                                ui.strong(format!("{} · {}", entry.template.name, entry.template.size));
+                                widgets::muted(ui, format!("{} · v{}", entry.template.category, entry.template.version));
+                                if widgets::primary(ui, Icon::New, "Pilih pola", true).clicked() {
+                                    selected = Some(entry.template.clone());
+                                }
+                            });
+                        }
+                        if entries.iter().all(|e| e.status != garment_pattern::Status::Published) {
+                            widgets::empty_state(ui, Icon::Library, "Belum ada pola terbit", "Admin perlu menerbitkan template terlebih dahulu.");
+                        }
+                    });
+                if let Some(template) = selected {
+                    s.apply_template(template);
+                    self.message = "Pola berhasil ditambahkan ke project.".into();
+                }
+            }
             if changed {
                 s.rename(&name);
                 self.message.clear();
