@@ -175,7 +175,6 @@ impl App {
             self.new_project_error = None;
         } else if create {
             let name = self.new_project_name.trim();
-            let size = self.new_project_size.trim();
             if name.is_empty() {
                 self.new_project_error = Some("Nama project wajib diisi.".into());
             } else {
