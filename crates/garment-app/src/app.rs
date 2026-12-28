@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, RichText};
 use garment_core::{file_name_for, load, Autosaver, Pending, Recent, Recovery, Session};
-use garment_pattern::{basic_tee_m, Library, Template};
+use garment_pattern::{Library, Template};
 use rfd::FileDialog;
 use std::{
     collections::HashSet,
@@ -79,6 +79,10 @@ pub struct App {
     templates: templates::Filter,
     recent_query: String,
     recent_by_name: bool,
+    new_project_open: bool,
+    new_project_name: String,
+    new_project_size: String,
+    new_project_error: Option<String>,
 }
 
 fn dialog(name: &str) -> FileDialog {
@@ -115,6 +119,10 @@ impl App {
             templates: templates::Filter::default(),
             recent_query: String::new(),
             recent_by_name: false,
+            new_project_open: false,
+            new_project_name: String::new(),
+            new_project_size: String::new(),
+            new_project_error: None,
             library,
             screen: Screen::Home,
             viewer: Viewer::default(),
@@ -136,6 +144,59 @@ impl App {
             log::error!("{e:#}");
             self.message = format!("{e:#}");
             self.last_error = Some(self.message.clone());
+        }
+    }
+
+    fn new_project_modal(&mut self, ctx: &egui::Context) {
+        if !self.new_project_open {
+            return;
+        }
+        let mut create = false;
+        let mut cancel = false;
+        widgets::modal(ctx, "new-project").show(ctx, |ui| {
+            ui.set_width(390.0);
+            widgets::title(ui, "Project baru");
+            widgets::muted(ui, "Tentukan nama dan ukuran sebelum memilih pola.");
+            ui.add_space(8.0);
+            let name = ui.label("Nama project");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_project_name).desired_width(f32::INFINITY),
+            )
+            .labelled_by(name.id);
+            let size = ui.label("Ukuran");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.new_project_size).desired_width(f32::INFINITY),
+            )
+            .labelled_by(size.id);
+            if let Some(error) = &self.new_project_error {
+                widgets::note(ui, Icon::Alert, error, theme::palette(ui).error);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                cancel = ui.button("Batal").clicked();
+                create = widgets::primary(ui, Icon::New, "Buat project", true).clicked();
+            });
+        });
+        if cancel {
+            self.new_project_open = false;
+            self.new_project_error = None;
+        } else if create {
+            let name = self.new_project_name.trim();
+            let size = self.new_project_size.trim();
+            if name.is_empty() {
+                self.new_project_error = Some("Nama project wajib diisi.".into());
+            } else if size.is_empty() {
+                self.new_project_error = Some("Ukuran wajib dipilih atau diisi.".into());
+            } else {
+                let mut session = Session::create();
+                session.rename(name);
+                session.set_size(size);
+                self.session = Some(session);
+                self.new_project_open = false;
+                self.new_project_name.clear();
+                self.new_project_size.clear();
+                self.new_project_error = None;
+            }
         }
     }
 
@@ -240,13 +301,8 @@ impl App {
         match next {
             Next::Home | Next::Templates | Next::Designer => {}
             Next::New => {
-                // Project baru memakai master T-Shirt terbit terbaru.
-                let tee = self
-                    .library
-                    .published()?
-                    .into_iter()
-                    .find(|t| t.id == basic_tee_m().id);
-                self.session = Some(tee.map_or_else(Session::create, Session::from_template));
+                self.new_project_open = true;
+                self.new_project_error = None;
             }
             Next::FromTemplate(t) => self.session = Some(Session::from_template(*t)),
             Next::Open(path) => {
@@ -688,11 +744,14 @@ impl App {
                     self.viewer.canvas(ui, pattern);
                     None
                 } else {
-                    let list = self.library.published().unwrap_or_else(|e| {
+                    let mut list = self.library.all().unwrap_or_else(|e| {
                         let color = theme::palette(ui).error;
                         ui.colored_label(color, format!("Library tidak bisa dibaca: {e}"));
                         Vec::new()
                     });
+                    if self.admin.is_none() {
+                        list.retain(|entry| entry.status == garment_pattern::Status::Published);
+                    }
                     match templates::show(ui, &list, &mut self.templates)? {
                         templates::Choice::Select(t) => Some(Action::Switch(Next::FromTemplate(t))),
                         templates::Choice::Preview(t) => {
@@ -989,6 +1048,7 @@ impl eframe::App for App {
         }
         let r = self.modal(ctx);
         self.report(r);
+        self.new_project_modal(ctx);
         self.settings(ctx);
         // Serahkan keadaan terbaru ke thread autosave.
         self.autosave.sync(&mut self.session);

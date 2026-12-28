@@ -20,6 +20,8 @@ const MAX_ENTRY: u64 = 1024 * 1024;
 pub struct Project {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub size: String,
     /// Detik Unix. 0 berarti tidak diketahui (file dibuat sebelum field ini ada).
     #[serde(default)]
     pub created_at: u64,
@@ -42,6 +44,7 @@ impl Project {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             name: name.into(),
+            size: String::new(),
             created_at: at,
             updated_at: at,
             pattern: None,

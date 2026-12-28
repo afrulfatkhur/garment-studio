@@ -68,11 +68,19 @@ fn same_file(a: &Path, b: &Path) -> bool {
 impl Session {
     pub fn create() -> Self {
         Self {
-            project: Project::new("Tanpa judul"),
+            project: Project::new(""),
             path: None,
             saved: None,
             base: None,
         }
+    }
+
+    pub fn set_size(&mut self, size: &str) {
+        if self.project.size == size {
+            return;
+        }
+        self.project.size = size.into();
+        self.project.updated_at = now();
     }
 
     /// Project baru dari master pattern. Pola disalin ke dalam project.
