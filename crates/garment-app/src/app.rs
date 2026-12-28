@@ -154,7 +154,10 @@ impl App {
         widgets::modal(ctx, "new-project").show(ctx, |ui| {
             ui.set_width(390.0);
             widgets::title(ui, "Project baru");
-            widgets::muted(ui, "Beri nama project, lalu pilih pola dari pustaka di editor.");
+            widgets::muted(
+                ui,
+                "Beri nama project, lalu pilih pola dari pustaka di editor.",
+            );
             ui.add_space(8.0);
             let name = ui.label("Nama project");
             ui.add(
@@ -684,7 +687,8 @@ impl App {
                 self.viewer.dock(ctx, Some(pattern), |ui| {
                     widgets::section(ui, "Project", true, |ui| {
                         let label = ui.label("Nama project");
-                        let field = egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY);
+                        let field =
+                            egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY);
                         changed = ui.add(field).labelled_by(label.id).changed();
                         if let Some(error) = &error {
                             let color = theme::palette(ui).error;
@@ -700,7 +704,8 @@ impl App {
                     .show(ctx, |ui| {
                         widgets::section(ui, "Project", true, |ui| {
                             let label = ui.label("Nama project");
-                            let field = egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY);
+                            let field =
+                                egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY);
                             changed = ui.add(field).labelled_by(label.id).changed();
                             if let Some(error) = &error {
                                 let color = theme::palette(ui).error;
@@ -711,18 +716,42 @@ impl App {
                         widgets::title(ui, "Pustaka pola");
                         widgets::muted(ui, "Pilih template untuk mulai mengerjakan project.");
                         let entries = self.library.all().unwrap_or_default();
-                        for entry in entries.iter().filter(|e| e.status == garment_pattern::Status::Published) {
+                        for entry in entries
+                            .iter()
+                            .filter(|e| e.status == garment_pattern::Status::Published)
+                        {
                             widgets::card(ui, |ui| {
-                                crate::canvas::preview(ui, &entry.template, egui::vec2(ui.available_width(), 88.0));
-                                ui.strong(format!("{} · {}", entry.template.name, entry.template.size));
-                                widgets::muted(ui, format!("{} · v{}", entry.template.category, entry.template.version));
+                                crate::canvas::preview(
+                                    ui,
+                                    &entry.template,
+                                    egui::vec2(ui.available_width(), 88.0),
+                                );
+                                ui.strong(format!(
+                                    "{} · {}",
+                                    entry.template.name, entry.template.size
+                                ));
+                                widgets::muted(
+                                    ui,
+                                    format!(
+                                        "{} · v{}",
+                                        entry.template.category, entry.template.version
+                                    ),
+                                );
                                 if widgets::primary(ui, Icon::New, "Pilih pola", true).clicked() {
                                     selected = Some(entry.template.clone());
                                 }
                             });
                         }
-                        if entries.iter().all(|e| e.status != garment_pattern::Status::Published) {
-                            widgets::empty_state(ui, Icon::Library, "Belum ada pola terbit", "Admin perlu menerbitkan template terlebih dahulu.");
+                        if entries
+                            .iter()
+                            .all(|e| e.status != garment_pattern::Status::Published)
+                        {
+                            widgets::empty_state(
+                                ui,
+                                Icon::Library,
+                                "Belum ada pola terbit",
+                                "Admin perlu menerbitkan template terlebih dahulu.",
+                            );
                         }
                     });
                 if let Some(template) = selected {
