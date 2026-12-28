@@ -75,6 +75,13 @@ impl Session {
         }
     }
 
+    /// Terapkan master pattern yang dipilih dari pustaka ke project aktif.
+    pub fn apply_template(&mut self, template: Template) {
+        self.project.size = template.size.clone();
+        self.project.pattern = Some(template);
+        self.project.updated_at = now();
+    }
+
     pub fn set_size(&mut self, size: &str) {
         if self.project.size == size {
             return;
