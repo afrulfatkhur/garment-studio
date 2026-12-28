@@ -113,10 +113,6 @@ pub struct Admin {
     canvas: Canvas,
     new_name: String,
     new_size: String,
-    query: String,
-    library_category: String,
-    library_size: String,
-    library_status: Option<Status>,
     piece_query: String,
     piece_filter: Option<PieceCategory>,
     confirm: Option<Confirm>,
@@ -241,9 +237,6 @@ enum Confirm {
 }
 
 enum Command {
-    Open(Entry),
-    Use(Entry),
-    Create,
     NewVersion,
     NewSize,
     Retire,
@@ -886,48 +879,6 @@ impl Admin {
     fn run(&mut self, library: &Library, command: Command) -> Result<Option<String>> {
         let mut message = None;
         match command {
-            Command::Open(entry) => {
-                if self.is_dirty() {
-                    anyhow::bail!("Simpan atau urungkan draf yang sedang diedit dulu");
-                }
-                if entry.status == Status::Draft {
-                    self.edit(entry.template);
-                } else {
-                    self.draft = None;
-                    self.picked = Some(entry);
-                    self.piece = 0;
-                    self.also.clear();
-                    self.selected_vertices.clear();
-                    self.canvas.fit();
-                    self.canvas.tool = Tool::Select;
-                    self.show_library = false;
-                }
-            }
-            Command::Use(entry) => {
-                if self.draft.is_some() {
-                    // Gunakan layout kanvas untuk setiap komponen, bukan titik (0, 0)
-                    // yang membuat semua potongan bertumpuk ketika dimasukkan.
-                    let positions = crate::canvas::layout(&entry.template.pieces);
-                    let items = entry
-                        .template
-                        .pieces
-                        .iter()
-                        .cloned()
-                        .zip(positions)
-                        .collect();
-                    self.paste(items, geometry::pt(0.0, 0.0));
-                } else {
-                    message =
-                        Some("Buka atau buat draf terlebih dahulu untuk menggunakan pola.".into());
-                }
-            }
-            Command::Create => {
-                if self.is_dirty() {
-                    anyhow::bail!("Simpan atau urungkan draf yang sedang diedit dulu");
-                }
-                let t = library.create(self.new_name.trim(), self.new_size.trim())?;
-                self.edit(t);
-            }
             Command::NewVersion => {
                 if let Some(p) = &self.picked {
                     let t = library.new_version(&p.template.id, &p.template.size)?;
@@ -1204,84 +1155,6 @@ impl Admin {
             self.operate(op);
         }
         ui.separator();
-    }
-
-    fn pattern_list(&mut self, ui: &mut egui::Ui, entries: &[Entry]) -> Option<Command> {
-        let mut command = None;
-        widgets::search(ui, &mut self.query, "Cari pola", 150.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Kategori");
-            ui.add(egui::TextEdit::singleline(&mut self.library_category).desired_width(90.0));
-            ui.label("Ukuran");
-            ui.add(egui::TextEdit::singleline(&mut self.library_size).desired_width(70.0));
-        });
-        egui::ComboBox::from_id_salt("admin-library-status")
-            .selected_text(match self.library_status {
-                None => "Semua status",
-                Some(Status::Published) => "Terbit",
-                Some(Status::Draft) => "Draft",
-                Some(Status::Retired) => "Nonaktif",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.library_status, None, "Semua status");
-                ui.selectable_value(&mut self.library_status, Some(Status::Published), "Terbit");
-                ui.selectable_value(&mut self.library_status, Some(Status::Draft), "Draft");
-                ui.selectable_value(&mut self.library_status, Some(Status::Retired), "Nonaktif");
-            });
-        let can_use = self.draft.is_some();
-        if !can_use {
-            widgets::muted(ui, "Buka draf untuk memasukkan pola ke canvas.");
-        }
-        for e in entries {
-            let t = &e.template;
-            if !widgets::matches(&self.query, &[&t.name, &t.size, &t.category])
-                || !widgets::matches(&self.library_category, &[&t.category])
-                || !widgets::matches(&self.library_size, &[&t.size])
-                || self.library_status.is_some_and(|status| status != e.status)
-            {
-                continue;
-            }
-            let open = self
-                .draft
-                .as_ref()
-                .map(|d| &d.saved)
-                .or(self.picked.as_ref().map(|p| &p.template))
-                .is_some_and(|o| o.key() == t.key());
-            let (_, status) = status_label(e.status);
-            widgets::card(ui, |ui| {
-                canvas::preview(ui, t, egui::vec2(ui.available_width(), 88.0));
-                ui.add(egui::Label::new(egui::RichText::new(&t.name).strong()).truncate());
-                widgets::muted(
-                    ui,
-                    format!("{} · {} · v{} · {status}", t.category, t.size, t.version),
-                );
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(format!("{} {} · v{}", t.name, t.size, t.version))
-                                .selected(open),
-                        )
-                        .clicked()
-                    {
-                        command = Some(Command::Open(e.clone()));
-                    }
-                    if widgets::primary(ui, Icon::New, "Gunakan", can_use).clicked() {
-                        command = Some(Command::Use(e.clone()));
-                    }
-                });
-            });
-        }
-        ui.separator();
-        let name = ui.label("Nama pola baru");
-        ui.add(egui::TextEdit::singleline(&mut self.new_name).desired_width(f32::INFINITY))
-            .labelled_by(name.id);
-        let size = ui.label("Ukuran");
-        ui.add(egui::TextEdit::singleline(&mut self.new_size).desired_width(f32::INFINITY))
-            .labelled_by(size.id);
-        if widgets::button(ui, Icon::Plus, "Template baru").clicked() {
-            command = Some(Command::Create);
-        }
-        command
     }
 
     fn detect_categories(&mut self) {
