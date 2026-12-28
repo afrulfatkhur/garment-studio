@@ -907,7 +907,7 @@ impl Admin {
                 if self.draft.is_some() {
                     // Gunakan layout kanvas untuk setiap komponen, bukan titik (0, 0)
                     // yang membuat semua potongan bertumpuk ketika dimasukkan.
-                    let positions = self.shifts_for(&entry.template.pieces);
+                    let positions = crate::canvas::layout(&entry.template.pieces);
                     let items = entry
                         .template
                         .pieces
