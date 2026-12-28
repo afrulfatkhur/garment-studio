@@ -188,7 +188,7 @@ pub fn save(path: &Path, project: &Project) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use garment_pattern::basic_tee_m;
+    use garment_pattern::{basic_tee_m, geometry::pt, PdfImportRecord};
 
     #[test]
     fn roundtrip_and_backup() {
@@ -205,6 +205,29 @@ mod tests {
         fs::copy(f.with_extension("gstudio.bak"), &bak).unwrap();
         assert_eq!(load(&bak).unwrap().name, "Kaos");
         assert_ne!(p.duplicate().id, p.id);
+    }
+
+    #[test]
+    fn pdf_import_metadata_roundtrips_and_legacy_defaults_empty() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("calibrated.gstudio");
+        let mut project = Project::new("Kalibrasi");
+        let mut template = basic_tee_m();
+        template.pdf_imports.push(PdfImportRecord {
+            source_file: "front.pdf".into(),
+            page: 2,
+            scale_factor: 5.0,
+            unit: "cm".into(),
+            measured_distance_mm: Some(100.0),
+            actual_distance: Some(50.0),
+            points_mm: Some([pt(10.0, 20.0), pt(110.0, 20.0)]),
+        });
+        project.pattern = Some(template.clone());
+        save(&f, &project).unwrap();
+        assert_eq!(
+            load(&f).unwrap().pattern.unwrap().pdf_imports,
+            template.pdf_imports
+        );
     }
 
     fn package(path: &Path, entries: &[(&str, &str)]) {

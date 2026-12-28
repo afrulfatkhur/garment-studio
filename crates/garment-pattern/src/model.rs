@@ -22,6 +22,8 @@ pub struct Notch {
 pub struct Piece {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub category: PieceCategory,
     #[serde(default = "default_visible")]
     pub visible: bool,
     #[serde(default)]
@@ -38,6 +40,48 @@ pub struct Piece {
     pub material: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PieceCategory {
+    FrontPanel,
+    BackPanel,
+    LeftSleeve,
+    RightSleeve,
+    Collar,
+    Cuff,
+    Pocket,
+    SidePanel,
+    #[default]
+    Other,
+}
+
+impl PieceCategory {
+    pub const ALL: [Self; 9] = [
+        Self::FrontPanel,
+        Self::BackPanel,
+        Self::LeftSleeve,
+        Self::RightSleeve,
+        Self::Collar,
+        Self::Cuff,
+        Self::Pocket,
+        Self::SidePanel,
+        Self::Other,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FrontPanel => "Front Panel",
+            Self::BackPanel => "Back Panel",
+            Self::LeftSleeve => "Left Sleeve",
+            Self::RightSleeve => "Right Sleeve",
+            Self::Collar => "Collar",
+            Self::Cuff => "Cuff",
+            Self::Pocket => "Pocket",
+            Self::SidePanel => "Side Panel",
+            Self::Other => "Other",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Template {
     pub id: String,
@@ -46,6 +90,22 @@ pub struct Template {
     pub size: String,
     pub version: u32,
     pub pieces: Vec<Piece>,
+    #[serde(default)]
+    pub pdf_imports: Vec<PdfImportRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PdfImportRecord {
+    pub source_file: String,
+    pub page: u32,
+    pub scale_factor: f64,
+    pub unit: String,
+    #[serde(default)]
+    pub measured_distance_mm: Option<f64>,
+    #[serde(default)]
+    pub actual_distance: Option<f64>,
+    #[serde(default)]
+    pub points_mm: Option<[Point; 2]>,
 }
 
 const CURVE_STEPS: usize = 16;
@@ -55,6 +115,16 @@ fn default_visible() -> bool {
 }
 
 impl Piece {
+    pub fn area(&self) -> f64 {
+        geometry::signed_area(&self.polygon()).abs()
+    }
+
+    pub fn perimeter(&self) -> f64 {
+        (0..self.outline.len())
+            .map(|i| geometry::length(&self.edge_line(i)))
+            .sum()
+    }
+
     pub fn control_points(&self, i: usize) -> [Point; 4] {
         let v = &self.outline[i];
         let end = self.outline[(i + 1) % self.outline.len()].point;
@@ -89,7 +159,17 @@ impl Piece {
 
     pub fn edge_length(&self, name: &str) -> Option<f64> {
         let i = self.outline.iter().position(|v| v.edge == name)?;
-        Some(geometry::length(&self.edge_line(i)))
+        Some(self.edge_length_at(i))
+    }
+
+    pub fn edge_length_at(&self, i: usize) -> f64 {
+        if self.outline[i].curve.is_some() {
+            geometry::cubic_length(self.control_points(i), 0.01)
+        } else {
+            self.outline[i]
+                .point
+                .distance(self.outline[(i + 1) % self.outline.len()].point)
+        }
     }
 
     pub fn notch_point(&self, notch: &Notch) -> Option<Point> {
@@ -98,7 +178,20 @@ impl Piece {
     }
 
     pub fn bounds(&self) -> (Point, Point) {
-        geometry::bounds(&self.polygon())
+        if self.outline.is_empty() {
+            return (Point::default(), Point::default());
+        }
+        let mut points = Vec::with_capacity(self.outline.len() * 4);
+        for i in 0..self.outline.len() {
+            if self.outline[i].curve.is_some() {
+                let (lo, hi) = geometry::cubic_bounds(self.control_points(i));
+                points.extend([lo, hi]);
+            } else {
+                points.push(self.outline[i].point);
+                points.push(self.outline[(i + 1) % self.outline.len()].point);
+            }
+        }
+        geometry::bounds(&points)
     }
 
     /// Koordinat teksur 0..1 relatif terhadap kotak batas, proporsi dipertahankan.
@@ -262,6 +355,7 @@ impl Piece {
         Self {
             id,
             name: name.into(),
+            category: PieceCategory::Other,
             visible: true,
             locked: false,
             outline: vec![

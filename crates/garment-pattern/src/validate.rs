@@ -32,7 +32,7 @@ fn piece_errors(piece: &Piece, out: &mut Vec<String>) {
     {
         add("nama sisi harus terisi dan unik");
     }
-    if (0..piece.outline.len()).any(|i| geometry::length(&piece.edge_line(i)) < 1.0) {
+    if (0..piece.outline.len()).any(|i| piece.edge_length_at(i) < 1.0) {
         add("ada sisi lebih pendek dari 1 mm");
     }
     if piece.outline.iter().enumerate().any(|(i, vertex)| {

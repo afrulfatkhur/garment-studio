@@ -7,6 +7,58 @@ pub struct Point {
     pub y: f64,
 }
 
+pub fn cubic_length(p: [Point; 4], tolerance: f64) -> f64 {
+    fn recurse(points: [Point; 4], tolerance: f64, depth: u8) -> f64 {
+        let chord = points[0].distance(points[3]);
+        let polygon = points[0].distance(points[1])
+            + points[1].distance(points[2])
+            + points[2].distance(points[3]);
+        if depth == 0 || polygon - chord <= tolerance {
+            return (polygon + chord) * 0.5;
+        }
+        let a = points[0].lerp(points[1], 0.5);
+        let b = points[1].lerp(points[2], 0.5);
+        let c = points[2].lerp(points[3], 0.5);
+        let d = a.lerp(b, 0.5);
+        let e = b.lerp(c, 0.5);
+        let mid = d.lerp(e, 0.5);
+        recurse([points[0], a, d, mid], tolerance * 0.5, depth - 1)
+            + recurse([mid, e, c, points[3]], tolerance * 0.5, depth - 1)
+    }
+    recurse(p, tolerance.max(1e-6), 20)
+}
+
+pub fn cubic_bounds(p: [Point; 4]) -> (Point, Point) {
+    fn coordinate(p: [f64; 4], result: &mut Vec<f64>) {
+        let a = -p[0] + 3.0 * p[1] - 3.0 * p[2] + p[3];
+        let b = 2.0 * (p[0] - 2.0 * p[1] + p[2]);
+        let c = p[1] - p[0];
+        if a.abs() < 1e-12 {
+            if b.abs() >= 1e-12 {
+                let t = -c / b;
+                if 0.0 < t && t < 1.0 {
+                    result.push(t);
+                }
+            }
+        } else {
+            let discriminant = b * b - 4.0 * a * c;
+            if discriminant >= 0.0 {
+                let root = discriminant.sqrt();
+                for t in [(-b + root) / (2.0 * a), (-b - root) / (2.0 * a)] {
+                    if 0.0 < t && t < 1.0 {
+                        result.push(t);
+                    }
+                }
+            }
+        }
+    }
+    let mut parameters = vec![0.0, 1.0];
+    coordinate([p[0].x, p[1].x, p[2].x, p[3].x], &mut parameters);
+    coordinate([p[0].y, p[1].y, p[2].y, p[3].y], &mut parameters);
+    let points: Vec<_> = parameters.into_iter().map(|t| cubic(p, t)).collect();
+    bounds(&points)
+}
+
 pub const fn pt(x: f64, y: f64) -> Point {
     Point { x, y }
 }

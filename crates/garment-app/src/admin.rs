@@ -10,14 +10,35 @@ use crate::{
 };
 use anyhow::Result;
 use eframe::egui::{self, Stroke};
-use garment_pattern::{geometry, validate, Entry, Library, Notch, Piece, Point, Status, Template};
-use std::collections::{HashMap, HashSet};
+use garment_pattern::pdf::{self, CalibrationUnit, ImportedPage, PdfInfo};
+use garment_pattern::{
+    geometry, recognition, validate, Entry, Library, Notch, PdfImportRecord, Piece, PieceCategory,
+    Point, Status, Template,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 struct Draft {
     saved: Template,
     work: Template,
     undo: Vec<Template>,
     redo: Vec<Template>,
+}
+
+struct PdfDialog {
+    path: PathBuf,
+    info: PdfInfo,
+    page: usize,
+    scale_percent: f64,
+    preview_page: usize,
+    preview: Option<ImportedPage>,
+    preview_zoom: f32,
+    calibration_points: [Option<Point>; 2],
+    actual_distance: f64,
+    calibration_unit: CalibrationUnit,
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +86,8 @@ pub struct Admin {
     new_name: String,
     new_size: String,
     query: String,
+    piece_query: String,
+    piece_filter: Option<PieceCategory>,
     confirm: Option<Confirm>,
     /// Perintah dari toolbar kanvas, dijalankan setelah semua panel digambar.
     queued: Option<Command>,
@@ -83,6 +106,7 @@ pub struct Admin {
     turning: Option<(Template, f64)>,
     pivot_drag: bool,
     note: Option<String>,
+    pdf_dialog: Option<PdfDialog>,
 }
 
 fn resize_bounds(
@@ -289,6 +313,37 @@ fn next_piece(t: &Template) -> usize {
         .unwrap_or(1)
 }
 
+fn preview_transform(
+    rect: egui::Rect,
+    page_width: f64,
+    page_height: f64,
+    zoom: f32,
+    point: Point,
+) -> egui::Pos2 {
+    let scale = (rect.width() as f64 / page_width).min(rect.height() as f64 / page_height)
+        * f64::from(zoom);
+    let size = egui::vec2((page_width * scale) as f32, (page_height * scale) as f32);
+    let origin = rect.center() - size / 2.0;
+    origin + egui::vec2((point.x * scale) as f32, (point.y * scale) as f32)
+}
+
+fn preview_point(
+    rect: egui::Rect,
+    page_width: f64,
+    page_height: f64,
+    zoom: f32,
+    pos: egui::Pos2,
+) -> Point {
+    let scale = (rect.width() as f64 / page_width).min(rect.height() as f64 / page_height)
+        * f64::from(zoom);
+    let size = egui::vec2((page_width * scale) as f32, (page_height * scale) as f32);
+    let origin = rect.center() - size / 2.0;
+    geometry::pt(
+        (pos.x - origin.x) as f64 / scale,
+        (pos.y - origin.y) as f64 / scale,
+    )
+}
+
 impl Admin {
     pub fn is_dirty(&self) -> bool {
         self.draft.as_ref().is_some_and(|d| d.work != d.saved)
@@ -467,6 +522,310 @@ impl Admin {
                         Some("Garis terbuka harus seluruhnya di dalam komponen terpilih".into());
                 }
             }
+        }
+    }
+
+    pub fn choose_pdf(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("PDF", &["pdf"])
+            .pick_file()
+        else {
+            return;
+        };
+        match pdf::inspect(&path) {
+            Ok(info) => {
+                let preview = pdf::import_page(&path, info.pages[0].number, 1.0).ok();
+                self.pdf_dialog = Some(PdfDialog {
+                    path,
+                    info,
+                    page: 0,
+                    scale_percent: 100.0,
+                    preview_page: 0,
+                    preview,
+                    preview_zoom: 1.0,
+                    calibration_points: [None, None],
+                    actual_distance: 0.0,
+                    calibration_unit: CalibrationUnit::Mm,
+                });
+            }
+            Err(error) => self.note = Some(format!("PDF tidak dapat dibaca: {error:#}")),
+        }
+    }
+
+    fn pdf_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.pdf_dialog.take() else {
+            return;
+        };
+        if dialog.preview_page != dialog.page {
+            let page = dialog.info.pages[dialog.page].number;
+            dialog.preview = pdf::import_page(&dialog.path, page, 1.0).ok();
+            dialog.preview_page = dialog.page;
+            dialog.calibration_points = [None, None];
+        }
+        let mut keep = true;
+        let mut import = false;
+        let mut calibration_error = None;
+        egui::Window::new("Import Pattern PDF")
+            .collapsible(false)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.label(format!("File: {}", dialog.info.file_name));
+                ui.label(format!("{} halaman", dialog.info.pages.len()));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Halaman");
+                    egui::ComboBox::from_id_salt("pdf-page")
+                        .selected_text((dialog.info.pages[dialog.page].number).to_string())
+                        .show_ui(ui, |ui| {
+                            for (index, page) in dialog.info.pages.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut dialog.page,
+                                    index,
+                                    format!(
+                                        "{} — {:.1} × {:.1} mm",
+                                        page.number, page.width_mm, page.height_mm
+                                    ),
+                                );
+                            }
+                        });
+                });
+                let page = &dialog.info.pages[dialog.page];
+                ui.label(format!(
+                    "Ukuran halaman: {:.1} × {:.1} mm ({})",
+                    page.width_mm,
+                    page.height_mm,
+                    if page.width_mm >= page.height_mm { "landscape" } else { "portrait" }
+                ));
+                ui.separator();
+                ui.label("Preview halaman (klik dua titik untuk kalibrasi)");
+                ui.horizontal(|ui| {
+                    ui.label("Zoom");
+                    ui.add(egui::Slider::new(&mut dialog.preview_zoom, 0.25..=4.0).suffix("×"));
+                    if ui.button("Fit halaman").clicked() {
+                        dialog.preview_zoom = 1.0;
+                    }
+                    if ui.button("Hapus titik").clicked() {
+                        dialog.calibration_points = [None, None];
+                    }
+                });
+                let preview_size = egui::vec2(520.0, 330.0);
+                let (preview_rect, preview_response) =
+                    ui.allocate_exact_size(preview_size, egui::Sense::click());
+                let painter = ui.painter_at(preview_rect);
+                painter.rect_filled(preview_rect, 2.0, egui::Color32::from_gray(245));
+                painter.rect_stroke(
+                    preview_rect,
+                    2.0,
+                    Stroke::new(1.0_f32, egui::Color32::from_gray(150)),
+                    egui::StrokeKind::Inside,
+                );
+                let page = &dialog.info.pages[dialog.page];
+                if let Some(preview) = &dialog.preview {
+                    for piece in &preview.pieces {
+                        let points: Vec<_> = piece
+                            .polygon()
+                            .into_iter()
+                            .map(|p| preview_transform(preview_rect, page.width_mm, page.height_mm, dialog.preview_zoom, p))
+                            .collect();
+                        if points.len() > 1 {
+                            painter.add(egui::Shape::closed_line(
+                                points,
+                                Stroke::new(1.5_f32, egui::Color32::from_rgb(35, 95, 165)),
+                            ));
+                        }
+                    }
+                    for line in &preview.open_paths {
+                        let points: Vec<_> = line
+                            .iter()
+                            .map(|&p| preview_transform(preview_rect, page.width_mm, page.height_mm, dialog.preview_zoom, p))
+                            .collect();
+                        if points.len() > 1 {
+                            painter.add(egui::Shape::line(
+                                points,
+                                Stroke::new(1.0_f32, egui::Color32::from_rgb(190, 90, 40)),
+                            ));
+                        }
+                    }
+                }
+                for (index, point) in dialog.calibration_points.iter().enumerate() {
+                    if let Some(point) = point {
+                        painter.circle_filled(
+                            preview_transform(preview_rect, page.width_mm, page.height_mm, dialog.preview_zoom, *point),
+                            5.0,
+                            egui::Color32::from_rgb(210, 45, 45),
+                        );
+                        painter.text(
+                            preview_transform(preview_rect, page.width_mm, page.height_mm, dialog.preview_zoom, *point) + egui::vec2(7.0, -7.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            (index + 1).to_string(),
+                            egui::FontId::default(),
+                            egui::Color32::from_rgb(150, 20, 20),
+                        );
+                    }
+                }
+                if let [Some(a), Some(b)] = dialog.calibration_points {
+                    let a_screen = preview_transform(preview_rect, page.width_mm, page.height_mm, dialog.preview_zoom, a);
+                    let b_screen = preview_transform(preview_rect, page.width_mm, page.height_mm, dialog.preview_zoom, b);
+                    painter.line_segment([a_screen, b_screen], Stroke::new(2.0_f32, egui::Color32::from_rgb(210, 45, 45)));
+                    ui.label(format!("Jarak PDF: {:.2} mm", a.distance(b)));
+                } else {
+                    ui.small("Pilih titik 1 lalu titik 2 pada preview.");
+                }
+                if preview_response.clicked() {
+                    if let Some(pos) = preview_response.interact_pointer_pos() {
+                        let point = preview_point(preview_rect, page.width_mm, page.height_mm, dialog.preview_zoom, pos);
+                        if dialog.calibration_points[0].is_none() || dialog.calibration_points[1].is_some() {
+                            dialog.calibration_points = [Some(point), None];
+                        } else {
+                            dialog.calibration_points[1] = Some(point);
+                        }
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Skala manual");
+                    ui.add(
+                        egui::DragValue::new(&mut dialog.scale_percent)
+                            .range(0.01..=100_000.0)
+                            .suffix(" %"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Jarak sebenarnya");
+                    ui.add(egui::DragValue::new(&mut dialog.actual_distance).range(0.0..=1_000_000.0));
+                    egui::ComboBox::from_id_salt("pdf-calibration-unit")
+                        .selected_text(dialog.calibration_unit.label())
+                        .show_ui(ui, |ui| {
+                            for unit in [CalibrationUnit::Mm, CalibrationUnit::Cm, CalibrationUnit::Inch] {
+                                ui.selectable_value(&mut dialog.calibration_unit, unit, unit.label());
+                            }
+                        });
+                    if ui.button("Terapkan kalibrasi").clicked() {
+                        if let [Some(a), Some(b)] = dialog.calibration_points {
+                            match pdf::calibration_scale(a.distance(b), dialog.actual_distance, dialog.calibration_unit) {
+                                Ok(scale) => dialog.scale_percent = scale * 100.0,
+                                Err(error) => calibration_error = Some(error.to_string()),
+                            }
+                        } else {
+                            calibration_error = Some("Pilih dua titik kalibrasi terlebih dahulu".into());
+                        }
+                    }
+                });
+                if let [Some(a), Some(b)] = dialog.calibration_points {
+                    let distance = a.distance(b);
+                    if let Ok(scale) = pdf::calibration_scale(distance, dialog.actual_distance, dialog.calibration_unit) {
+                        ui.small(format!("Faktor: {:.4}× ({}%)", scale, scale * 100.0));
+                    }
+                }
+                if let Some(error) = calibration_error {
+                    ui.colored_label(egui::Color32::from_rgb(180, 30, 30), error);
+                }
+                let (closed, open, unsupported) = dialog.preview.as_ref().map_or((0, 0, 0), |p| (p.pieces.len(), p.open_paths.len(), p.unsupported_operators.len()));
+                ui.small(format!("Ringkasan: {closed} closed path, {open} open path, {unsupported} operator tidak didukung"));
+                ui.separator();
+                ui.label("Metode import");
+                let _ = ui.radio(true, "Vector path (garis, rectangle, closed path)");
+                ui.add_enabled(false, egui::RadioButton::new(false, "Raster reference (renderer belum tersedia)"));
+                ui.add_enabled(false, egui::RadioButton::new(false, "Hybrid (renderer belum tersedia)"));
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Batal").clicked() {
+                        keep = false;
+                    }
+                    if ui.button("Import vector").clicked() {
+                        import = true;
+                        keep = false;
+                    }
+                });
+            });
+        if import {
+            let page = dialog.info.pages[dialog.page].number;
+            match pdf::import_page(&dialog.path, page, dialog.scale_percent / 100.0) {
+                Ok(mut imported) => {
+                    for (index, piece) in imported.pieces.iter_mut().enumerate() {
+                        let candidate = recognition::detect_piece(index, piece);
+                        if candidate.confidence == recognition::Confidence::High {
+                            piece.category = candidate.suggested_category;
+                        }
+                    }
+                    let count = imported.pieces.len();
+                    if count == 0 {
+                        self.note = Some(
+                            "PDF tidak memiliki closed path yang dapat dijadikan komponen; tidak ada objek yang diimport."
+                                .into(),
+                        );
+                        return;
+                    }
+                    if let Some(first) = imported.pieces.first_mut() {
+                        first.internal_lines.append(&mut imported.open_paths);
+                    }
+                    let calibration = match dialog.calibration_points {
+                        [Some(a), Some(b)] => Some((
+                            a,
+                            b,
+                            a.distance(b),
+                            dialog.actual_distance,
+                            dialog.calibration_unit,
+                        )),
+                        _ => None,
+                    };
+                    let record = PdfImportRecord {
+                        source_file: dialog.info.file_name.clone(),
+                        page,
+                        scale_factor: dialog.scale_percent / 100.0,
+                        unit: calibration
+                            .map_or_else(|| "mm".into(), |(_, _, _, _, unit)| unit.label().into()),
+                        measured_distance_mm: calibration.map(|(_, _, measured, _, _)| measured),
+                        actual_distance: calibration.map(|(_, _, _, actual, _)| actual),
+                        points_mm: calibration.map(|(a, b, _, _, _)| [a, b]),
+                    };
+                    if let Some(draft) = &mut self.draft {
+                        let start = draft.work.pieces.len();
+                        draft.work.pieces.extend(imported.pieces);
+                        draft.work.pdf_imports.push(record);
+                        for piece in &draft.work.pieces[start..] {
+                            self.shifts.insert(piece.id.clone(), geometry::pt(0.0, 0.0));
+                        }
+                        self.piece = start;
+                        self.also.clear();
+                        self.canvas.fit();
+                        self.note = Some(format!(
+                            "{count} komponen vector diimport dari halaman {page}"
+                        ));
+                    } else {
+                        let stem = dialog
+                            .info
+                            .file_name
+                            .strip_suffix(".pdf")
+                            .or_else(|| dialog.info.file_name.strip_suffix(".PDF"))
+                            .unwrap_or(&dialog.info.file_name);
+                        let id = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |duration| duration.as_nanos());
+                        self.edit(Template {
+                            id: format!("pdf-{id}"),
+                            name: format!("{stem} (PDF)"),
+                            category: "Imported PDF".into(),
+                            size: "M".into(),
+                            version: 1,
+                            pieces: imported.pieces,
+                            pdf_imports: vec![record],
+                        });
+                        self.canvas.fit();
+                        self.note = Some(format!(
+                            "{count} komponen vector diimport sebagai draf baru dari halaman {page}"
+                        ));
+                    }
+                    if !imported.unsupported_operators.is_empty() {
+                        self.note = Some(format!(
+                            "Import selesai dengan operator PDF yang diabaikan: {}",
+                            imported.unsupported_operators.join(", ")
+                        ));
+                    }
+                }
+                Err(error) => self.note = Some(format!("Import PDF gagal: {error:#}")),
+            }
+        } else if keep {
+            self.pdf_dialog = Some(dialog);
         }
     }
 
@@ -664,6 +1023,7 @@ impl Admin {
         let mut command = self.shortcuts(ctx);
 
         toolbar::context_bar(ctx, |ui| self.controls(ui));
+        self.pdf_dialog(ctx);
         self.rail(ctx);
         let p = theme::of(ctx.style().visuals.dark_mode);
 
@@ -852,10 +1212,55 @@ impl Admin {
         command
     }
 
+    fn detect_categories(&mut self) {
+        let Some(draft) = &mut self.draft else { return };
+        let mut high_confidence = 0;
+        for (index, piece) in draft.work.pieces.iter_mut().enumerate() {
+            let candidate = recognition::detect_piece(index, piece);
+            if candidate.confidence == recognition::Confidence::High {
+                piece.category = candidate.suggested_category;
+                high_confidence += 1;
+            }
+        }
+        self.note = Some(format!(
+            "Analisis selesai: {high_confidence} kategori dikenali dari label; bentuk lain perlu ditinjau manual."
+        ));
+    }
+
     fn components(&mut self, ui: &mut egui::Ui) {
         let Some(d) = &mut self.draft else { return };
+        let mut detect = false;
+        ui.horizontal(|ui| {
+            ui.label("Cari");
+            ui.add(egui::TextEdit::singleline(&mut self.piece_query).desired_width(120.0));
+            egui::ComboBox::from_id_salt("piece-category-filter")
+                .selected_text(
+                    self.piece_filter
+                        .map_or("Semua kategori", PieceCategory::label),
+                )
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.piece_filter, None, "Semua kategori");
+                    for category in PieceCategory::ALL {
+                        ui.selectable_value(
+                            &mut self.piece_filter,
+                            Some(category),
+                            category.label(),
+                        );
+                    }
+                });
+        });
+        if widgets::button(ui, Icon::Search, "Analisis kandidat pola").clicked() {
+            detect = true;
+        }
         let mut select = None;
         for (i, p) in d.work.pieces.iter_mut().enumerate() {
+            if !widgets::matches(&self.piece_query, &[&p.name, p.category.label()])
+                || self
+                    .piece_filter
+                    .is_some_and(|category| category != p.category)
+            {
+                continue;
+            }
             ui.horizontal(|ui| {
                 let (eye, tip) = if p.visible {
                     (Icon::Eye, "Sembunyikan")
@@ -877,7 +1282,11 @@ impl Admin {
                 if ui.selectable_label(on, &p.name).clicked() {
                     select = Some((i, ui.input(|input| input.modifiers.shift)));
                 }
+                widgets::muted(ui, p.category.label());
             });
+        }
+        if detect {
+            self.detect_categories();
         }
         if let Some((i, extend)) = select {
             self.choose(i, extend);
@@ -1087,6 +1496,13 @@ impl Admin {
         ui.separator();
         widgets::muted(ui, "Komponen terpilih");
         ui.add(egui::TextEdit::singleline(&mut piece.name).desired_width(f32::INFINITY));
+        egui::ComboBox::from_id_salt("piece-category")
+            .selected_text(piece.category.label())
+            .show_ui(ui, |ui| {
+                for category in PieceCategory::ALL {
+                    ui.selectable_value(&mut piece.category, category, category.label());
+                }
+            });
         widgets::section(ui, "Transform", true, |ui| {
             let (lo, _) = piece.bounds();
             let mut position = [lo.x, lo.y];
@@ -1109,6 +1525,11 @@ impl Admin {
                 "{:.1} × {:.1} cm",
                 (hi.x - lo.x) / 10.0,
                 (hi.y - lo.y) / 10.0
+            ));
+            ui.label(format!(
+                "Luas {:.1} cm² · Keliling {:.1} cm",
+                piece.area() / 100.0,
+                piece.perimeter() / 10.0
             ));
             ui.horizontal(|ui| {
                 ui.label("Bahan");
@@ -1351,6 +1772,18 @@ impl Admin {
         let button = |ui: &mut egui::Ui, icon, tip: &str, enabled: bool| {
             widgets::icon_button(ui, icon, tip, enabled, false).clicked()
         };
+        if widgets::icon_button(
+            ui,
+            Icon::Open,
+            "Import Pattern PDF",
+            self.draft.is_some(),
+            false,
+        )
+        .clicked()
+        {
+            self.choose_pdf();
+        }
+        ui.separator();
         let mut focus = None;
         if let Some(d) = &mut self.draft {
             if button(ui, Icon::Undo, "Urungkan", !d.undo.is_empty()) {

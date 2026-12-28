@@ -31,6 +31,7 @@ impl From<LegacyTemplate> for Template {
         let piece = |p: OldPiece| Piece {
             id: p.id,
             name: p.name,
+            category: crate::PieceCategory::Other,
             visible: true,
             locked: false,
             outline: p
@@ -56,6 +57,7 @@ impl From<LegacyTemplate> for Template {
             size: old.size,
             version: old.version,
             pieces: old.pieces.into_iter().map(piece).collect(),
+            pdf_imports: Vec::new(),
         }
     }
 }

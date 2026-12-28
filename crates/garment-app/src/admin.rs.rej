@@ -1,0 +1,20 @@
+diff a/crates/garment-app/src/admin.rs b/crates/garment-app/src/admin.rs	(rejected hunks)
+@@ -929,10 +1225,6 @@ impl Admin {
+             } else {
+                 unavailable(Icon::Node, "Edit titik â€” buka draf dulu")
+             },
+-            unavailable(
+-                Icon::Move,
+-                "Seret komponen belum tersedia â€” ubah X/Y di toolbar alat Pilih",
+-            ),
+             view(
+                 Icon::Pan,
+                 "Geser kanvas (juga Spasi+seret / tombol tengah)",
+@@ -950,7 +1242,6 @@ impl Admin {
+                 "Tambah titik di sisi terpilih",
+                 Rail::AddVertex,
+             ),
+-            unavailable(Icon::Line, "Gambar garis â€” belum tersedia"),
+             edit(
+                 Icon::Bezier,
+                 "Ubah sisi terpilih: lurus â†” lengkung BÃ©zier",

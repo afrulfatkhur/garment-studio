@@ -36,6 +36,7 @@ enum Ask {
 
 enum Action {
     Switch(Next),
+    ImportPdf,
     Browse,
     Save,
     SaveAs,
@@ -277,6 +278,13 @@ impl App {
                     self.go(ctx, next)?;
                 }
             }
+            Action::ImportPdf => {
+                if self.session.is_none() && self.screen == Screen::Designer {
+                    if let Some(admin) = &mut self.admin {
+                        admin.choose_pdf();
+                    }
+                }
+            }
             Action::Browse => {
                 if let Some(path) = dialog("").pick_file() {
                     self.act(ctx, Action::Switch(Next::Open(path)))?;
@@ -408,6 +416,14 @@ impl App {
                         };
                         entry(ui, true, "Project baru", Action::Switch(Next::New));
                         entry(ui, true, "Buka project…", Action::Browse);
+                        entry(
+                            ui,
+                            self.admin.is_some()
+                                && self.session.is_none()
+                                && self.screen == Screen::Designer,
+                            "Import Pattern PDF…",
+                            Action::ImportPdf,
+                        );
                         ui.separator();
                         entry(ui, open, "Simpan", Action::Save);
                         entry(ui, open, "Simpan sebagai…", Action::SaveAs);

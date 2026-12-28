@@ -250,6 +250,7 @@ impl Library {
                 300.0,
                 400.0,
             )],
+            pdf_imports: Vec::new(),
         };
         self.insert(&t)?;
         Ok(t)

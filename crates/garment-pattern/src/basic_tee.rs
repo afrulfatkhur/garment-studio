@@ -8,6 +8,7 @@ fn piece(id: &str, name: &str, sides: &[Side], grain: [Point; 2], material: &str
     Piece {
         id: id.into(),
         name: name.into(),
+        category: crate::PieceCategory::Other,
         visible: true,
         locked: false,
         outline: sides
@@ -101,5 +102,6 @@ pub fn basic_tee_m() -> Template {
             sleeve("sleeve-right", "Right Sleeve"),
             collar,
         ],
+        pdf_imports: Vec::new(),
     }
 }
