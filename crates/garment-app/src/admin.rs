@@ -1077,31 +1077,13 @@ impl Admin {
             .default_width(290.0)
             .width_range(260.0..=400.0)
             .show(ctx, |ui| {
-                let open = self.draft.is_some() || self.picked.is_some();
-                let library_tab = self.show_library || !open;
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            open,
-                            egui::SelectableLabel::new(!library_tab, "Objek & properti"),
-                        )
-                        .clicked()
-                    {
-                        self.show_library = false;
-                    }
-                    if ui.selectable_label(library_tab, "Pustaka pola").clicked() {
-                        self.show_library = true;
-                    }
-                });
+                widgets::title(ui, "Objek & properti");
                 ui.separator();
                 egui::ScrollArea::vertical()
-                    .id_salt(library_tab)
                     .auto_shrink(false)
                     .show(ui, |ui| {
-                        if library_tab {
-                            if let Some(c) = self.pattern_list(ui, &entries) {
-                                command = Some(c);
-                            }
+                        if !self.draft.is_some() && self.picked.is_none() {
+                            widgets::muted(ui, "Pilih template melalui menu Pattern Library untuk mulai mengedit.");
                             return;
                         }
                         self.transform_panels(ui);
@@ -1178,7 +1160,7 @@ impl Admin {
             .map(|d| &d.work)
             .or(self.picked.as_ref().map(|p| &p.template));
         let Some(template) = template else {
-            widgets::muted(ui, "Pilih atau buat pola di dok Pustaka pola.");
+            widgets::muted(ui, "Pilih template melalui menu Pattern Library untuk mulai mengedit.");
             return;
         };
         status_bar::field(ui, self.canvas.tool.name());
