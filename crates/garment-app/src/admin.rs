@@ -446,20 +446,21 @@ impl Admin {
             .collect();
     }
 
-    /// Tempel salinan, digeser 20 mm dari aslinya di layar.
-    fn paste(&mut self, items: Vec<(Piece, Point)>) {
+    /// Tempel komponen dengan offset layar yang eksplisit.
+    /// Seluruh batch ditolak jika melewati batas agar pola tidak masuk setengah.
+    fn paste(&mut self, items: Vec<(Piece, Point)>, offset: Point) {
         let Some(d) = &mut self.draft else { return };
-        let mut added = Vec::new();
+        if d.work.pieces.len() + items.len() > 64 {
+            self.note = Some("Pola tidak dimasukkan: maksimal 64 komponen.".into());
+            return;
+        }
+        let mut added = Vec::with_capacity(items.len());
         for (mut copy, shift) in items {
-            if d.work.pieces.len() >= 64 {
-                self.note = Some("Maksimal 64 komponen".into());
-                break;
-            }
             copy.id = format!("piece-{}", next_piece(&d.work));
             copy.name = format!("{} salinan", copy.name);
             self.shifts.insert(
                 copy.id.clone(),
-                geometry::pt(shift.x + 20.0, shift.y + 20.0),
+                geometry::pt(shift.x + offset.x, shift.y + offset.y),
             );
             d.work.pieces.push(copy);
             added.push(d.work.pieces.len() - 1);
@@ -475,7 +476,7 @@ impl Admin {
         let keep = std::mem::take(&mut self.clipboard);
         self.copy_selection();
         let items = std::mem::replace(&mut self.clipboard, keep);
-        self.paste(items);
+        self.paste(items, geometry::pt(20.0, 20.0));
     }
 
     fn delete_selection(&mut self) {
@@ -904,14 +905,17 @@ impl Admin {
             }
             Command::Use(entry) => {
                 if self.draft.is_some() {
+                    // Gunakan layout kanvas untuk setiap komponen, bukan titik (0, 0)
+                    // yang membuat semua potongan bertumpuk ketika dimasukkan.
+                    let positions = self.shifts_for(&entry.template.pieces);
                     let items = entry
                         .template
                         .pieces
                         .iter()
                         .cloned()
-                        .map(|piece| (piece, geometry::pt(0.0, 0.0)))
+                        .zip(positions)
                         .collect();
-                    self.paste(items);
+                    self.paste(items, geometry::pt(0.0, 0.0));
                 } else {
                     message =
                         Some("Buka atau buat draf terlebih dahulu untuk menggunakan pola.".into());
