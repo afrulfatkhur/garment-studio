@@ -1,6 +1,6 @@
 //! Pattern Admin (hanya dengan `--admin`): draf, edit geometri, terbitkan.
 use crate::{
-    canvas::{self, Canvas, HIT},
+    canvas::{Canvas, HIT},
     draw::{Draw, Drawn},
     icons::Icon,
     status_bar, theme,
@@ -111,7 +111,6 @@ pub struct Admin {
     snap_grid: bool,
     gesture: bool,
     canvas: Canvas,
-    new_name: String,
     new_size: String,
     piece_query: String,
     piece_filter: Option<PieceCategory>,
@@ -1033,7 +1032,10 @@ impl Admin {
                     .auto_shrink(false)
                     .show(ui, |ui| {
                         if !self.draft.is_some() && self.picked.is_none() {
-                            widgets::muted(ui, "Pilih template melalui menu Pattern Library untuk mulai mengedit.");
+                            widgets::muted(
+                                ui,
+                                "Pilih template melalui menu Pattern Library untuk mulai mengedit.",
+                            );
                             return;
                         }
                         self.transform_panels(ui);
@@ -1110,7 +1112,10 @@ impl Admin {
             .map(|d| &d.work)
             .or(self.picked.as_ref().map(|p| &p.template));
         let Some(template) = template else {
-            widgets::muted(ui, "Pilih template melalui menu Pattern Library untuk mulai mengedit.");
+            widgets::muted(
+                ui,
+                "Pilih template melalui menu Pattern Library untuk mulai mengedit.",
+            );
             return;
         };
         status_bar::field(ui, self.canvas.tool.name());
