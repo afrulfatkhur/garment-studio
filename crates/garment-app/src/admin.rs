@@ -1063,7 +1063,7 @@ impl Admin {
     }
 
     /// Menggambar seluruh layar admin. Mengembalikan pesan status.
-    pub fn show(&mut self, ctx: &egui::Context, _library: &Library) -> Result<Option<String>> {
+    pub fn show(&mut self, ctx: &egui::Context, library: &Library) -> Result<Option<String>> {
         let before = self.draft.as_ref().map(|d| d.work.clone());
         let mut command = self.shortcuts(ctx);
 
