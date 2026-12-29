@@ -1,6 +1,6 @@
 //! Format paket `.gstudio`.
 use anyhow::{bail, Context, Result};
-use garment_pattern::{is_loadable, LegacyTemplate, Template};
+use garment_pattern::{is_loadable, sewing, LegacyTemplate, Template};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,7 +12,8 @@ use std::{
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 /// 1: tanpa pola. 2: pola di dalam `project.json` (hanya dibaca). 3: pola di `pattern.json`.
-pub const FORMAT_VERSION: u32 = 3;
+/// 4: seperti 3, tetapi jahitan memakai ruas parsial atau banyak ruas.
+pub const FORMAT_VERSION: u32 = 4;
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 const MAX_ENTRY: u64 = 1024 * 1024;
 
@@ -128,14 +129,14 @@ pub(crate) fn load_with_fingerprint(path: &Path) -> Result<(Project, String)> {
     if !(1..=FORMAT_VERSION).contains(&manifest.format_version) {
         bail!("Versi format tidak didukung");
     }
-    if zip.len() != if manifest.format_version == 3 { 3 } else { 2 } {
+    if zip.len() != if manifest.format_version >= 3 { 3 } else { 2 } {
         bail!("Isi paket tidak sesuai versi format");
     }
     let mut value: serde_json::Value = entry(&mut zip, "project.json")?;
     let embedded = value.as_object_mut().and_then(|o| o.remove("pattern"));
     let mut project: Project = serde_json::from_value(value).context("project.json rusak")?;
     project.pattern = match manifest.format_version {
-        3 => Some(entry(&mut zip, "pattern.json")?),
+        3 | 4 => Some(entry(&mut zip, "pattern.json")?),
         2 => serde_json::from_value::<Option<LegacyTemplate>>(embedded.unwrap_or_default())
             .context("Pola di dalam project rusak")?
             .map(Template::from),
@@ -155,7 +156,12 @@ pub fn save(path: &Path, project: &Project) -> Result<String> {
         .unwrap_or(Path::new("."));
     let manifest = Manifest {
         format: "gstudio".into(),
-        format_version: if project.pattern.is_some() { 3 } else { 1 },
+        // Versi 4 hanya bila perlu, agar proyek biasa tetap terbuka di versi sebelumnya.
+        format_version: match &project.pattern {
+            Some(p) if sewing::needs_segments(p) => 4,
+            Some(_) => 3,
+            None => 1,
+        },
     };
     let mut entries = vec![
         ("manifest.json", serde_json::to_vec(&manifest)?),

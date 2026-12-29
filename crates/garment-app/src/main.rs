@@ -11,6 +11,7 @@ mod templates;
 mod theme;
 mod toolbar;
 mod transform;
+mod view3d;
 mod viewer;
 mod widgets;
 
@@ -50,6 +51,9 @@ fn window(size: [f32; 2], build: Build) -> Result<()> {
         options,
         Box::new(|cc| {
             theme::install(&cc.egui_ctx);
+            if let Some(state) = cc.wgpu_render_state.clone() {
+                view3d::install(&cc.egui_ctx, state);
+            }
             Ok(build(&cc.egui_ctx)?)
         }),
     )

@@ -15,8 +15,15 @@ perubahan dibuat sebagai draf versi baru. Project menyimpan salinan pola di `pat
 | 1 | tanpa pola | project tanpa pola | ya |
 | 2 | pola di `project.json` (skema lama) | tidak | ya, dikonversi tanpa mengubah koordinat |
 | 3 | pola di `pattern.json` | project berpola | ya |
+| 4 | seperti 3, jahitan memakai rentang atau banyak ruas | hanya bila jahitan memerlukannya | ya |
 
-Build lama tidak dapat membuka file versi 3.
+Jahitan satu tepi utuh tetap ditulis dalam bentuk lama (versi 3). Build lama tidak dapat membuka versi yang lebih baru.
+
+## Jahitan
+`SeamPair { id, a, b, reversed, ease_mm, enabled, lengths_mm }`; `a` dan `b` berisi ruas berurutan
+`Segment { piece, edge, start, end }`. `start`/`end` adalah pecahan panjang busur tepi (`start > end` = terbalik).
+Acuan memakai ID komponen dan nama tepi, bukan indeks. Memecah tepi memetakan ulang ruas.
+Validasi hanya melaporkan; bentuk pola tidak pernah diubah otomatis. Penyuntingan jahitan ada di Pattern Designer.
 
 ## Pemakaian
 - Templates → Select Template, atau New project (master T-Shirt terbit terbaru).
@@ -27,7 +34,8 @@ Build lama tidak dapat membuka file versi 3.
 ## Batasan
 - Basic T-Shirt M adalah pola dasar contoh, belum diverifikasi untuk produksi.
 - Baru tersedia T-Shirt ukuran M. Ukuran lain disalin lalu diedit manual (belum ada grading otomatis).
-- Belum ada: multi-seleksi, transformasi/penskalaan komponen, edit garis dalam, import PDF.
+- Urutan ruas jahitan mengikuti urutan klik (dapat diubah dengan "Naik").
+- Komponen berjumlah dua tetap menjadi satu panel 3D.
 - Garis kampuh adalah perkiraan offset; sudut tajam dibatasi.
 - Draf yang belum disimpan tidak diautosave.
 - Komponen yang disembunyikan tetap tersimpan.

@@ -26,9 +26,15 @@ pub enum Tool {
     Scale,
     Rotate,
     Sew,
+    SewFree,
+    SewEdit,
 }
 
 impl Tool {
+    pub fn sews(self) -> bool {
+        matches!(self, Tool::Sew | Tool::SewFree | Tool::SewEdit)
+    }
+
     /// Alat yang membuat bentuk baru.
     pub fn draws(self) -> bool {
         use Tool::*;
@@ -55,7 +61,9 @@ impl Tool {
             Tool::Pen => "Pena Bezier",
             Tool::Scale => "Skala",
             Tool::Rotate => "Rotasi",
-            Tool::Sew => "Jahit",
+            Tool::Sew => "Jahit segmen",
+            Tool::SewFree => "Jahit bebas",
+            Tool::SewEdit => "Edit jahitan",
         }
     }
 
@@ -78,7 +86,13 @@ impl Tool {
             Tool::Pencil => "Seret bebas · akhiri di titik awal untuk menutup bentuk",
             Tool::Pen => "Klik / seret menambah jangkar · klik jangkar pertama atau Enter menutup",
             Tool::Scale => "Atur ukuran di dok kanan, lalu Terapkan skala",
-            Tool::Sew => "Klik sisi A lalu sisi B · klik sisi terjahit untuk memilih · Esc batal",
+            Tool::Sew => {
+                "Klik sisi A lalu sisi B · Shift+klik menambah ruas · Backspace mundur · Esc batal"
+            }
+            Tool::SewFree => {
+                "Klik awal & akhir sisi A, lalu awal & akhir sisi B · Shift = tambah ruas · Ctrl = arah panjang"
+            }
+            Tool::SewEdit => "Klik jahitan · seret ujung ruas · Delete menghapus jahitan",
             Tool::Rotate => "Seret untuk memutar · Shift snap 15° · seret pivot untuk memindahkan",
         }
     }

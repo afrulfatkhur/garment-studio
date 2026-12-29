@@ -1048,6 +1048,7 @@ dependencies = [
  "eframe",
  "env_logger",
  "garment-core",
+ "garment-mesh",
  "garment-pattern",
  "log",
  "rfd",
@@ -1069,6 +1070,13 @@ dependencies = [
  "tempfile",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "garment-mesh"
+version = "0.1.0"
+dependencies = [
+ "garment-pattern",
 ]
 
 [[package]]

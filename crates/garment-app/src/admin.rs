@@ -6,12 +6,12 @@ use crate::{
     status_bar, theme,
     toolbar::{self, item, unavailable, Tool},
     transform::{self, Op, Transform},
+    view3d,
     widgets::{self, Size},
 };
 use anyhow::Result;
 use eframe::egui::{self, Stroke};
 use garment_pattern::pdf::{self, CalibrationUnit, ImportedPage, PdfInfo};
-use garment_pattern::sewing::EdgeRef;
 use garment_pattern::{
     geometry, recognition, validate, Entry, HandleMode, Library, Notch, PdfImportRecord, Piece,
     PieceCategory, Point, Status, Template,
@@ -134,8 +134,9 @@ pub struct Admin {
     pivot_drag: bool,
     note: Option<String>,
     pdf_dialog: Option<PdfDialog>,
-    /// Sisi pertama yang menunggu pasangan.
-    sew_first: Option<EdgeRef>,
+    sew: sew::SewState,
+    view_mode: view3d::Mode,
+    view3d: view3d::View3d,
     seam_selected: Option<u32>,
     hide_seams: bool,
     choosing: bool,
@@ -234,6 +235,9 @@ enum Rail {
     Grainline,
     Notch,
     Seam,
+    DeleteSeam,
+    ShowSeams,
+    ShowDirection,
 }
 
 #[derive(Clone, Copy)]
@@ -356,9 +360,7 @@ fn add_construction_line(piece: &mut Piece) {
 }
 
 fn next_piece(t: &Template) -> usize {
-    (1..)
-        .find(|n| t.pieces.iter().all(|p| p.id != format!("piece-{n}")))
-        .unwrap_or(1)
+    t.free_piece_number()
 }
 
 fn preview_transform(
@@ -896,7 +898,7 @@ impl Admin {
         self.also.clear();
         self.shifts.clear();
         self.draw.cancel();
-        self.sew_first = None;
+        self.sew.cancel();
         self.seam_selected = None;
         self.selected_vertices.clear();
         self.canvas.fit();
@@ -1038,22 +1040,31 @@ impl Admin {
             (Key::E, Tool::Ellipse),
             (Key::L, Tool::Line),
             (Key::P, Tool::Pen),
-            (Key::J, Tool::Sew),
+            (Key::J, if shift { Tool::SewFree } else { Tool::Sew }),
+            (Key::K, Tool::SewEdit),
             (Key::S, Tool::Scale),
         ] {
             if pressed(key) {
                 self.canvas.tool = tool;
                 self.show_library = false;
+                self.sew.cancel();
             }
         }
         if pressed(Key::Delete) || pressed(Key::Backspace) {
-            self.delete_selection();
+            // Pada alat jahit, tombol ini hanya menyentuh jahitan, bukan komponen.
+            if !self.canvas.tool.sews() {
+                self.delete_selection();
+            } else if pressed(Key::Backspace) && self.sew.busy() {
+                self.sew.back();
+            } else {
+                self.delete_seam();
+            }
         }
         if pressed(Key::Escape) && !self.draw.cancel() {
             self.also.clear();
             self.selected_vertices.clear();
             self.turning = None;
-            self.sew_first = None;
+            self.sew.cancel();
         }
         None
     }
@@ -1103,7 +1114,17 @@ impl Admin {
                         }
                     });
                 } else {
-                    self.editor(ui);
+                    match self.view_mode {
+                        view3d::Mode::Pattern => self.editor(ui),
+                        view3d::Mode::Split => {
+                            egui::SidePanel::right("admin_split3d")
+                                .default_width(ui.available_width() * 0.45)
+                                .width_range(260.0..=ui.available_width() * 0.75)
+                                .show_inside(ui, |ui| self.model(ui));
+                            self.editor(ui);
+                        }
+                        view3d::Mode::Model => self.model(ui),
+                    }
                 }
             });
         command = self.open_dialog(ctx, library)?.or(command);
@@ -1685,7 +1706,35 @@ impl Admin {
                 unavailable(icon, "Buka draf untuk menggambar")
             }
         };
-        let sew = vec![make(Icon::Sew, "Jahit dua sisi (J)", Tool::Sew)];
+        let toggle = |icon, tip, action, on: bool| {
+            if open {
+                item(icon, tip, action).active(on)
+            } else {
+                unavailable(icon, "Buka pola dulu")
+            }
+        };
+        let sew = vec![
+            make(Icon::Sew, "Jahit segmen (J)", Tool::Sew),
+            make(Icon::SewFree, "Jahit bebas (Shift+J)", Tool::SewFree),
+            make(Icon::SewEdit, "Edit jahitan (K)", Tool::SewEdit),
+            if draft && self.seam_selected.is_some() {
+                item(Icon::Trash, "Hapus jahitan terpilih", Rail::DeleteSeam)
+            } else {
+                unavailable(Icon::Trash, "Hapus jahitan — pilih jahitan dulu")
+            },
+            toggle(
+                Icon::SewShow,
+                "Tampilkan semua jahitan",
+                Rail::ShowSeams,
+                !self.hide_seams,
+            ),
+            toggle(
+                Icon::SewDirection,
+                "Tampilkan arah jahit",
+                Rail::ShowDirection,
+                !self.sew.hide_direction,
+            ),
+        ];
         let shape = vec![
             make(Icon::Rectangle, "Persegi (R)", Tool::Rect),
             make(Icon::Rounded, "Persegi bulat", Tool::Rounded),
@@ -1713,20 +1762,28 @@ impl Admin {
                 self.show_library = false;
                 self.drag = None;
                 self.drag_vertices.clear();
+                self.sew.cancel();
             }
             Rail::Seam => self.canvas.seam_allowance = !self.canvas.seam_allowance,
+            Rail::DeleteSeam => self.delete_seam(),
+            Rail::ShowSeams => self.hide_seams = !self.hide_seams,
+            Rail::ShowDirection => self.sew.hide_direction = !self.sew.hide_direction,
             edit => {
-                let Some(piece) = self
-                    .draft
-                    .as_mut()
-                    .and_then(|d| d.work.pieces.get_mut(self.piece))
-                else {
+                let Some(work) = self.draft.as_mut().map(|d| &mut d.work) else {
+                    return;
+                };
+                let Some(piece) = work.pieces.get(self.piece) else {
                     return;
                 };
                 let i = self.vertex.min(piece.outline.len().saturating_sub(1));
+                if matches!(edit, Rail::AddVertex) {
+                    work.split_edge_at(self.piece, i, 0.5);
+                }
+                let Some(piece) = work.pieces.get_mut(self.piece) else {
+                    return;
+                };
                 match edit {
                     Rail::AddVertex => {
-                        piece.split_edge(i);
                         self.vertex = i + 1;
                         self.selected_vertices.clear();
                         self.selected_vertices.insert(i + 1);
@@ -1738,7 +1795,11 @@ impl Admin {
                         let edge = piece.outline[i].edge.clone();
                         add_notch(piece, &edge);
                     }
-                    Rail::Use(_) | Rail::Seam => {}
+                    Rail::Use(_)
+                    | Rail::Seam
+                    | Rail::DeleteSeam
+                    | Rail::ShowSeams
+                    | Rail::ShowDirection => {}
                 }
             }
         }
@@ -1754,6 +1815,12 @@ impl Admin {
         let button = |ui: &mut egui::Ui, icon, tip: &str, enabled: bool| {
             widgets::icon_button(ui, icon, tip, enabled, false).clicked()
         };
+        let mode = self.view_mode;
+        view3d::mode_switch(ui, &mut self.view_mode);
+        if mode != self.view_mode {
+            self.canvas.fit();
+        }
+        ui.separator();
         if widgets::icon_button(
             ui,
             Icon::Open,
@@ -1767,6 +1834,7 @@ impl Admin {
         }
         ui.separator();
         let mut focus = None;
+        let mut split = None;
         if let Some(d) = &mut self.draft {
             if button(ui, Icon::Undo, "Urungkan", !d.undo.is_empty()) {
                 self.queued = Some(Command::Undo);
@@ -1839,7 +1907,7 @@ impl Admin {
                             });
                         }
                         if button(ui, Icon::AddVertex, "Tambah titik", true) {
-                            piece.split_edge(i);
+                            split = Some(i);
                             self.vertex = i + 1;
                             self.selected_vertices.clear();
                             self.selected_vertices.insert(i + 1);
@@ -1974,6 +2042,9 @@ impl Admin {
                     ui.separator();
                 }
             }
+            if let Some(edge) = split {
+                d.work.split_edge_at(self.piece, edge, 0.5);
+            }
         } else {
             widgets::muted(ui, "Versi terbit (baca saja)");
             ui.separator();
@@ -2080,6 +2151,9 @@ impl Admin {
         }
         let tool = self.canvas.tool;
         let p = theme::palette(ui);
+        // Belah sisi dijalankan setelah pinjaman komponen selesai, lewat template agar
+        // jahitan ikut dipindahkan.
+        let mut split = None;
         let Some(d) = &mut self.draft else { return };
         if d.work.pieces.is_empty() {
             return;
@@ -2156,10 +2230,13 @@ impl Admin {
                 ),
             ]);
         }
-        let display_handles: Vec<Point> = handles
+        let mut display_handles: Vec<Point> = handles
             .iter()
             .map(|(_, point)| crate::canvas::shifted(*point, selected_shift))
             .collect();
+        if tool == Tool::SewEdit {
+            display_handles.extend(sew::handles(&d.work, &shifts, self.seam_selected));
+        }
         let world_of = |i: usize| -> Vec<Point> {
             pieces[i]
                 .polygon()
@@ -2209,11 +2286,11 @@ impl Admin {
             return;
         }
         self.draw.cancel();
-        if tool == Tool::Sew {
+        if tool.sews() {
             self.sew_input(ui, &frame, &shifts);
             return;
         }
-        self.sew_first = None;
+        self.sew.cancel();
         if tool == Tool::Rotate {
             self.turn(ui, &frame, &shifts, &selection);
             return;
@@ -2368,11 +2445,10 @@ impl Admin {
                             && distance <= HIT
                             && (0.02..0.98).contains(&t)
                         {
-                            if let Some(inserted) = piece.split_edge_at(index, t) {
-                                self.vertex = inserted;
-                                self.selected_vertices.clear();
-                                self.selected_vertices.insert(inserted);
-                            }
+                            split = Some((self.piece, index, t));
+                            self.vertex = index + 1;
+                            self.selected_vertices.clear();
+                            self.selected_vertices.insert(index + 1);
                         } else if let Some(index) = piece_under_pointer {
                             self.piece = index;
                             self.vertex = 0;
@@ -2469,12 +2545,77 @@ impl Admin {
             self.drag_vertices.clear();
             self.drag_bounds = None;
         }
+        if let Some((piece, edge, t)) = split {
+            d.work.split_edge_at(piece, edge, t);
+        }
+    }
+
+    fn model(&mut self, ui: &mut egui::Ui) {
+        let template = self
+            .draft
+            .as_ref()
+            .map(|d| &d.work)
+            .or(self.picked.as_ref().map(|p| &p.template));
+        if let Some(template) = template {
+            self.view3d.show(
+                ui,
+                template,
+                &HashSet::new(),
+                Some(self.piece),
+                self.seam_selected,
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sewing_edits_are_restored_by_draft_undo_and_redo() {
+        use garment_pattern::sewing::{self, Segment};
+        let base = garment_pattern::basic_tee_m();
+        let mut d = Draft {
+            saved: base.clone(),
+            work: base.clone(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+        };
+        let step = |d: &mut Draft, change: &dyn Fn(&mut Template)| {
+            let before = d.work.clone();
+            change(&mut d.work);
+            d.record(before);
+            d.work.clone()
+        };
+        let added = step(&mut d, &|t| {
+            sewing::add_sides(
+                t,
+                vec![Segment::part("front", "sisi_kanan", 0.0, 0.5)],
+                vec![Segment::part("back", "sisi_kiri", 0.5, 1.0)],
+                true,
+            )
+            .unwrap();
+        });
+        let split = step(&mut d, &|t| {
+            let edge = t.pieces[0]
+                .outline
+                .iter()
+                .position(|v| v.edge == "sisi_kanan")
+                .unwrap();
+            t.split_edge_at(0, edge, 0.25).unwrap();
+        });
+        assert_eq!(split.seams[0].a.len(), 2);
+        let removed = step(&mut d, &|t| t.seams.clear());
+        assert!(d.undo());
+        assert_eq!(d.work, split);
+        assert!(d.undo());
+        assert_eq!(d.work, added);
+        assert!(d.undo());
+        assert_eq!(d.work, base);
+        assert!(d.redo() && d.redo() && d.redo());
+        assert_eq!(d.work, removed);
+    }
 
     #[test]
     fn edge_hit_distance_is_measured_from_the_pointer() {

@@ -17,5 +17,6 @@ pub use model::{
     Template, Vertex,
 };
 pub use validate::{is_loadable, validate};
+pub mod assembly;
 pub mod sewing;
 pub mod shapes;

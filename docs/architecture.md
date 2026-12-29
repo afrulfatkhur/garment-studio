@@ -44,10 +44,14 @@ harus menaikkan `format_version` dan menyertakan migrasi dari v1.
 2. `garment-editor-2d`: transform artwork dalam koordinat pola (mm), perintah undo/redo.
 3. UI menggambar pola dengan `egui::Painter`; artwork sebagai tekstur wgpu.
 
-## Rencana 3D (belum dibuat)
-1. `garment-sewing` → `garment-mesh`: pasangan edge, triangulasi, UV dari koordinat pola.
-2. `garment-render`: menerima data mesh, digambar di viewport lewat `egui_wgpu::CallbackTrait`,
-   memakai device dan queue milik eframe. Satu render loop.
-3. `garment-physics` (XPBD) berjalan di thread terpisah, mengirim posisi vertex, tidak bergantung pada renderer.
+## 3D
+| Modul | Tanggung jawab |
+|---|---|
+| pattern `assembly` | Graf perakitan dari jahitan |
+| mesh `tess`, `service` | Triangulasi per panel di thread latar, cache per versi geometri, LOD |
+| mesh `arrange`, `camera` | Penataan panel (berdasarkan kategori/nama) dan kamera |
+| mesh `cloth` | Data partikel, constraint, dan jahitan untuk solver kelak |
+| app `view3d` | Render wgpu offscreen memakai device eframe |
 
-Crate dibuat saat ada isinya.
+`garment-app` → `garment-mesh` → `garment-pattern`.
+Belum ada solver fisika: tampilan 3D adalah penataan panel, bukan simulasi kain.

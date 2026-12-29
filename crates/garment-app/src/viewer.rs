@@ -4,9 +4,11 @@ use crate::{
     icons::Icon,
     status_bar,
     toolbar::{self, item, unavailable, Item, Tool},
+    view3d::{self, Mode, View3d},
     widgets::{self, Size},
 };
 use eframe::egui;
+use garment_mesh::camera::View;
 use garment_pattern::{geometry, Piece, Template};
 
 #[derive(Default)]
@@ -15,10 +17,21 @@ pub struct Viewer {
     selected: Option<usize>,
     /// Komponen yang disembunyikan (indeks).
     hidden: std::collections::HashSet<usize>,
+    mode: Mode,
+    view3d: View3d,
 }
 
-/// Alat artwork dan 3D yang belum ada; ditampilkan nonaktif dengan alasannya.
-fn planned() -> [Vec<Item<Tool>>; 2] {
+#[derive(Clone, Copy)]
+enum RailAction {
+    Use(Tool),
+    Show3d,
+    Look(View),
+    Reset,
+    Fit,
+}
+
+/// Alat artwork yang belum ada (nonaktif dengan alasannya) dan alat tampilan 3D.
+fn planned(mode: Mode) -> [Vec<Item<RailAction>>; 2] {
     macro_rules! later {
         ($icon:ident, $name:literal) => {
             unavailable(
@@ -40,12 +53,24 @@ fn planned() -> [Vec<Item<Tool>>; 2] {
             later!(Fill, "Warna isian"),
         ],
         vec![
-            later!(Orbit, "Putar kamera 3D"),
-            later!(CameraPan, "Geser kamera 3D"),
-            later!(CameraZoom, "Zoom kamera 3D"),
-            later!(CameraReset, "Atur ulang kamera"),
-            later!(ViewFront, "Tampak depan"),
-            later!(ViewBack, "Tampak belakang"),
+            item(
+                Icon::Orbit,
+                "Tampilan 3D: seret kiri memutar, kanan menggeser, roda zoom",
+                RailAction::Show3d,
+            )
+            .active(mode != Mode::Pattern),
+            item(
+                Icon::ViewFront,
+                "Tampak depan 3D",
+                RailAction::Look(View::Front),
+            ),
+            item(
+                Icon::ViewBack,
+                "Tampak belakang 3D",
+                RailAction::Look(View::Back),
+            ),
+            item(Icon::CameraZoom, "Paskan garmen di 3D", RailAction::Fit),
+            item(Icon::CameraReset, "Atur ulang kamera 3D", RailAction::Reset),
         ],
     ]
 }
@@ -55,33 +80,61 @@ impl Viewer {
     pub fn rail(&mut self, ctx: &egui::Context, project: bool) {
         let tool = self.canvas.tool;
         let mut groups = vec![vec![
-            item(Icon::Select, "Pilih komponen", Tool::Select).active(tool == Tool::Select),
+            item(
+                Icon::Select,
+                "Pilih komponen",
+                RailAction::Use(Tool::Select),
+            )
+            .active(tool == Tool::Select),
             unavailable(Icon::Node, "Edit titik — hanya di Pattern Designer"),
             unavailable(Icon::Move, "Pindahkan komponen — hanya di Pattern Designer"),
             item(
                 Icon::Pan,
                 "Geser kanvas (juga Spasi+seret / tombol tengah)",
-                Tool::Pan,
+                RailAction::Use(Tool::Pan),
             )
             .active(tool == Tool::Pan),
             item(
                 Icon::Zoom,
                 "Zoom: klik / Shift+klik (juga roda mouse)",
-                Tool::Zoom,
+                RailAction::Use(Tool::Zoom),
             )
             .active(tool == Tool::Zoom),
             unavailable(Icon::Measure, "Ukur — belum tersedia; lihat dok Pengukuran"),
         ]];
         if project {
-            groups.extend(planned());
+            groups.extend(planned(self.mode));
         }
-        if let Some(chosen) = toolbar::rail(ctx, &groups) {
-            self.canvas.tool = chosen;
+        let Some(chosen) = toolbar::rail(ctx, &groups) else {
+            return;
+        };
+        match chosen {
+            RailAction::Use(tool) => self.canvas.tool = tool,
+            RailAction::Show3d => {
+                self.mode = if self.mode == Mode::Pattern {
+                    Mode::Model
+                } else {
+                    Mode::Pattern
+                };
+                return;
+            }
+            RailAction::Look(view) => self.view3d.view(view),
+            RailAction::Reset => self.view3d.reset(),
+            RailAction::Fit => self.view3d.fit(),
+        }
+        if !matches!(chosen, RailAction::Use(_)) && self.mode == Mode::Pattern {
+            self.mode = Mode::Model;
         }
     }
 
     /// Kontrol toolbar atas untuk kanvas dan komponen terpilih.
     pub fn controls(&mut self, ui: &mut egui::Ui, template: &Template) {
+        let mode = self.mode;
+        view3d::mode_switch(ui, &mut self.mode);
+        if mode != self.mode {
+            self.canvas.fit();
+        }
+        ui.separator();
         if let Some((i, piece)) = self
             .selected
             .and_then(|i| template.pieces.get(i).map(|p| (i, p)))
@@ -200,6 +253,25 @@ impl Viewer {
     }
 
     pub fn canvas(&mut self, ui: &mut egui::Ui, template: &Template) {
+        match self.mode {
+            Mode::Pattern => self.pattern(ui, template),
+            Mode::Split => {
+                egui::SidePanel::right("viewer_split3d")
+                    .default_width(ui.available_width() * 0.5)
+                    .width_range(260.0..=ui.available_width() * 0.75)
+                    .show_inside(ui, |ui| self.model(ui, template));
+                self.pattern(ui, template);
+            }
+            Mode::Model => self.model(ui, template),
+        }
+    }
+
+    fn model(&mut self, ui: &mut egui::Ui, template: &Template) {
+        self.view3d
+            .show(ui, template, &self.hidden, self.selected, None);
+    }
+
+    fn pattern(&mut self, ui: &mut egui::Ui, template: &Template) {
         let shifts = layout(&template.pieces);
         let shown: Vec<usize> = (0..template.pieces.len())
             .filter(|i| !self.hidden.contains(i))

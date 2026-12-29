@@ -209,6 +209,19 @@ pub fn save(path: &Path, preference: egui::ThemePreference) {
     }
 }
 
+/// Warna pasangan jahit; nomor tetap ditulis sehingga tidak bergantung pada warna.
+pub fn seam_color(id: u32) -> Color32 {
+    const COLORS: [(u8, u8, u8); 5] = [
+        (214, 51, 132),
+        (16, 152, 104),
+        (217, 119, 6),
+        (124, 92, 230),
+        (8, 145, 178),
+    ];
+    let (r, g, b) = COLORS[id as usize % COLORS.len()];
+    Color32::from_rgb(r, g, b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

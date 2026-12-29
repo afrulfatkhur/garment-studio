@@ -1,0 +1,8 @@
+[package]
+name = "garment-mesh"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+
+[dependencies]
+garment-pattern = { path = "../garment-pattern" }

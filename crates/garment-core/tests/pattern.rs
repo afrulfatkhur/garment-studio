@@ -107,3 +107,31 @@ fn sewing_and_annotations_survive_save_and_reopen() {
     s.save(Some(&file), &r).unwrap();
     assert_eq!(load(&file).unwrap().pattern, Some(t));
 }
+
+#[test]
+fn segment_sewing_is_saved_as_format_4_and_reopens_identically() {
+    use garment_pattern::sewing::{self, Segment};
+    let mut t = basic_tee_m();
+    sewing::add_sides(
+        &mut t,
+        vec![
+            Segment::whole("sleeve-left", "kepala_depan"),
+            Segment::whole("sleeve-left", "kepala_belakang"),
+        ],
+        vec![
+            Segment::part("front", "kerung_kiri", 1.0, 0.0),
+            Segment::whole("back", "kerung_kiri"),
+        ],
+        true,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mn.gstudio");
+    let r = Recovery::start(&dir.path().join("rec")).unwrap();
+    let mut s = Session::from_template(t.clone());
+    s.save(Some(&file), &r).unwrap();
+    assert!(manifest(&file).contains("\"format_version\":4"));
+    let reopened = Session::open(&file).unwrap();
+    assert!(!reopened.is_dirty());
+    assert_eq!(reopened.project().pattern, Some(t));
+}

@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.89"
 [dependencies]
 garment-core = { path = "../garment-core" }
+garment-mesh = { path = "../garment-mesh" }
 garment-pattern = { path = "../garment-pattern" }
 eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts", "x11"] }
 anyhow = "1.0.105"
