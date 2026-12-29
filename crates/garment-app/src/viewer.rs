@@ -11,7 +11,8 @@ use crate::{
 use eframe::egui;
 use garment_mesh::camera::View;
 use garment_pattern::{
-    geometry, ArtworkAsset, ArtworkInstance, PanelStyle, Piece, Point, Template,
+    assembly::assemble, geometry, ArtworkAsset, ArtworkInstance, PanelStyle, Piece, PieceCategory,
+    Point, Template,
 };
 use rfd::FileDialog;
 use std::{collections::HashMap, io::Cursor};
@@ -155,14 +156,8 @@ fn artwork_quad(art: &ArtworkInstance) -> [Point; 4] {
     let cos = angle.cos();
     let sin = angle.sin();
     let corner = |sx: f64, sy: f64| {
-        let mut x = sx * art.width_mm * 0.5;
-        let mut y = sy * art.height_mm * 0.5;
-        if art.flip_x {
-            x = -x;
-        }
-        if art.flip_y {
-            y = -y;
-        }
+        let x = sx * art.width_mm * 0.5;
+        let y = sy * art.height_mm * 0.5;
         geometry::pt(cx + x * cos - y * sin, cy + x * sin + y * cos)
     };
     [
@@ -198,8 +193,11 @@ fn decode_image(path: &std::path::Path) -> anyhow::Result<(String, u32, u32, Vec
             .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
         return Ok(("image/png".into(), size.width(), size.height(), png));
     }
-    let decoded = image::load_from_memory(&bytes)?;
-    let rgba = decoded.to_rgba8();
+    let rgba = if bytes.starts_with(b"%PDF") {
+        decode_pdf(bytes)?
+    } else {
+        image::load_from_memory(&bytes)?.to_rgba8()
+    };
     let mime = match extension.as_str() {
         "jpg" | "jpeg" => "image/jpeg",
         _ => "image/png",
@@ -441,7 +439,7 @@ impl Viewer {
                                 .clicked()
                             {
                                 if let Some(path) = FileDialog::new()
-                                    .add_filter("Gambar", &["png", "jpg", "jpeg", "svg"])
+                                    .add_filter("Gambar", &["png", "jpg", "jpeg", "pdf", "svg"])
                                     .pick_file()
                                 {
                                     match decode_image(&path) {
@@ -604,6 +602,9 @@ impl Viewer {
                         if let Some(piece) = self.selected.and_then(|i| template.pieces.get(i)) {
                             let piece_id = piece.id.clone();
                             let before = template.clone();
+                            widgets::section(ui, "Posisi di 3D", true, |ui| {
+                                panel_role(ui, template, &piece_id);
+                            });
                             widgets::section(ui, "Warna panel", true, |ui| {
                                 if !template.panel_styles.iter().any(|s| s.piece_id == piece_id) {
                                     template.panel_styles.push(PanelStyle {
@@ -811,11 +812,7 @@ impl Viewer {
                                     1.0,
                                 ]
                             };
-                            egui::Color32::from_rgb(
-                                (mixed[0] * 255.0) as u8,
-                                (mixed[1] * 255.0) as u8,
-                                (mixed[2] * 255.0) as u8,
-                            )
+                            egui::Color32::from_rgb(mixed[0] as u8, mixed[1] as u8, mixed[2] as u8)
                         } else {
                             egui::Color32::from_rgba_unmultiplied(
                                 style.base_rgba[0],
@@ -978,6 +975,76 @@ impl Viewer {
     }
 }
 
+/// Pilihan bagian pakaian; dipakai bila nama komponen tidak menjelaskannya (misalnya dari PDF).
+fn panel_role(ui: &mut egui::Ui, template: &mut Template, piece_id: &str) {
+    let label = |c: PieceCategory| match c {
+        PieceCategory::Other => "Otomatis (dari nama)",
+        PieceCategory::FrontPanel => "Badan depan",
+        PieceCategory::BackPanel => "Badan belakang",
+        PieceCategory::LeftSleeve => "Lengan kiri",
+        PieceCategory::RightSleeve => "Lengan kanan",
+        PieceCategory::Collar => "Kerah",
+        PieceCategory::Cuff => "Manset",
+        PieceCategory::Pocket => "Saku",
+        PieceCategory::SidePanel => "Panel samping",
+    };
+    let Some(index) = template.pieces.iter().position(|p| p.id == piece_id) else {
+        return;
+    };
+    let current = template.pieces[index].category;
+    let mut chosen = current;
+    egui::ComboBox::from_id_salt("panel-role")
+        .selected_text(label(current))
+        .show_ui(ui, |ui| {
+            for c in PieceCategory::ALL {
+                ui.selectable_value(&mut chosen, c, label(c));
+            }
+        });
+    if chosen != current {
+        template.pieces[index].category = chosen;
+    }
+    let role = assemble(template).panels[index].role;
+    widgets::muted(ui, format!("Dipakai sebagai: {}", role.label()));
+}
+
+/// Halaman pertama PDF menjadi gambar dengan latar transparan.
+fn decode_pdf(bytes: Vec<u8>) -> anyhow::Result<image::RgbaImage> {
+    use hayro::hayro_syntax::Pdf;
+    let pdf = Pdf::new(std::sync::Arc::new(bytes))
+        .map_err(|e| anyhow::anyhow!("PDF tidak bisa dibaca: {e:?}"))?;
+    let page = pdf
+        .pages()
+        .iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("PDF tidak punya halaman"))?;
+    let (w, h) = page.render_dimensions();
+    let scale = 3000.0 / w.max(h).max(1.0);
+    let pixmap = hayro::render(
+        page,
+        &hayro::RenderCache::new(),
+        &Default::default(),
+        &Default::default(),
+        &hayro::PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            ..Default::default()
+        },
+    );
+    let (width, height) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
+    let mut pixels = pixmap.data_as_u8_slice().to_vec();
+    // hayro memakai alfa terkali; simpan sebagai alfa lurus.
+    for p in pixels.as_chunks_mut::<4>().0 {
+        let a = u32::from(p[3]);
+        if a > 0 && a < 255 {
+            for c in &mut p[..3] {
+                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    image::RgbaImage::from_raw(width, height, pixels)
+        .ok_or_else(|| anyhow::anyhow!("Raster PDF gagal"))
+}
+
 fn properties(ui: &mut egui::Ui, piece: &Piece) {
     let poly = piece.polygon();
     let (lo, hi) = piece.bounds();
@@ -1005,4 +1072,21 @@ fn properties(ui: &mut egui::Ui, piece: &Piece) {
                 }
             });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_artwork_keeps_proportion_and_transparency() {
+        let pdf = crate::design::export(&garment_pattern::basic_tee_m()).unwrap();
+        let sheet = crate::design::sheet(&garment_pattern::basic_tee_m());
+        let image = decode_pdf(pdf).unwrap();
+        let ratio = f64::from(image.width()) / f64::from(image.height());
+        assert!((ratio - sheet.width / sheet.height).abs() < 0.01);
+        // Halaman tanpa isian tetap transparan.
+        assert_eq!(image.get_pixel(2, 2).0[3], 0);
+        assert!(decode_pdf(b"%PDF rusak".to_vec()).is_err());
+    }
 }

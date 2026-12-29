@@ -49,6 +49,8 @@ pub struct Panel {
     pub normals: Vec<Vec3>,
     /// Sisi tepi (pasangan indeks titik, kecil dulu) yang tersambung jahitan.
     pub sewn: HashSet<(u32, u32)>,
+    /// Simpul las tiap titik; titik berpasangan pada jahitan berbagi nomor yang sama.
+    pub nodes: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -641,6 +643,7 @@ fn solve(
             positions: at,
             normals: ids.iter().map(|&v| normal[v]).collect(),
             sewn,
+            nodes: ids.clone(),
         }));
     }
     Solved {
@@ -651,7 +654,7 @@ fn solve(
 }
 
 /// Normal per simpul dari segitiga yang arahnya ke luar.
-fn node_normals(position: &[Vec3], faces: &[[usize; 3]]) -> Vec<Vec3> {
+pub(crate) fn node_normals(position: &[Vec3], faces: &[[usize; 3]]) -> Vec<Vec3> {
     let mut normal = vec![[0.0_f32; 3]; position.len()];
     for &ids in faces {
         let [p, q, r] = ids.map(|v| position[v]);

@@ -1,7 +1,7 @@
 //! Viewport 3D. Garmen dirakit di thread latar (`garment_mesh::garment`); di sini hanya diberi
 //! ketebalan, diunggah per panel yang berubah, dan digambar ke tekstur sendiri (depth + MSAA)
 //! lewat device eframe. Ini rakitan kaku, BUKAN simulasi kain.
-use crate::theme;
+use crate::{texture, theme};
 use eframe::{
     egui::{self, Color32},
     egui_wgpu::RenderState,
@@ -11,6 +11,7 @@ use garment_mesh::{
     camera::{self, Camera, Vec3, View},
     cloth::Fabric,
     garment::Garment,
+    pose,
     service::{GarmentService, Lod},
     solid::{self, SurfaceMesh},
 };
@@ -23,32 +24,59 @@ use std::collections::{HashMap, HashSet};
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
-/// Float per titik: posisi, normal, warna.
-const STRIDE: usize = 9;
+/// Float per titik: posisi, normal, warna, UV desain, koordinat pola (mm).
+const STRIDE: usize = 13;
+/// UV untuk permukaan tanpa desain. Jauh di luar 0..1 karena UV di tepi segitiga bisa
+/// terekstrapolasi sedikit di bawah nol saat MSAA.
+const PLAIN: [f32; 2] = [-10.0, -10.0];
 
 const SHADER: &str = "
 struct Frame { view: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> }
 @group(0) @binding(0) var<uniform> frame: Frame;
+@group(1) @binding(0) var design: texture_2d<f32>;
+@group(1) @binding(1) var design_sampler: sampler;
 struct Out {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) color: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) mm: vec2<f32>,
+    @location(4) world: vec3<f32>,
 }
 @vertex fn vs(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>,
-              @location(2) color: vec3<f32>) -> Out {
+              @location(2) color: vec3<f32>, @location(3) uv: vec2<f32>,
+              @location(4) mm: vec2<f32>) -> Out {
     var p = position;
     // Benang dan tepi (normal nol) digeser sedikit ke arah mata agar tidak tertimbun kain.
     if dot(normal, normal) < 0.25 {
         p += normalize(frame.eye.xyz - p) * (5.0 + frame.light.w);
     }
-    return Out(frame.view * vec4<f32>(p, 1.0), normal, color);
+    return Out(frame.view * vec4<f32>(p, 1.0), normal, color, uv, mm, position);
 }
 @fragment fn fs(in: Out) -> @location(0) vec4<f32> {
-    var shade = 1.0;
-    if dot(in.normal, in.normal) > 0.25 {
-        shade = 0.38 + 0.62 * abs(dot(normalize(in.normal), frame.light.xyz));
+    let sampled = textureSample(design, design_sampler, in.uv).rgb;
+    let weave_width = max(fwidth(in.mm.x), fwidth(in.mm.y));
+    var color = in.color;
+    if in.uv.x > -5.0 {
+        color *= sampled;
     }
-    return vec4<f32>(in.color * shade, 1.0);
+    if dot(in.normal, in.normal) < 0.25 {
+        return vec4<f32>(color, 1.0);
+    }
+    let view = normalize(frame.eye.xyz - in.world);
+    var n = normalize(in.normal);
+    if dot(n, view) < 0.0 {
+        n = -n;
+    }
+    // Cahaya lembut: langit dari atas, lampu utama dekat mata, pengisi dari samping.
+    let sky = mix(0.50, 0.64, n.y * 0.5 + 0.5);
+    let key = max(dot(n, frame.light.xyz), 0.0);
+    var shade = sky + 0.40 * key * key + 0.04 * max(n.x, 0.0);
+    // Anyaman jersey: hanya tampak saat cukup dekat agar tidak berkerlip.
+    let knit = sin(in.mm.x * 2.6) * sin(in.mm.y * 2.6);
+    shade *= 1.0 + 0.045 * knit * clamp(1.0 - weave_width * 0.9, 0.0, 1.0);
+    let sheen = pow(1.0 - max(dot(n, view), 0.0), 3.0) * 0.05;
+    return vec4<f32>(color * min(shade, 1.02) + vec3<f32>(sheen), 1.0);
 }
 ";
 
@@ -102,8 +130,16 @@ struct Buffer {
     count: u32,
 }
 
+struct Design {
+    stamp: String,
+    bind: wgpu::BindGroup,
+    /// Warna rata-rata desain, dipakai untuk sisi dalam kain.
+    average: Color32,
+}
+
 struct Panel {
     stamp: String,
+    textured: bool,
     vertices: Buffer,
     indices: Buffer,
 }
@@ -124,6 +160,11 @@ struct Gpu {
     target: Option<Target>,
     panels: HashMap<String, Panel>,
     threads: Option<Buffer>,
+    sampler: wgpu::Sampler,
+    texture_layout: wgpu::BindGroupLayout,
+    /// Tekstur 1×1 untuk benang dan panel tanpa desain.
+    blank: wgpu::BindGroup,
+    textures: HashMap<String, Design>,
 }
 
 /// Ketebalan tampilan panel (mm); hanya untuk pratinjau, tidak disimpan di project.
@@ -135,20 +176,27 @@ impl Default for Thickness {
     }
 }
 
-/// Sisi dalam dan dinding tepi digelapkan agar ketebalan terbaca.
-fn vertex_data(surface: &SurfaceMesh, color: [f32; 3]) -> Vec<f32> {
+/// Sisi dalam dan dinding tepi digelapkan agar ketebalan terbaca. Dengan `design`, sisi luar
+/// dan dinding tepi memakai tekstur komponen; sisi dalam memakai `color`.
+fn vertex_data(surface: &SurfaceMesh, color: [f32; 3], design: bool, size: [f32; 2]) -> Vec<f32> {
     let mut data = Vec::with_capacity(surface.positions.len() * STRIDE);
     for (i, (p, n)) in surface.positions.iter().zip(&surface.normals).enumerate() {
+        let inner = surface.inner.contains(&i);
         let k = if surface.outer.contains(&i) {
             1.0
-        } else if surface.inner.contains(&i) {
+        } else if inner {
             0.55
         } else {
-            0.75
+            0.8
         };
+        let textured = design && !inner;
+        let tint = if textured { [1.0; 3] } else { color };
+        let uv = surface.uvs[i];
         data.extend(*p);
         data.extend(*n);
-        data.extend(camera::scale(color, k));
+        data.extend(camera::scale(tint, k));
+        data.extend(if textured { uv } else { PLAIN });
+        data.extend([uv[0] * size[0], uv[1] * size[1]]);
     }
     data
 }
@@ -171,13 +219,27 @@ fn bounds(garment: &Garment) -> (Vec3, Vec3) {
     (lo, hi)
 }
 
+struct Arm(f32);
+
+impl Default for Arm {
+    fn default() -> Self {
+        Self(pose::RELAXED)
+    }
+}
+
 #[derive(Default)]
 pub struct View3d {
     camera: Camera,
     quality: Quality,
     fast: bool,
     thickness: Thickness,
-    hide_threads: bool,
+    show_threads: bool,
+    /// Tampilkan warna peran panel alih-alih desain.
+    role_colors: bool,
+    arm: Arm,
+    images: texture::Images,
+    /// Rakitan dalam pose lengan terpilih, untuk revisi tertentu.
+    posed: Option<(u64, f32, Garment)>,
     service: Option<GarmentService>,
     gpu: Option<Gpu>,
     /// Peran panel untuk rakitan pada revisi tertentu.
@@ -241,6 +303,8 @@ fn ribbon(out: &mut Vec<f32>, line: &[Vec3], width: f32, color: [f32; 3]) {
                 out.extend(corners[i]);
                 out.extend([0.0; 3]);
                 out.extend(color);
+                out.extend(PLAIN);
+                out.extend([0.0; 2]);
             }
         }
     }
@@ -266,7 +330,7 @@ fn threads(garment: &Garment, shown: &[bool], selected_seam: Option<u32>, seams:
         open.sort_unstable();
         for (a, b) in open {
             let line = [a, b].map(|v| panel.positions[v as usize]);
-            ribbon(&mut out, &line, 2.0, edge);
+            ribbon(&mut out, &line, if seams { 2.0 } else { 1.2 }, edge);
         }
     }
     if !seams {
@@ -287,6 +351,62 @@ fn threads(garment: &Garment, shown: &[bool], selected_seam: Option<u32>, seams:
         ribbon(&mut out, &line, width, color);
     }
     out
+}
+
+/// Unggah tekstur beserta mipmap-nya.
+fn upload(
+    state: &RenderState,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    levels: &[image::RgbaImage],
+) -> wgpu::BindGroup {
+    let extent = |image: &image::RgbaImage| wgpu::Extent3d {
+        width: image.width(),
+        height: image.height(),
+        depth_or_array_layers: 1,
+    };
+    let texture = state.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("design"),
+        size: extent(&levels[0]),
+        mip_level_count: levels.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: COLOR_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (mip_level, image) in levels.iter().enumerate() {
+        state.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: mip_level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            image.as_raw(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(image.width() * 4),
+                rows_per_image: None,
+            },
+            extent(image),
+        );
+    }
+    let view = texture.create_view(&Default::default());
+    state.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("design"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }
 
 impl Gpu {
@@ -323,12 +443,45 @@ impl Gpu {
                 resource: uniform.as_entire_binding(),
             }],
         });
+        let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("design"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("design"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
+        let white = image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]));
+        let blank = upload(&state, &texture_layout, &sampler, &[white]);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[&layout],
+            bind_group_layouts: &[&layout, &texture_layout],
             push_constant_ranges: &[],
         });
-        let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3];
+        let attributes = wgpu::vertex_attr_array![
+            0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2, 4 => Float32x2
+        ];
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("garment3d"),
             layout: Some(&pipeline_layout),
@@ -371,6 +524,10 @@ impl Gpu {
             target: None,
             panels: HashMap::new(),
             threads: None,
+            sampler,
+            texture_layout,
+            blank,
+            textures: HashMap::new(),
         }
     }
 
@@ -498,12 +655,15 @@ impl Gpu {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind, &[]);
-            for panel in self.panels.values() {
+            for (id, panel) in &self.panels {
+                let design = self.textures.get(id).filter(|_| panel.textured);
+                pass.set_bind_group(1, design.map_or(&self.blank, |d| &d.bind), &[]);
                 pass.set_vertex_buffer(0, panel.vertices.data.slice(..));
                 pass.set_index_buffer(panel.indices.data.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..panel.indices.count, 0, 0..1);
             }
             if let Some(lines) = self.threads.as_ref().filter(|b| b.count > 0) {
+                pass.set_bind_group(1, &self.blank, &[]);
                 pass.set_vertex_buffer(0, lines.data.slice(..));
                 pass.draw(0..lines.count, 0..1);
             }
@@ -564,10 +724,34 @@ impl View3d {
                     .suffix(" mm"),
             )
             .on_hover_text("Ketebalan panel pada pratinjau 3D");
-            let mut show = !self.hide_threads;
-            if ui.checkbox(&mut show, "Benang jahit").changed() {
-                self.hide_threads = !show;
+            ui.checkbox(&mut self.show_threads, "Benang jahit");
+            let mut design = !self.role_colors;
+            if ui
+                .checkbox(&mut design, "Desain")
+                .on_hover_text("Matikan untuk melihat warna tiap komponen")
+                .changed()
+            {
+                self.role_colors = !design;
             }
+        });
+        ui.horizontal(|ui| {
+            let preset = pose::PRESETS
+                .iter()
+                .find(|(_, a)| *a == self.arm.0)
+                .map_or("Manual", |(name, _)| name);
+            egui::ComboBox::from_id_salt("arm-pose")
+                .selected_text(format!("Lengan: {preset}"))
+                .show_ui(ui, |ui| {
+                    for (name, angle) in pose::PRESETS {
+                        ui.selectable_value(&mut self.arm.0, angle, name);
+                    }
+                });
+            ui.add(
+                egui::Slider::new(&mut self.arm.0, pose::MIN_ANGLE..=pose::MAX_ANGLE)
+                    .step_by(1.0)
+                    .suffix("°"),
+            )
+            .on_hover_text("Sudut lengan: 0° lurus ke samping, makin besar makin turun");
         });
     }
 
@@ -643,6 +827,14 @@ impl View3d {
         let Some((_, assembly)) = &self.assembly else {
             return;
         };
+        let angle = self.arm.0;
+        if !matches!(&self.posed, Some((r, a, _)) if *r == revision && *a == angle) {
+            let roles: Vec<Role> = assembly.panels.iter().map(|p| p.role).collect();
+            self.posed = Some((revision, angle, pose::apply(garment, &roles, angle)));
+        }
+        let Some((_, _, garment)) = &self.posed else {
+            return;
+        };
         let identity = (template.id.clone(), template.version);
         if self.fit || self.fitted_for.as_ref() != Some(&identity) {
             let (lo, hi) = bounds(garment);
@@ -677,21 +869,76 @@ impl View3d {
                     continue;
                 }
             };
-            let mut color = role_color(assembly.panels[i].role);
-            if selected_piece.is_some() && selected_piece == index_of(&piece.id) {
-                // Sedikit lebih terang agar warna peran tetap terbaca.
-                color = color.lerp_to_gamma(Color32::WHITE, 0.22);
-            }
+            let role = assembly.panels[i].role;
+            let current = index_of(&piece.id).map(|k| &template.pieces[k]);
+            let design = !self.role_colors;
+            let color = if design {
+                linear(Color32::from_rgb(
+                    texture::FABRIC[0],
+                    texture::FABRIC[1],
+                    texture::FABRIC[2],
+                ))
+            } else {
+                let mut c = role_color(role);
+                if selected_piece.is_some() && selected_piece == index_of(&piece.id) {
+                    // Sedikit lebih terang agar warna peran tetap terbaca.
+                    c = c.lerp_to_gamma(Color32::WHITE, 0.22);
+                }
+                linear(c)
+            };
             alive.insert(piece.id.clone());
-            // Hanya panel yang rakitan, warna, atau ketebalannya berubah yang diunggah ulang.
-            let stamp = format!("{revision}{color:?}{thickness}");
+            if let Some(current) = current.filter(|_| design) {
+                // Saat tombol tetikus ditahan (mengubah desain), pakai tekstur ringan dulu.
+                let side = if ui.input(|i| i.pointer.any_down()) {
+                    512
+                } else {
+                    texture::MAX_SIDE
+                };
+                let stamp = texture::stamp(template, current);
+                let fresh = gpu.textures.get(&piece.id).is_some_and(|old| {
+                    old.stamp
+                        .strip_prefix(&stamp)
+                        .and_then(|size| size.parse::<u32>().ok())
+                        .is_some_and(|size| size >= side)
+                });
+                if !fresh {
+                    let image =
+                        texture::compose(template, current, &mut self.images, side, &mut failed);
+                    let levels = texture::mipmaps(image);
+                    let bind = upload(&gpu.state, &gpu.texture_layout, &gpu.sampler, &levels);
+                    // Tingkat mipmap terakhir (1×1) adalah rata-rata seluruh desain.
+                    let [r, g, b, _] = levels[levels.len() - 1].get_pixel(0, 0).0;
+                    let design = Design {
+                        stamp: format!("{stamp}{side}"),
+                        bind,
+                        average: Color32::from_rgb(r, g, b),
+                    };
+                    gpu.textures.insert(piece.id.clone(), design);
+                    changed = true;
+                }
+            }
+            let color = match gpu.textures.get(&piece.id) {
+                Some(d) if design => linear(d.average),
+                _ => color,
+            };
+            // Kerah dibuat lebih tebal agar terbaca sebagai rib.
+            let depth = if role == Role::Collar {
+                thickness * 3.0
+            } else {
+                thickness
+            };
+            // Hanya panel yang rakitan, pose, warna, atau ketebalannya berubah yang diunggah ulang.
+            let stamp = format!("{revision}{angle}{design}{color:?}{depth}");
             if gpu.panels.get(&piece.id).is_some_and(|p| p.stamp == stamp) {
                 continue;
             }
-            let surface = solid::build(panel, piece.bounds(), thickness);
-            let data = vertex_data(&surface, linear(color));
+            let surface = solid::build(panel, piece.bounds(), depth);
+            let (lo, hi) = piece.bounds();
+            let size = [(hi.x - lo.x) as f32, (hi.y - lo.y) as f32];
+            let data = vertex_data(&surface, color, design, size);
             let buffers = Panel {
                 stamp,
+                textured: design,
                 vertices: gpu.buffer(
                     &bytes(&data, f32::to_le_bytes),
                     wgpu::BufferUsages::VERTEX,
@@ -716,12 +963,12 @@ impl View3d {
             (rect.height() * ppp).round().clamp(1.0, 4096.0) as u32,
         ];
         let lines_key = format!(
-            "{revision}{shown:?}{:?}{}",
-            selected_seam, self.hide_threads
+            "{revision}{angle}{shown:?}{:?}{}",
+            selected_seam, self.show_threads
         );
         let key = format!("{lines_key}{:?}{dark}{size:?}", self.camera);
         if gpu.threads.is_none() || !self.drawn.starts_with(&lines_key) {
-            let data = threads(garment, &shown, selected_seam, !self.hide_threads);
+            let data = threads(garment, &shown, selected_seam, self.show_threads);
             gpu.threads = Some(gpu.buffer(
                 &bytes(&data, f32::to_le_bytes),
                 wgpu::BufferUsages::VERTEX,
@@ -766,7 +1013,7 @@ impl View3d {
             note.push(format!("… dan {more} catatan jahitan lain"));
         }
         if !failed.is_empty() {
-            note.push(format!("Tidak bisa dibuat 3D — {}", failed.join("; ")));
+            note.push(format!("Tidak bisa ditampilkan — {}", failed.join("; ")));
         }
         if busy {
             note.push("Merakit ulang…".to_owned());

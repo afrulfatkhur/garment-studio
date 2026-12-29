@@ -35,6 +35,7 @@ pub fn build(panel: &Panel, bounds: (Point, Point), thickness_mm: f32) -> Surfac
         positions: mid,
         normals,
         sewn,
+        ..
     } = panel;
     // Segitiga pola berputar positif dengan y ke bawah; dari luar urutannya a, c, b.
     let faces: Vec<[u32; 3]> = mesh.triangles.iter().map(|&[a, b, c]| [a, c, b]).collect();

@@ -9,6 +9,7 @@ mod icons;
 mod logging;
 mod status_bar;
 mod templates;
+mod texture;
 mod theme;
 mod toolbar;
 mod transform;
