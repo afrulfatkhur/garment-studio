@@ -1,4 +1,5 @@
 //! Viewer baca-saja: rel alat, dok komponen dan properti, serta kanvas.
+use crate::design;
 use crate::{
     canvas::{layout, shifted, Canvas},
     icons::Icon,
@@ -25,6 +26,7 @@ pub struct Viewer {
     undo: Vec<Template>,
     redo: Vec<Template>,
     textures: HashMap<String, egui::TextureHandle>,
+    design_message: Option<String>,
     import_error: Option<String>,
     selected_artwork: Option<String>,
 }
@@ -40,6 +42,7 @@ impl Default for Viewer {
             undo: Vec::new(),
             redo: Vec::new(),
             textures: HashMap::new(),
+            design_message: None,
             import_error: None,
             selected_artwork: None,
         }
@@ -208,6 +211,53 @@ fn decode_image(path: &std::path::Path) -> anyhow::Result<(String, u32, u32, Vec
 }
 
 impl Viewer {
+    fn corel(&mut self, ui: &mut egui::Ui, template: &mut Template) {
+        if widgets::button(ui, Icon::Publish, "1. Ekspor pola ke PDF").clicked() {
+            let file = format!("{} {}.pdf", template.name, template.size);
+            if let Some(path) = FileDialog::new()
+                .add_filter("PDF", &["pdf"])
+                .set_file_name(file)
+                .save_file()
+            {
+                self.design_message = Some(
+                    match design::export(template)
+                        .and_then(|bytes| Ok(std::fs::write(&path, bytes)?))
+                    {
+                        Ok(()) => {
+                            "PDF diekspor. Desain di atas pola tanpa mengubah ukuran halaman."
+                                .into()
+                        }
+                        Err(e) => format!("Ekspor gagal: {e:#}"),
+                    },
+                );
+            }
+        }
+        if widgets::primary(ui, Icon::ImportImage, "2. Impor desain dari Corel", true).clicked() {
+            if let Some(path) = FileDialog::new()
+                .add_filter("PDF atau gambar", &["pdf", "png", "jpg", "jpeg"])
+                .pick_file()
+            {
+                let before = template.clone();
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let result = std::fs::read(&path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|bytes| design::import(template, bytes, stamp));
+                self.design_message = Some(match result {
+                    Ok(count) => {
+                        self.record(before);
+                        format!("Desain menempel di {count} komponen.")
+                    }
+                    Err(e) => format!("Impor gagal: {e:#}"),
+                });
+            }
+        }
+        if let Some(message) = &self.design_message {
+            ui.label(message);
+        }
+    }
+
     fn record(&mut self, before: Template) {
         // Dipanggil hanya saat aksi artwork berubah, bukan saat pola geometri diedit.
         self.undo.push(before);
@@ -382,6 +432,9 @@ impl Viewer {
                             {
                                 self.redo(template);
                             }
+                        });
+                        widgets::section(ui, "Desain dari Corel", true, |ui| {
+                            self.corel(ui, template);
                         });
                         widgets::section(ui, "Artwork", true, |ui| {
                             if widgets::primary(ui, Icon::ImportImage, "Impor gambar", true)
@@ -722,16 +775,14 @@ impl Viewer {
                 .iter()
                 .find(|s| s.piece_id == piece.id)
             {
-                let poly = piece
-                    .polygon()
-                    .into_iter()
-                    .map(|p| shifted(p, *shift))
-                    .collect::<Vec<_>>();
+                // Gradasi dan tekstur dihitung pada koordinat komponen; geseran
+                // hanya dipakai saat memetakan ke layar.
+                let poly = piece.polygon();
                 let mut mesh = egui::Mesh::default();
                 for triangle in geometry::triangulate(&poly) {
                     for index in triangle {
                         let p = poly[index];
-                        let screen = frame.screen(p);
+                        let screen = frame.screen(shifted(p, *shift));
                         let color = if let Some(gradient) = &style.gradient {
                             let mixed = if gradient.angle_deg.cos().abs()
                                 >= gradient.angle_deg.sin().abs()
@@ -813,7 +864,7 @@ impl Viewer {
                                     let v = ((p.y - lo.y) / (hi.y - lo.y).max(1.0)).clamp(0.0, 1.0)
                                         as f32;
                                     mesh.vertices.push(egui::epaint::Vertex {
-                                        pos: frame.screen(p),
+                                        pos: frame.screen(shifted(p, *shift)),
                                         uv: egui::pos2(u, v),
                                         color: egui::Color32::WHITE,
                                     });
@@ -864,11 +915,8 @@ impl Viewer {
                 if piece.id != art.piece_id {
                     continue;
                 }
-                let poly = piece
-                    .polygon()
-                    .into_iter()
-                    .map(|p| shifted(p, *shift))
-                    .collect::<Vec<_>>();
+                // Artwork disimpan dalam koordinat komponen.
+                let poly = piece.polygon();
                 let mut mesh = egui::Mesh::with_texture(texture.id());
                 for triangle in geometry::triangulate(&poly) {
                     let subject =
@@ -897,7 +945,7 @@ impl Viewer {
                             if art.flip_y { 1.0 - v as f32 } else { v as f32 },
                         );
                         mesh.vertices.push(egui::epaint::Vertex {
-                            pos: frame.screen(*p),
+                            pos: frame.screen(shifted(*p, *shift)),
                             uv,
                             color: egui::Color32::from_white_alpha(
                                 (art.opacity.clamp(0.0, 1.0) * 255.0) as u8,

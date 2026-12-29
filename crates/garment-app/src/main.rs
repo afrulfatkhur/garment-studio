@@ -3,6 +3,7 @@
 mod admin;
 mod app;
 mod canvas;
+mod design;
 mod draw;
 mod icons;
 mod logging;
