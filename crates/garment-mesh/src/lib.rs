@@ -4,4 +4,5 @@ pub mod arrange;
 pub mod camera;
 pub mod cloth;
 pub mod service;
+pub mod solid;
 pub mod tess;

@@ -1,6 +1,6 @@
 //! Cache mesh per panel. Hanya panel yang geometrinya berubah yang dihitung ulang, di thread
 //! terpisah; hasil yang sudah usang dibuang.
-use crate::tess::{self, PanelMesh};
+use crate::tess::{self, MeshError, PanelMesh};
 use garment_pattern::{Piece, Point};
 use std::{
     collections::{hash_map::DefaultHasher, HashMap, HashSet},
@@ -76,7 +76,7 @@ pub struct Job {
 pub struct Built {
     key: Key,
     hash: u64,
-    mesh: PanelMesh,
+    mesh: Result<PanelMesh, MeshError>,
 }
 
 fn build(job: Job) -> Built {
@@ -115,7 +115,7 @@ pub struct Stats {
 }
 
 pub struct MeshService {
-    cache: HashMap<Key, (u64, Arc<PanelMesh>)>,
+    cache: HashMap<Key, (u64, Result<Arc<PanelMesh>, MeshError>)>,
     wanted: HashMap<Key, u64>,
     jobs: Sender<Job>,
     results: Receiver<Built>,
@@ -172,8 +172,12 @@ impl MeshService {
             return;
         }
         self.wanted.remove(&built.key);
+        if built.mesh.is_err() {
+            // Mesh lama dari geometri sebelumnya tidak boleh tampil sebagai pengganti.
+            self.cache.retain(|k, _| k.0 != built.key.0);
+        }
         self.cache
-            .insert(built.key, (built.hash, Arc::new(built.mesh)));
+            .insert(built.key, (built.hash, built.mesh.map(Arc::new)));
         self.stats.accepted += 1;
         self.revision += 1;
     }
@@ -193,7 +197,12 @@ impl MeshService {
         [lod, Lod::Medium, Lod::Low, Lod::High]
             .into_iter()
             .find_map(|l| self.cache.get(&(id.to_owned(), l)))
-            .map(|c| &c.1)
+            .and_then(|c| c.1.as_ref().ok())
+    }
+
+    /// Alasan panel tidak bisa dibuat menjadi mesh pada LOD ini.
+    pub fn error(&self, id: &str, lod: Lod) -> Option<MeshError> {
+        self.cache.get(&(id.to_owned(), lod))?.1.clone().err()
     }
 }
 
@@ -256,5 +265,25 @@ mod tests {
         assert_eq!(Lod::for_zoom(0.7), Lod::Medium);
         assert_eq!(Lod::for_zoom(0.1), Lod::Low);
         assert!(Lod::High.spacing() < Lod::Low.spacing());
+    }
+
+    #[test]
+    fn a_broken_outline_reports_an_error_instead_of_showing_the_old_mesh() {
+        let mut piece = basic_tee_m().pieces[4].clone();
+        let mut s = MeshService::new(|| {});
+        s.request(std::slice::from_ref(&piece), Lod::Low);
+        settle(&mut s);
+        assert!(s.get(&piece.id, Lod::Low).is_some());
+        // Tukar dua sudut: kerah menjadi bentuk dasi kupu-kupu.
+        let corner = piece.outline[0].point;
+        piece.outline[0].point = piece.outline[1].point;
+        piece.outline[1].point = corner;
+        s.request(std::slice::from_ref(&piece), Lod::Low);
+        settle(&mut s);
+        assert!(s.get(&piece.id, Lod::Low).is_none());
+        assert_eq!(
+            s.error(&piece.id, Lod::Low),
+            Some(MeshError::SelfIntersects)
+        );
     }
 }

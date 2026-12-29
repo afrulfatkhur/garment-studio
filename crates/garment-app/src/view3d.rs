@@ -10,7 +10,9 @@ use eframe::{
 use garment_mesh::{
     arrange::{arrange, Placement},
     camera::{self, Camera, Vec3, View},
+    cloth::Fabric,
     service::{geometry_hash, Lod, MeshService},
+    solid::{self, SurfaceMesh},
 };
 use garment_pattern::{
     assembly::{assemble, Assembly, Role},
@@ -37,7 +39,7 @@ struct Out {
     var p = position;
     // Benang dan tepi (normal nol) digeser sedikit ke arah mata agar tidak tertimbun kain.
     if dot(normal, normal) < 0.25 {
-        p += normalize(frame.eye.xyz - p) * 5.0;
+        p += normalize(frame.eye.xyz - p) * (5.0 + frame.light.w);
     }
     return Out(frame.view * vec4<f32>(p, 1.0), normal, color);
 }
@@ -124,6 +126,33 @@ struct Gpu {
     threads: Option<Buffer>,
 }
 
+/// Ketebalan tampilan panel (mm); hanya untuk pratinjau, tidak disimpan di project.
+struct Thickness(f32);
+
+impl Default for Thickness {
+    fn default() -> Self {
+        Self(Fabric::default().thickness_mm)
+    }
+}
+
+/// Sisi dalam dan dinding tepi digelapkan agar ketebalan terbaca.
+fn vertex_data(surface: &SurfaceMesh, color: [f32; 3]) -> Vec<f32> {
+    let mut data = Vec::with_capacity(surface.positions.len() * STRIDE);
+    for (i, (p, n)) in surface.positions.iter().zip(&surface.normals).enumerate() {
+        let k = if surface.outer.contains(&i) {
+            1.0
+        } else if surface.inner.contains(&i) {
+            0.55
+        } else {
+            0.75
+        };
+        data.extend(*p);
+        data.extend(*n);
+        data.extend(camera::scale(color, k));
+    }
+    data
+}
+
 struct Scene {
     template: Template,
     assembly: Assembly,
@@ -173,6 +202,7 @@ pub struct View3d {
     camera: Camera,
     quality: Quality,
     fast: bool,
+    thickness: Thickness,
     hide_threads: bool,
     service: Option<MeshService>,
     gpu: Option<Gpu>,
@@ -461,7 +491,7 @@ impl Gpu {
         });
     }
 
-    fn render(&self, camera: &Camera, background: Color32) {
+    fn render(&self, camera: &Camera, background: Color32, thickness: f32) {
         let Some(target) = &self.target else { return };
         let aspect = target.size[0] as f32 / target.size[1] as f32;
         let eye = camera.eye();
@@ -469,7 +499,14 @@ impl Gpu {
         let light = camera::normalize(camera::add(view, [0.25, 0.45, 0.0]));
         let mut uniform: Vec<f32> = camera.view_projection(aspect).concat();
         uniform.extend([
-            light[0], light[1], light[2], 0.0, eye[0], eye[1], eye[2], 0.0,
+            light[0],
+            light[1],
+            light[2],
+            thickness / 2.0,
+            eye[0],
+            eye[1],
+            eye[2],
+            0.0,
         ]);
         self.state
             .queue
@@ -566,6 +603,14 @@ impl View3d {
                         }
                     });
             });
+            ui.add(
+                egui::DragValue::new(&mut self.thickness.0)
+                    .range(0.0..=10.0)
+                    .speed(0.1)
+                    .prefix("Tebal ")
+                    .suffix(" mm"),
+            )
+            .on_hover_text("Ketebalan panel pada pratinjau 3D");
             let mut show = !self.hide_threads;
             if ui.checkbox(&mut show, "Benang jahit").changed() {
                 self.hide_threads = !show;
@@ -643,11 +688,15 @@ impl View3d {
         let Some(gpu) = &mut self.gpu else { return };
         let mut changed = false;
         let mut alive = HashSet::new();
+        let mut failed = Vec::new();
         for (i, piece) in template.pieces.iter().enumerate() {
             if hidden.contains(&i) || !piece.visible {
                 continue;
             }
             let Some(mesh) = service.get(&piece.id, lod) else {
+                if let Some(error) = service.error(&piece.id, lod) {
+                    failed.push(format!("{}: {}", piece.name, error.label()));
+                }
                 continue;
             };
             let placement = scene.placements[i];
@@ -658,38 +707,24 @@ impl View3d {
             }
             alive.insert(piece.id.clone());
             // Hanya panel yang mesh, penempatan, atau warnanya berubah yang diunggah ulang.
-            let stamp = format!("{:p}{placement:?}{color:?}", Arc::as_ptr(mesh));
+            let thickness = self.thickness.0;
+            let stamp = format!("{:p}{placement:?}{color:?}{thickness}", Arc::as_ptr(mesh));
             if gpu.panels.get(&piece.id).is_some_and(|p| p.stamp == stamp) {
                 continue;
             }
-            let positions: Vec<Vec3> = mesh.points.iter().map(|&p| placement.point(p)).collect();
-            let mut normals = vec![[0.0_f32; 3]; positions.len()];
-            for t in &mesh.triangles {
-                let [a, b, c] = t.map(|i| positions[i as usize]);
-                let n = camera::cross(camera::sub(b, a), camera::sub(c, a));
-                for &i in t {
-                    normals[i as usize] = camera::add(normals[i as usize], n);
-                }
-            }
-            let rgb = linear(color);
-            let mut data = Vec::with_capacity(positions.len() * STRIDE);
-            for (p, n) in positions.iter().zip(&normals) {
-                data.extend(*p);
-                data.extend(camera::normalize(*n));
-                data.extend(rgb);
-            }
-            let indices: Vec<u32> = mesh.triangles.concat();
+            let surface = solid::build(mesh, &placement, piece.bounds(), thickness);
+            let data = vertex_data(&surface, linear(color));
             let panel = Panel {
                 stamp,
                 vertices: gpu.buffer(
                     &bytes(&data, f32::to_le_bytes),
                     wgpu::BufferUsages::VERTEX,
-                    positions.len(),
+                    surface.positions.len(),
                 ),
                 indices: gpu.buffer(
-                    &bytes(&indices, u32::to_le_bytes),
+                    &bytes(&surface.indices, u32::to_le_bytes),
                     wgpu::BufferUsages::INDEX,
-                    indices.len(),
+                    surface.indices.len(),
                 ),
             };
             gpu.panels.insert(piece.id.clone(), panel);
@@ -722,7 +757,7 @@ impl View3d {
         gpu.resize(size);
         // Tanpa perubahan, tekstur lama dipakai lagi dan GPU tidak bekerja.
         if changed || self.drawn != key {
-            gpu.render(&self.camera, theme::of(dark).canvas);
+            gpu.render(&self.camera, theme::of(dark).canvas, self.thickness.0);
             self.drawn = key;
         }
         let Some(target) = &gpu.target else { return };
@@ -743,6 +778,9 @@ impl View3d {
         let mut note = vec!["Pratinjau penataan panel · belum ada simulasi kain".to_owned()];
         if !loose.is_empty() {
             note.push(format!("Belum tersambung: {}", loose.join(", ")));
+        }
+        if !failed.is_empty() {
+            note.push(format!("Tidak bisa dibuat 3D — {}", failed.join("; ")));
         }
         if busy > 0 {
             note.push(format!("Menghitung mesh ({busy} panel)…"));

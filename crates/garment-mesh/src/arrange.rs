@@ -1,6 +1,6 @@
 //! Penataan awal panel di ruang 3D (seperti "arrangement point"). Ini BUKAN simulasi kain:
 //! panel hanya dilengkungkan mengelilingi badan, lengan, dan leher bayangan.
-use crate::camera::{add, normalize, scale, Vec3};
+use crate::camera::{add, cross, dot, normalize, scale, Vec3};
 use garment_pattern::{
     assembly::{Assembly, Role},
     Point, Template,
@@ -39,6 +39,15 @@ pub enum Placement {
 }
 
 impl Placement {
+    /// Benar bila pola, dilihat dari luar garmen, tampak tercermin (tabung sisi kanan).
+    /// Dipakai agar normal tetap menghadap ke luar.
+    pub fn mirrored(&self) -> bool {
+        match *self {
+            Self::Tube { axis, outward, .. } => dot(cross(outward, axis), [0.0, 0.0, -1.0]) < 0.0,
+            _ => false,
+        }
+    }
+
     pub fn point(&self, p: Point) -> Vec3 {
         let (x, y) = (p.x as f32, p.y as f32);
         match *self {

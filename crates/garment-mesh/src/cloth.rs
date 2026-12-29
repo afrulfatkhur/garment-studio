@@ -165,7 +165,7 @@ mod tests {
         let meshes: Vec<_> = t
             .pieces
             .iter()
-            .map(|p| tess::triangulate(&p.polygon(), 40.0))
+            .map(|p| tess::triangulate(&p.polygon(), 40.0).unwrap())
             .collect();
         let cloth = build(
             &t,
