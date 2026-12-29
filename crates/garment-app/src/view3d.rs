@@ -1,7 +1,7 @@
 //! Viewport 3D. Garmen dirakit di thread latar (`garment_mesh::garment`); di sini hanya diberi
 //! ketebalan, diunggah per panel yang berubah, dan digambar ke tekstur sendiri (depth + MSAA)
 //! lewat device eframe. Ini rakitan kaku, BUKAN simulasi kain.
-use crate::{texture, theme};
+use crate::{model::ModelView, texture, theme};
 use eframe::{
     egui::{self, Color32},
     egui_wgpu::RenderState,
@@ -21,9 +21,9 @@ use garment_pattern::{
 };
 use std::collections::{HashMap, HashSet};
 
-const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const SAMPLES: u32 = 4;
+pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub const SAMPLES: u32 = 4;
 /// Float per titik: posisi, normal, warna, UV desain, koordinat pola (mm).
 const STRIDE: usize = 13;
 /// UV untuk permukaan tanpa desain. Jauh di luar 0..1 karena UV di tepi segitiga bisa
@@ -157,6 +157,7 @@ struct Gpu {
     pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     bind: wgpu::BindGroup,
+    frame_layout: wgpu::BindGroupLayout,
     target: Option<Target>,
     panels: HashMap<String, Panel>,
     threads: Option<Buffer>,
@@ -238,6 +239,9 @@ pub struct View3d {
     role_colors: bool,
     arm: Arm,
     images: texture::Images,
+    /// Sumber tampilan: rakitan pola (bawaan) atau model jadi.
+    use_model: bool,
+    model: ModelView,
     /// Rakitan dalam pose lengan terpilih, untuk revisi tertentu.
     posed: Option<(u64, f32, Garment)>,
     service: Option<GarmentService>,
@@ -354,11 +358,12 @@ fn threads(garment: &Garment, shown: &[bool], selected_seam: Option<u32>, seams:
 }
 
 /// Unggah tekstur beserta mipmap-nya.
-fn upload(
+pub fn upload(
     state: &RenderState,
     layout: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
     levels: &[image::RgbaImage],
+    format: wgpu::TextureFormat,
 ) -> wgpu::BindGroup {
     let extent = |image: &image::RgbaImage| wgpu::Extent3d {
         width: image.width(),
@@ -371,7 +376,7 @@ fn upload(
         mip_level_count: levels.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: COLOR_FORMAT,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -473,7 +478,7 @@ impl Gpu {
             ..Default::default()
         });
         let white = image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]));
-        let blank = upload(&state, &texture_layout, &sampler, &[white]);
+        let blank = upload(&state, &texture_layout, &sampler, &[white], COLOR_FORMAT);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
             bind_group_layouts: &[&layout, &texture_layout],
@@ -521,6 +526,7 @@ impl Gpu {
             pipeline,
             uniform,
             bind,
+            frame_layout: layout,
             target: None,
             panels: HashMap::new(),
             threads: None,
@@ -601,7 +607,13 @@ impl Gpu {
         });
     }
 
-    fn render(&self, camera: &Camera, background: Color32, thickness: f32) {
+    fn render(
+        &self,
+        camera: &Camera,
+        background: Color32,
+        thickness: f32,
+        model: Option<&ModelView>,
+    ) {
         let Some(target) = &self.target else { return };
         let aspect = target.size[0] as f32 / target.size[1] as f32;
         let eye = camera.eye();
@@ -655,14 +667,18 @@ impl Gpu {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind, &[]);
-            for (id, panel) in &self.panels {
+            if let Some(model) = model {
+                model.draw(&mut pass, &self.bind);
+            }
+            for (id, panel) in self.panels.iter().filter(|_| model.is_none()) {
                 let design = self.textures.get(id).filter(|_| panel.textured);
                 pass.set_bind_group(1, design.map_or(&self.blank, |d| &d.bind), &[]);
                 pass.set_vertex_buffer(0, panel.vertices.data.slice(..));
                 pass.set_index_buffer(panel.indices.data.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..panel.indices.count, 0, 0..1);
             }
-            if let Some(lines) = self.threads.as_ref().filter(|b| b.count > 0) {
+            let lines = self.threads.as_ref().filter(|b| b.count > 0);
+            if let Some(lines) = lines.filter(|_| model.is_none()) {
                 pass.set_bind_group(1, &self.blank, &[]);
                 pass.set_vertex_buffer(0, lines.data.slice(..));
                 pass.draw(0..lines.count, 0..1);
@@ -688,6 +704,17 @@ impl View3d {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Sumber:");
+            let before = self.use_model;
+            ui.selectable_value(&mut self.use_model, false, "Pola");
+            ui.selectable_value(&mut self.use_model, true, "Model 3D (ujicoba)");
+            if before != self.use_model {
+                self.fit = true;
+                self.drawn.clear();
+            }
+        });
+        let pattern = !self.use_model;
         ui.horizontal_wrapped(|ui| {
             for (view, label) in [
                 (View::Front, "Depan"),
@@ -704,6 +731,9 @@ impl View3d {
             }
             if ui.button("Paskan").clicked() {
                 self.fit = true;
+            }
+            if !pattern {
+                return;
             }
             ui.separator();
             ui.checkbox(&mut self.fast, "Pratinjau cepat");
@@ -734,6 +764,10 @@ impl View3d {
                 self.role_colors = !design;
             }
         });
+        if !pattern {
+            self.model.toolbar(ui);
+            return;
+        }
         ui.horizontal(|ui| {
             let preset = pose::PRESETS
                 .iter()
@@ -755,30 +789,8 @@ impl View3d {
         });
     }
 
-    pub fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        template: &Template,
-        hidden: &HashSet<usize>,
-        selected_piece: Option<usize>,
-        selected_seam: Option<u32>,
-    ) {
-        self.toolbar(ui);
-        if self.gpu.is_none() {
-            let state: Option<RenderState> = ui.ctx().data(|d| d.get_temp(egui::Id::new("gpu")));
-            let Some(state) = state else {
-                ui.label("Tampilan 3D memerlukan GPU yang didukung wgpu.");
-                return;
-            };
-            self.gpu = Some(Gpu::new(state));
-        }
-        let ctx = ui.ctx().clone();
-        let service = self
-            .service
-            .get_or_insert_with(|| GarmentService::new(move || ctx.request_repaint()));
-        let available = ui.available_size().max(egui::vec2(32.0, 32.0));
-        let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
-        let aspect = rect.width() / rect.height();
+    /// Putar, geser, dan perbesar kamera dengan tetikus.
+    fn interact(&mut self, ui: &egui::Ui, response: &egui::Response, rect: egui::Rect) {
         let delta = response.drag_delta();
         if response.dragged_by(egui::PointerButton::Secondary)
             || response.dragged_by(egui::PointerButton::Middle)
@@ -798,7 +810,105 @@ impl View3d {
             self.fit = true;
             ui.ctx().request_repaint();
         }
+    }
 
+    fn show_model(&mut self, ui: &mut egui::Ui) {
+        let available = ui.available_size().max(egui::vec2(32.0, 32.0));
+        let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
+        self.interact(ui, &response, rect);
+        // Latar studio terang, sama untuk kedua tema, seperti foto mockup.
+        let background = Color32::from_rgb(224, 225, 228);
+        let muted = Color32::from_rgb(78, 82, 90);
+        let ppp = ui.ctx().pixels_per_point();
+        let size = [
+            (rect.width() * ppp).round().clamp(1.0, 4096.0) as u32,
+            (rect.height() * ppp).round().clamp(1.0, 4096.0) as u32,
+        ];
+        let Some(gpu) = &mut self.gpu else { return };
+        let ready = self.model.prepare(
+            &gpu.state,
+            &gpu.frame_layout,
+            &gpu.texture_layout,
+            &gpu.sampler,
+        );
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, background);
+        if ready {
+            if self.fit || self.model.refit {
+                if let Some((lo, hi)) = self.model.bounds() {
+                    if self.model.refit {
+                        self.camera.view(View::Front);
+                    }
+                    self.camera.fit(lo, hi, rect.width() / rect.height());
+                    self.fit = false;
+                    self.model.refit = false;
+                }
+            }
+            gpu.resize(size);
+            let key = format!("model{}{:?}{size:?}", self.model.revision, self.camera);
+            if self.drawn != key {
+                gpu.render(&self.camera, background, 0.0, Some(&self.model));
+                self.drawn = key;
+            }
+            if let Some(target) = &gpu.target {
+                painter.image(
+                    target.id,
+                    rect,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+        }
+        if self.model.empty() {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Impor model pakaian (FBX) dari komputer Anda",
+                egui::FontId::proportional(13.0),
+                muted,
+            );
+        }
+        let notes = self.model.notes();
+        for (i, text) in notes.iter().enumerate() {
+            painter.text(
+                rect.left_bottom() + egui::vec2(10.0, -10.0 - 16.0 * (notes.len() - 1 - i) as f32),
+                egui::Align2::LEFT_BOTTOM,
+                text,
+                egui::FontId::proportional(12.0),
+                muted,
+            );
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        template: &Template,
+        hidden: &HashSet<usize>,
+        selected_piece: Option<usize>,
+        selected_seam: Option<u32>,
+    ) {
+        self.toolbar(ui);
+        if self.gpu.is_none() {
+            let state: Option<RenderState> = ui.ctx().data(|d| d.get_temp(egui::Id::new("gpu")));
+            let Some(state) = state else {
+                ui.label("Tampilan 3D memerlukan GPU yang didukung wgpu.");
+                return;
+            };
+            self.gpu = Some(Gpu::new(state));
+        }
+        if self.use_model {
+            self.show_model(ui);
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let available = ui.available_size().max(egui::vec2(32.0, 32.0));
+        let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
+        self.interact(ui, &response, rect);
+        let aspect = rect.width() / rect.height();
+        let service = self
+            .service
+            .get_or_insert_with(|| GarmentService::new(move || ctx.request_repaint()));
         let ppp = ui.ctx().pixels_per_point();
         let lod = match (self.fast, self.quality) {
             (true, _) | (false, Quality::Low) => Lod::Low,
@@ -905,7 +1015,13 @@ impl View3d {
                     let image =
                         texture::compose(template, current, &mut self.images, side, &mut failed);
                     let levels = texture::mipmaps(image);
-                    let bind = upload(&gpu.state, &gpu.texture_layout, &gpu.sampler, &levels);
+                    let bind = upload(
+                        &gpu.state,
+                        &gpu.texture_layout,
+                        &gpu.sampler,
+                        &levels,
+                        COLOR_FORMAT,
+                    );
                     // Tingkat mipmap terakhir (1×1) adalah rata-rata seluruh desain.
                     let [r, g, b, _] = levels[levels.len() - 1].get_pixel(0, 0).0;
                     let design = Design {
@@ -978,7 +1094,7 @@ impl View3d {
         gpu.resize(size);
         // Tanpa perubahan, tekstur lama dipakai lagi dan GPU tidak bekerja.
         if changed || self.drawn != key {
-            gpu.render(&self.camera, theme::of(dark).canvas, self.thickness.0);
+            gpu.render(&self.camera, theme::of(dark).canvas, self.thickness.0, None);
             self.drawn = key;
         }
         let Some(target) = &gpu.target else { return };

@@ -7,6 +7,7 @@ mod design;
 mod draw;
 mod icons;
 mod logging;
+mod model;
 mod status_bar;
 mod templates;
 mod texture;

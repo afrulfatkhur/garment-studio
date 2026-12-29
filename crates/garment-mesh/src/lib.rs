@@ -3,6 +3,7 @@
 pub mod arrange;
 pub mod camera;
 pub mod cloth;
+pub mod fbx;
 pub mod garment;
 pub mod pose;
 pub mod service;

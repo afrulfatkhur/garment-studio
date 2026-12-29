@@ -168,7 +168,7 @@ fn artwork_quad(art: &ArtworkInstance) -> [Point; 4] {
     ]
 }
 
-fn decode_image(path: &std::path::Path) -> anyhow::Result<(String, u32, u32, Vec<u8>)> {
+pub fn decode_image(path: &std::path::Path) -> anyhow::Result<(String, u32, u32, Vec<u8>)> {
     let bytes = std::fs::read(path)?;
     let extension = path
         .extension()

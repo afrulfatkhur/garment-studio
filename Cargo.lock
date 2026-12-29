@@ -1185,6 +1185,7 @@ name = "garment-mesh"
 version = "0.1.0"
 dependencies = [
  "garment-pattern",
+ "miniz_oxide 0.8.9",
 ]
 
 [[package]]
