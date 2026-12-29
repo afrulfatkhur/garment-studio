@@ -13,8 +13,8 @@ pub use geometry::Point;
 pub use legacy::LegacyTemplate;
 pub use library::{Entry, Key, Library, Status};
 pub use model::{
-    HandleMode, NativePath, Notch, NotchKind, PathCommand, PdfImportRecord, Piece, PieceCategory,
-    Template, Vertex,
+    ArtworkAsset, ArtworkInstance, HandleMode, NativePath, Notch, NotchKind, PanelGradient,
+    PanelStyle, PathCommand, PdfImportRecord, Piece, PieceCategory, Template, Vertex,
 };
 pub use validate::{is_loadable, validate};
 pub mod assembly;

@@ -860,7 +860,14 @@ impl Admin {
                             pieces: imported.pieces,
                             pdf_imports: vec![record],
                             seams: Vec::new(),
+                            artwork_assets: Vec::new(),
+                            artworks: Vec::new(),
+                            panel_styles: Vec::new(),
                         });
+                        // Belum ada di database: tandai belum disimpan.
+                        if let Some(draft) = &mut self.draft {
+                            draft.saved.pieces.clear();
+                        }
                         self.canvas.fit();
                         self.note = Some(format!(
                             "{count} komponen vector diimport sebagai draf baru dari halaman {page}"

@@ -109,6 +109,55 @@ fn sewing_and_annotations_survive_save_and_reopen() {
 }
 
 #[test]
+fn artwork_asset_roundtrips_inside_gstudio_and_old_project_migrates() {
+    use garment_pattern::{ArtworkAsset, ArtworkInstance, PanelStyle};
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("artwork.gstudio");
+    let r = Recovery::start(&d.path().join("rec")).unwrap();
+    let mut template = basic_tee_m();
+    template.artwork_assets.push(ArtworkAsset {
+        id: "asset-1".into(),
+        name: "motif.png".into(),
+        mime: "image/png".into(),
+        width_px: 2,
+        height_px: 2,
+        bytes: vec![137, 80, 78, 71, 13, 10, 26, 10],
+    });
+    template.artworks.push(ArtworkInstance {
+        id: "art-1".into(),
+        asset_id: "asset-1".into(),
+        piece_id: "front".into(),
+        x_mm: 100.0,
+        y_mm: 100.0,
+        width_mm: 200.0,
+        height_mm: 200.0,
+        rotation_deg: 15.0,
+        flip_x: false,
+        flip_y: false,
+        locked: false,
+        hidden: false,
+        opacity: 0.75,
+        layer: 3,
+    });
+    template.panel_styles.push(PanelStyle {
+        piece_id: "front".into(),
+        base_rgba: [20, 40, 60, 255],
+        gradient: None,
+        background_asset_id: Some("asset-1".into()),
+    });
+    let mut session = Session::from_template(template);
+    session.save(Some(&file), &r).unwrap();
+    assert!(manifest(&file).contains("\"format_version\":5"));
+    let reopened = Session::open(&file).unwrap();
+    let pattern = reopened.project().pattern.as_ref().unwrap();
+    assert_eq!(pattern.artworks.len(), 1);
+    assert_eq!(
+        pattern.artwork_assets[0].bytes,
+        vec![137, 80, 78, 71, 13, 10, 26, 10]
+    );
+}
+
+#[test]
 fn segment_sewing_is_saved_as_format_4_and_reopens_identically() {
     use garment_pattern::sewing::{self, Segment};
     let mut t = basic_tee_m();

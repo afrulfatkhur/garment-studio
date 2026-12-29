@@ -683,7 +683,7 @@ impl App {
             let mut name = s.project().name.clone();
             let error = s.validate().err().map(|e| format!("{e:#}"));
             let mut changed = false;
-            if let Some(pattern) = s.project().pattern.as_ref() {
+            if let Some(pattern) = s.project_mut().pattern.as_mut() {
                 self.viewer.dock(ctx, Some(pattern), |ui| {
                     widgets::section(ui, "Project", true, |ui| {
                         let label = ui.label("Nama project");
@@ -764,9 +764,9 @@ impl App {
                 self.message.clear();
             }
         } else if self.screen == Screen::Templates {
-            if let Some(pattern) = &self.preview {
+            if let Some(_pattern) = &self.preview {
                 self.viewer.rail(ctx, false);
-                self.viewer.dock(ctx, Some(pattern), |_| {});
+                self.viewer.dock(ctx, None, |_| {});
             }
         }
         let canvas = self.shown_pattern().is_some();
@@ -779,8 +779,8 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(fill).inner_margin(margin))
             .show(ctx, |ui| {
-                if let Some(s) = &self.session {
-                    if let Some(pattern) = &s.project().pattern {
+                if let Some(s) = &mut self.session {
+                    if let Some(pattern) = s.project_mut().pattern.as_mut() {
                         self.viewer.canvas(ui, pattern);
                     } else {
                         widgets::empty_state(

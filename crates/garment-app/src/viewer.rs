@@ -2,16 +2,19 @@
 use crate::{
     canvas::{layout, shifted, Canvas},
     icons::Icon,
-    status_bar,
+    status_bar, theme,
     toolbar::{self, item, unavailable, Item, Tool},
     view3d::{self, Mode, View3d},
     widgets::{self, Size},
 };
 use eframe::egui;
 use garment_mesh::camera::View;
-use garment_pattern::{geometry, Piece, Template};
+use garment_pattern::{
+    geometry, ArtworkAsset, ArtworkInstance, PanelStyle, Piece, Point, Template,
+};
+use rfd::FileDialog;
+use std::{collections::HashMap, io::Cursor};
 
-#[derive(Default)]
 pub struct Viewer {
     canvas: Canvas,
     selected: Option<usize>,
@@ -19,6 +22,28 @@ pub struct Viewer {
     hidden: std::collections::HashSet<usize>,
     mode: Mode,
     view3d: View3d,
+    undo: Vec<Template>,
+    redo: Vec<Template>,
+    textures: HashMap<String, egui::TextureHandle>,
+    import_error: Option<String>,
+    selected_artwork: Option<String>,
+}
+
+impl Default for Viewer {
+    fn default() -> Self {
+        Self {
+            canvas: Canvas::default(),
+            selected: None,
+            hidden: Default::default(),
+            mode: Mode::Pattern,
+            view3d: View3d::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            textures: HashMap::new(),
+            import_error: None,
+            selected_artwork: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -75,7 +100,141 @@ fn planned(mode: Mode) -> [Vec<Item<RailAction>>; 2] {
     ]
 }
 
+fn clip_polygon(subject: &[Point], clip: &[Point]) -> Vec<Point> {
+    if clip.len() < 3 {
+        return Vec::new();
+    }
+    let area = (0..clip.len()).fold(0.0, |sum, i| {
+        let a = clip[i];
+        let b = clip[(i + 1) % clip.len()];
+        sum + a.x * b.y - b.x * a.y
+    });
+    let sign = if area >= 0.0 { 1.0 } else { -1.0 };
+    let mut output = subject.to_vec();
+    for i in 0..clip.len() {
+        let a = clip[i];
+        let b = clip[(i + 1) % clip.len()];
+        if output.is_empty() {
+            break;
+        }
+        let input = output;
+        output = Vec::new();
+        let mut previous = input.last().copied();
+        for current in input {
+            let side = |p: Point| sign * ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x));
+            if let Some(previous_point) = previous {
+                let previous_side = side(previous_point);
+                let current_side = side(current);
+                if (current_side >= 0.0) != (previous_side >= 0.0) {
+                    let delta = current_side - previous_side;
+                    if delta.abs() > 1e-9 {
+                        let t = previous_side / (previous_side - current_side);
+                        output.push(geometry::pt(
+                            previous_point.x + (current.x - previous_point.x) * t,
+                            previous_point.y + (current.y - previous_point.y) * t,
+                        ));
+                    }
+                }
+            }
+            if side(current) >= 0.0 {
+                output.push(current);
+            }
+            previous = Some(current);
+        }
+    }
+    output
+}
+
+fn artwork_quad(art: &ArtworkInstance) -> [Point; 4] {
+    let cx = art.x_mm + art.width_mm * 0.5;
+    let cy = art.y_mm + art.height_mm * 0.5;
+    let angle = art.rotation_deg.to_radians();
+    let cos = angle.cos();
+    let sin = angle.sin();
+    let corner = |sx: f64, sy: f64| {
+        let mut x = sx * art.width_mm * 0.5;
+        let mut y = sy * art.height_mm * 0.5;
+        if art.flip_x {
+            x = -x;
+        }
+        if art.flip_y {
+            y = -y;
+        }
+        geometry::pt(cx + x * cos - y * sin, cy + x * sin + y * cos)
+    };
+    [
+        corner(-1.0, -1.0),
+        corner(1.0, -1.0),
+        corner(1.0, 1.0),
+        corner(-1.0, 1.0),
+    ]
+}
+
+fn decode_image(path: &std::path::Path) -> anyhow::Result<(String, u32, u32, Vec<u8>)> {
+    let bytes = std::fs::read(path)?;
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if extension == "svg" {
+        let options = resvg::usvg::Options::default();
+        let tree = resvg::usvg::Tree::from_data(&bytes, &options)
+            .map_err(|e| anyhow::anyhow!("SVG tidak valid: {e}"))?;
+        let size = tree.size().to_int_size();
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(size.width(), size.height())
+            .ok_or_else(|| anyhow::anyhow!("Ukuran SVG tidak valid"))?;
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::identity(),
+            &mut pixmap.as_mut(),
+        );
+        let mut png = Vec::new();
+        image::RgbaImage::from_raw(size.width(), size.height(), pixmap.data().to_vec())
+            .ok_or_else(|| anyhow::anyhow!("Raster SVG gagal"))?
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
+        return Ok(("image/png".into(), size.width(), size.height(), png));
+    }
+    let decoded = image::load_from_memory(&bytes)?;
+    let rgba = decoded.to_rgba8();
+    let mime = match extension.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        _ => "image/png",
+    };
+    let (width, height) = rgba.dimensions();
+    let mut png = Vec::new();
+    rgba.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
+    Ok((mime.into(), width, height, png))
+}
+
 impl Viewer {
+    fn record(&mut self, before: Template) {
+        // Dipanggil hanya saat aksi artwork berubah, bukan saat pola geometri diedit.
+        self.undo.push(before);
+        self.redo.clear();
+        self.undo.drain(..self.undo.len().saturating_sub(100));
+    }
+
+    fn undo(&mut self, template: &mut Template) -> bool {
+        if let Some(previous) = self.undo.pop() {
+            self.redo.push(template.clone());
+            *template = previous;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn redo(&mut self, template: &mut Template) -> bool {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(template.clone());
+            *template = next;
+            true
+        } else {
+            false
+        }
+    }
+
     /// `project` menambahkan kelompok artwork dan 3D pada rel.
     pub fn rail(&mut self, ctx: &egui::Context, project: bool) {
         let tool = self.canvas.tool;
@@ -188,7 +347,7 @@ impl Viewer {
     pub fn dock(
         &mut self,
         ctx: &egui::Context,
-        template: Option<&Template>,
+        template: Option<&mut Template>,
         header: impl FnOnce(&mut egui::Ui),
     ) {
         egui::SidePanel::right("properties")
@@ -200,6 +359,280 @@ impl Viewer {
                     .show(ui, |ui| {
                         header(ui);
                         let Some(template) = template else { return };
+                        ui.horizontal(|ui| {
+                            if widgets::icon_button(
+                                ui,
+                                Icon::Undo,
+                                "Urungkan artwork",
+                                !self.undo.is_empty(),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                self.undo(template);
+                            }
+                            if widgets::icon_button(
+                                ui,
+                                Icon::Redo,
+                                "Ulangi artwork",
+                                !self.redo.is_empty(),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                self.redo(template);
+                            }
+                        });
+                        widgets::section(ui, "Artwork", true, |ui| {
+                            if widgets::primary(ui, Icon::ImportImage, "Impor gambar", true)
+                                .clicked()
+                            {
+                                if let Some(path) = FileDialog::new()
+                                    .add_filter("Gambar", &["png", "jpg", "jpeg", "svg"])
+                                    .pick_file()
+                                {
+                                    match decode_image(&path) {
+                                        Ok((mime, width, height, bytes)) => {
+                                            let id = format!(
+                                                "asset-{}",
+                                                std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .map_or(0, |d| d.as_nanos())
+                                            );
+                                            let name = path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("Gambar")
+                                                .to_string();
+                                            let before = template.clone();
+                                            template.artwork_assets.push(ArtworkAsset {
+                                                id: id.clone(),
+                                                name,
+                                                mime,
+                                                width_px: width,
+                                                height_px: height,
+                                                bytes,
+                                            });
+                                            let piece_id = self
+                                                .selected
+                                                .and_then(|i| {
+                                                    template.pieces.get(i).map(|p| p.id.clone())
+                                                })
+                                                .or_else(|| {
+                                                    template.pieces.first().map(|p| p.id.clone())
+                                                });
+                                            if let Some(piece_id) = piece_id {
+                                                let piece = template
+                                                    .pieces
+                                                    .iter()
+                                                    .find(|p| p.id == piece_id);
+                                                let (lo, hi) = piece.map_or(
+                                                    (
+                                                        geometry::pt(0.0, 0.0),
+                                                        geometry::pt(100.0, 100.0),
+                                                    ),
+                                                    |p| p.bounds(),
+                                                );
+                                                let max_w = (hi.x - lo.x).max(100.0);
+                                                let ratio = height as f64 / width.max(1) as f64;
+                                                template.artworks.push(ArtworkInstance {
+                                                    id: format!("art-{}", id),
+                                                    asset_id: id,
+                                                    piece_id,
+                                                    x_mm: lo.x + max_w * 0.25,
+                                                    y_mm: lo.y + (hi.y - lo.y) * 0.25,
+                                                    width_mm: max_w * 0.5,
+                                                    height_mm: (max_w * 0.5 * ratio).max(10.0),
+                                                    rotation_deg: 0.0,
+                                                    flip_x: false,
+                                                    flip_y: false,
+                                                    locked: false,
+                                                    hidden: false,
+                                                    opacity: 1.0,
+                                                    layer: 0,
+                                                });
+                                            }
+                                            self.record(before);
+                                            self.import_error = None;
+                                        }
+                                        Err(error) => {
+                                            self.import_error = Some(format!("{error:#}"))
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(error) = &self.import_error {
+                                widgets::note(ui, Icon::Alert, error, theme::palette(ui).error);
+                            }
+                            let mut remove = None;
+                            for art in &template.artworks {
+                                let asset_name = template
+                                    .artwork_assets
+                                    .iter()
+                                    .find(|a| a.id == art.asset_id)
+                                    .map_or("Gambar", |a| a.name.as_str());
+                                let selected =
+                                    self.selected_artwork.as_deref() == Some(art.id.as_str());
+                                if ui.selectable_label(selected, asset_name).clicked() {
+                                    self.selected_artwork = Some(art.id.clone());
+                                }
+                            }
+                            if let Some(id) = self.selected_artwork.clone() {
+                                let before = template.clone();
+                                if let Some(art) = template.artworks.iter_mut().find(|a| a.id == id)
+                                {
+                                    ui.label("Posisi dan ukuran (cm)");
+                                    let mut x = art.x_mm / 10.0;
+                                    ui.add(egui::DragValue::new(&mut x).suffix(" cm").speed(0.1));
+                                    art.x_mm = x * 10.0;
+                                    let mut y = art.y_mm / 10.0;
+                                    ui.add(egui::DragValue::new(&mut y).suffix(" cm").speed(0.1));
+                                    art.y_mm = y * 10.0;
+                                    let mut w = art.width_mm / 10.0;
+                                    ui.add(egui::DragValue::new(&mut w).suffix(" cm").speed(0.1));
+                                    art.width_mm = w.max(0.1) * 10.0;
+                                    let mut h = art.height_mm / 10.0;
+                                    ui.add(egui::DragValue::new(&mut h).suffix(" cm").speed(0.1));
+                                    art.height_mm = h.max(0.1) * 10.0;
+                                    ui.add(
+                                        egui::Slider::new(&mut art.rotation_deg, -360.0..=360.0)
+                                            .text("Putar"),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut art.opacity, 0.0..=1.0)
+                                            .text("Opacity"),
+                                    );
+                                    if let Some(asset) = template
+                                        .artwork_assets
+                                        .iter()
+                                        .find(|a| a.id == art.asset_id)
+                                    {
+                                        let dpi =
+                                            asset.width_px as f64 / (art.width_mm / 25.4).max(0.01);
+                                        if dpi < 150.0 {
+                                            let warning = format!(
+                                                "Resolusi efektif {dpi:.0} DPI — di bawah 150 DPI"
+                                            );
+                                            widgets::note(
+                                                ui,
+                                                Icon::Alert,
+                                                &warning,
+                                                theme::palette(ui).error,
+                                            );
+                                        } else {
+                                            widgets::muted(
+                                                ui,
+                                                format!("Resolusi efektif {dpi:.0} DPI"),
+                                            );
+                                        }
+                                    }
+                                    ui.checkbox(&mut art.flip_x, "Balik horizontal");
+                                    ui.checkbox(&mut art.flip_y, "Balik vertikal");
+                                    ui.checkbox(&mut art.locked, "Kunci");
+                                    ui.checkbox(&mut art.hidden, "Sembunyikan");
+                                    ui.add(
+                                        egui::Slider::new(&mut art.layer, -100..=100)
+                                            .text("Urutan layer"),
+                                    );
+                                    if ui.button("Hapus artwork").clicked() {
+                                        remove = Some(id.to_string());
+                                    }
+                                    if template != &before {
+                                        self.record(before);
+                                    }
+                                }
+                            }
+                            if let Some(id) = remove {
+                                let before = template.clone();
+                                template.artworks.retain(|a| a.id != id);
+                                self.record(before);
+                            }
+                        });
+                        if let Some(piece) = self.selected.and_then(|i| template.pieces.get(i)) {
+                            let piece_id = piece.id.clone();
+                            let before = template.clone();
+                            widgets::section(ui, "Warna panel", true, |ui| {
+                                if !template.panel_styles.iter().any(|s| s.piece_id == piece_id) {
+                                    template.panel_styles.push(PanelStyle {
+                                        piece_id: piece_id.clone(),
+                                        base_rgba: [235, 235, 235, 255],
+                                        gradient: None,
+                                        background_asset_id: None,
+                                    });
+                                }
+                                let style = template
+                                    .panel_styles
+                                    .iter_mut()
+                                    .find(|s| s.piece_id == piece_id)
+                                    .unwrap();
+                                let mut color = egui::Color32::from_rgba_unmultiplied(
+                                    style.base_rgba[0],
+                                    style.base_rgba[1],
+                                    style.base_rgba[2],
+                                    style.base_rgba[3],
+                                );
+                                if egui::color_picker::color_edit_button_srgba(
+                                    ui,
+                                    &mut color,
+                                    egui::color_picker::Alpha::Opaque,
+                                )
+                                .changed()
+                                {
+                                    style.base_rgba = [color.r(), color.g(), color.b(), 255];
+                                }
+                                let mut gradient = style.gradient.is_some();
+                                if ui.checkbox(&mut gradient, "Gradasi").changed() {
+                                    style.gradient =
+                                        gradient.then_some(garment_pattern::PanelGradient {
+                                            start_rgba: style.base_rgba,
+                                            end_rgba: [255, 255, 255, 255],
+                                            angle_deg: 90.0,
+                                        });
+                                }
+                                ui.label("Gambar latar penuh panel");
+                                if ui.button("Hapus gambar latar").clicked() {
+                                    style.background_asset_id = None;
+                                }
+                                for asset in &template.artwork_assets {
+                                    if ui.button(&asset.name).clicked() {
+                                        style.background_asset_id = Some(asset.id.clone());
+                                    }
+                                }
+                                if let Some(gradient) = &mut style.gradient {
+                                    let mut start = egui::Color32::from_rgba_unmultiplied(
+                                        gradient.start_rgba[0],
+                                        gradient.start_rgba[1],
+                                        gradient.start_rgba[2],
+                                        255,
+                                    );
+                                    let mut end = egui::Color32::from_rgba_unmultiplied(
+                                        gradient.end_rgba[0],
+                                        gradient.end_rgba[1],
+                                        gradient.end_rgba[2],
+                                        255,
+                                    );
+                                    egui::color_picker::color_edit_button_srgba(
+                                        ui,
+                                        &mut start,
+                                        egui::color_picker::Alpha::Opaque,
+                                    );
+                                    egui::color_picker::color_edit_button_srgba(
+                                        ui,
+                                        &mut end,
+                                        egui::color_picker::Alpha::Opaque,
+                                    );
+                                    gradient.start_rgba = [start.r(), start.g(), start.b(), 255];
+                                    gradient.end_rgba = [end.r(), end.g(), end.b(), 255];
+                                    ui.add(
+                                        egui::Slider::new(&mut gradient.angle_deg, 0.0..=360.0)
+                                            .text("Sudut"),
+                                    );
+                                }
+                            });
+                            if template != &before {
+                                self.record(before);
+                            }
+                        }
                         widgets::section(ui, "Informasi pola", false, |ui| {
                             ui.label(format!("{} {}", template.name, template.size));
                             widgets::muted(
@@ -282,6 +715,204 @@ impl Viewer {
             .collect();
         let selected = shown.iter().position(|&i| self.selected == Some(i));
         let frame = self.canvas.show(ui, &items, selected, &[]);
+        let ctx = ui.ctx();
+        for (piece, shift) in &items {
+            if let Some(style) = template
+                .panel_styles
+                .iter()
+                .find(|s| s.piece_id == piece.id)
+            {
+                let poly = piece
+                    .polygon()
+                    .into_iter()
+                    .map(|p| shifted(p, *shift))
+                    .collect::<Vec<_>>();
+                let mut mesh = egui::Mesh::default();
+                for triangle in geometry::triangulate(&poly) {
+                    for index in triangle {
+                        let p = poly[index];
+                        let screen = frame.screen(p);
+                        let color = if let Some(gradient) = &style.gradient {
+                            let mixed = if gradient.angle_deg.cos().abs()
+                                >= gradient.angle_deg.sin().abs()
+                            {
+                                let (lo, hi) = piece.bounds();
+                                let t =
+                                    ((p.x - lo.x) / (hi.x - lo.x).max(1.0)).clamp(0.0, 1.0) as f32;
+                                let start = gradient.start_rgba;
+                                let end = gradient.end_rgba;
+                                [
+                                    start[0] as f32 + (end[0] as f32 - start[0] as f32) * t,
+                                    start[1] as f32 + (end[1] as f32 - start[1] as f32) * t,
+                                    start[2] as f32 + (end[2] as f32 - start[2] as f32) * t,
+                                    1.0,
+                                ]
+                            } else {
+                                let (lo, hi) = piece.bounds();
+                                let t =
+                                    ((p.y - lo.y) / (hi.y - lo.y).max(1.0)).clamp(0.0, 1.0) as f32;
+                                let start = gradient.start_rgba;
+                                let end = gradient.end_rgba;
+                                [
+                                    start[0] as f32 + (end[0] as f32 - start[0] as f32) * t,
+                                    start[1] as f32 + (end[1] as f32 - start[1] as f32) * t,
+                                    start[2] as f32 + (end[2] as f32 - start[2] as f32) * t,
+                                    1.0,
+                                ]
+                            };
+                            egui::Color32::from_rgb(
+                                (mixed[0] * 255.0) as u8,
+                                (mixed[1] * 255.0) as u8,
+                                (mixed[2] * 255.0) as u8,
+                            )
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(
+                                style.base_rgba[0],
+                                style.base_rgba[1],
+                                style.base_rgba[2],
+                                style.base_rgba[3],
+                            )
+                        };
+                        mesh.colored_vertex(screen, color);
+                    }
+                    let base = mesh.vertices.len() as u32;
+                    mesh.add_triangle(base - 3, base - 2, base - 1);
+                }
+                frame.painter.add(egui::Shape::mesh(mesh));
+                if let Some(asset_id) = &style.background_asset_id {
+                    if let Some(asset) = template.artwork_assets.iter().find(|a| a.id == *asset_id)
+                    {
+                        if !asset.bytes.is_empty() {
+                            let texture =
+                                self.textures.entry(asset.id.clone()).or_insert_with(|| {
+                                    let rgba = image::load_from_memory(&asset.bytes)
+                                        .ok()
+                                        .map(|d| d.to_rgba8())
+                                        .unwrap_or_default();
+                                    let size = [
+                                        rgba.width().max(1) as usize,
+                                        rgba.height().max(1) as usize,
+                                    ];
+                                    ctx.load_texture(
+                                        format!("artwork-{}", asset.id),
+                                        egui::ColorImage::from_rgba_unmultiplied(
+                                            size,
+                                            rgba.as_raw(),
+                                        ),
+                                        egui::TextureOptions::LINEAR,
+                                    )
+                                });
+                            let (lo, hi) = piece.bounds();
+                            let mut mesh = egui::Mesh::with_texture(texture.id());
+                            for triangle in geometry::triangulate(&poly) {
+                                let base = mesh.vertices.len() as u32;
+                                for index in triangle {
+                                    let p = poly[index];
+                                    let u = ((p.x - lo.x) / (hi.x - lo.x).max(1.0)).clamp(0.0, 1.0)
+                                        as f32;
+                                    let v = ((p.y - lo.y) / (hi.y - lo.y).max(1.0)).clamp(0.0, 1.0)
+                                        as f32;
+                                    mesh.vertices.push(egui::epaint::Vertex {
+                                        pos: frame.screen(p),
+                                        uv: egui::pos2(u, v),
+                                        color: egui::Color32::WHITE,
+                                    });
+                                }
+                                mesh.add_triangle(base, base + 1, base + 2);
+                            }
+                            frame.painter.add(egui::Shape::mesh(mesh));
+                        }
+                    }
+                }
+            }
+        }
+        let mut artworks = template.artworks.clone();
+        artworks.sort_by_key(|a| a.layer);
+        for art in artworks {
+            if art.hidden {
+                continue;
+            }
+            let Some(asset) = template
+                .artwork_assets
+                .iter()
+                .find(|a| a.id == art.asset_id)
+            else {
+                continue;
+            };
+            if asset.bytes.is_empty() {
+                continue;
+            }
+            let texture = self
+                .textures
+                .entry(art.asset_id.clone())
+                .or_insert_with(|| {
+                    let rgba = image::load_from_memory(&asset.bytes)
+                        .ok()
+                        .map(|d| d.to_rgba8())
+                        .unwrap_or_default();
+                    let size = [rgba.width().max(1) as usize, rgba.height().max(1) as usize];
+                    let image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    ctx.load_texture(
+                        format!("artwork-{}", art.asset_id),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+            let quad = artwork_quad(&art);
+            let local_quad: [Point; 4] = quad.map(|p| p);
+            for (piece, shift) in &items {
+                if piece.id != art.piece_id {
+                    continue;
+                }
+                let poly = piece
+                    .polygon()
+                    .into_iter()
+                    .map(|p| shifted(p, *shift))
+                    .collect::<Vec<_>>();
+                let mut mesh = egui::Mesh::with_texture(texture.id());
+                for triangle in geometry::triangulate(&poly) {
+                    let subject =
+                        [poly[triangle[0]], poly[triangle[1]], poly[triangle[2]]].to_vec();
+                    let clipped = clip_polygon(&subject, &local_quad);
+                    if clipped.len() < 3 {
+                        continue;
+                    }
+                    let base = mesh.vertices.len() as u32;
+                    for p in &clipped {
+                        let uvec = geometry::pt(
+                            local_quad[1].x - local_quad[0].x,
+                            local_quad[1].y - local_quad[0].y,
+                        );
+                        let vvec = geometry::pt(
+                            local_quad[3].x - local_quad[0].x,
+                            local_quad[3].y - local_quad[0].y,
+                        );
+                        let delta = geometry::pt(p.x - local_quad[0].x, p.y - local_quad[0].y);
+                        let u = (delta.x * uvec.x + delta.y * uvec.y)
+                            / (uvec.x * uvec.x + uvec.y * uvec.y).max(1.0);
+                        let v = (delta.x * vvec.x + delta.y * vvec.y)
+                            / (vvec.x * vvec.x + vvec.y * vvec.y).max(1.0);
+                        let uv = egui::pos2(
+                            if art.flip_x { 1.0 - u as f32 } else { u as f32 },
+                            if art.flip_y { 1.0 - v as f32 } else { v as f32 },
+                        );
+                        mesh.vertices.push(egui::epaint::Vertex {
+                            pos: frame.screen(*p),
+                            uv,
+                            color: egui::Color32::from_white_alpha(
+                                (art.opacity.clamp(0.0, 1.0) * 255.0) as u8,
+                            ),
+                        });
+                    }
+                    for i in 1..clipped.len().saturating_sub(1) {
+                        mesh.add_triangle(base, base + i as u32, base + (i + 1) as u32);
+                    }
+                }
+                if !mesh.is_empty() {
+                    frame.painter.add(egui::Shape::mesh(mesh));
+                }
+            }
+        }
         if frame.response.clicked() && self.canvas.tool == Tool::Select {
             if let Some(at) = frame.response.interact_pointer_pos() {
                 let world = frame.world(at);

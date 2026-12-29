@@ -64,6 +64,9 @@ impl From<LegacyTemplate> for Template {
             pieces: old.pieces.into_iter().map(piece).collect(),
             pdf_imports: Vec::new(),
             seams: Vec::new(),
+            artwork_assets: Vec::new(),
+            artworks: Vec::new(),
+            panel_styles: Vec::new(),
         }
     }
 }

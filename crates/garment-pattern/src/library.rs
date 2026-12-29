@@ -211,6 +211,10 @@ impl Library {
             )
             .context("Ukuran itu sudah ada")?;
         if changed == 0 {
+            // Draf yang baru ada di memori (mis. hasil import PDF) disimpan sebagai baris baru.
+            if self.get(key)?.is_none() {
+                return self.insert(t);
+            }
             bail!("Hanya draf yang bisa diubah");
         }
         Ok(())
@@ -252,6 +256,9 @@ impl Library {
             )],
             pdf_imports: Vec::new(),
             seams: Vec::new(),
+            artwork_assets: Vec::new(),
+            artworks: Vec::new(),
+            panel_styles: Vec::new(),
         };
         self.insert(&t)?;
         Ok(t)

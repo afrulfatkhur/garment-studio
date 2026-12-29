@@ -384,3 +384,17 @@ fn corrupt_library_is_backed_up() {
         .flatten()
         .any(|e| e.file_name().to_string_lossy().contains("rusak")));
 }
+
+#[test]
+fn saving_an_unstored_draft_inserts_it() {
+    let d = tempfile::tempdir().unwrap();
+    let (lib, _) = Library::open_or_repair(&d.path().join("patterns.db")).unwrap();
+    let mut t = basic_tee_m();
+    t.id = "pdf-1".into();
+    let key = t.key();
+    lib.save_draft(&key, &t).unwrap();
+    assert_eq!(lib.get(&key).unwrap().unwrap().status, Status::Draft);
+    t.name = "Diubah".into();
+    lib.save_draft(&key, &t).unwrap();
+    assert_eq!(lib.get(&key).unwrap().unwrap().template.name, "Diubah");
+}

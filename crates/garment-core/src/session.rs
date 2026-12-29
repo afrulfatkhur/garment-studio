@@ -145,6 +145,10 @@ impl Session {
         &self.project
     }
 
+    pub fn project_mut(&mut self) -> &mut Project {
+        &mut self.project
+    }
+
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }

@@ -13,7 +13,8 @@ use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
 /// 1: tanpa pola. 2: pola di dalam `project.json` (hanya dibaca). 3: pola di `pattern.json`.
 /// 4: seperti 3, tetapi jahitan memakai ruas parsial atau banyak ruas.
-pub const FORMAT_VERSION: u32 = 4;
+/// 5: pola dapat menyertakan artwork dan isian panel; aset gambar ada sebagai entri ZIP.
+pub const FORMAT_VERSION: u32 = 5;
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 const MAX_ENTRY: u64 = 1024 * 1024;
 
@@ -110,12 +111,10 @@ pub(crate) fn load_with_fingerprint(path: &Path) -> Result<(Project, String)> {
     let bytes = read_limited(path)?;
     let hash = fingerprint(&bytes);
     let mut zip = ZipArchive::new(Cursor::new(bytes)).context("Bukan file .gstudio yang valid")?;
-    const ENTRIES: [&str; 3] = ["manifest.json", "project.json", "pattern.json"];
     // Nama di luar daftar (termasuk ../) ditolak.
-    if zip.len() > ENTRIES.len()
-        || !zip
-            .file_names()
-            .all(|n| matches!(n.as_deref(), Ok(n) if ENTRIES.contains(&n)))
+    if zip
+        .file_names()
+        .any(|n| matches!(n, Ok(n) if n != "manifest.json" && n != "project.json" && n != "pattern.json" && !n.starts_with("assets/")))
     {
         bail!("Isi paket tidak dikenal");
     }
@@ -129,19 +128,35 @@ pub(crate) fn load_with_fingerprint(path: &Path) -> Result<(Project, String)> {
     if !(1..=FORMAT_VERSION).contains(&manifest.format_version) {
         bail!("Versi format tidak didukung");
     }
-    if zip.len() != if manifest.format_version >= 3 { 3 } else { 2 } {
+    if zip.len() < if manifest.format_version >= 3 { 3 } else { 2 } {
         bail!("Isi paket tidak sesuai versi format");
     }
     let mut value: serde_json::Value = entry(&mut zip, "project.json")?;
     let embedded = value.as_object_mut().and_then(|o| o.remove("pattern"));
     let mut project: Project = serde_json::from_value(value).context("project.json rusak")?;
     project.pattern = match manifest.format_version {
-        3 | 4 => Some(entry(&mut zip, "pattern.json")?),
+        3..=5 => Some(entry(&mut zip, "pattern.json")?),
         2 => serde_json::from_value::<Option<LegacyTemplate>>(embedded.unwrap_or_default())
             .context("Pola di dalam project rusak")?
             .map(Template::from),
         _ => None,
     };
+    if manifest.format_version == 5 {
+        if let Some(pattern) = &mut project.pattern {
+            for asset in &mut pattern.artwork_assets {
+                let name = format!("assets/{}", asset.id);
+                let mut bytes = Vec::new();
+                zip.by_name(&name)
+                    .with_context(|| format!("{name} tidak ada"))?
+                    .take(MAX_FILE + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_FILE {
+                    bail!("Aset gambar terlalu besar");
+                }
+                asset.bytes = bytes;
+            }
+        }
+    }
     if project.pattern.as_ref().is_some_and(|p| !is_loadable(p)) {
         bail!("Pola di dalam project rusak");
     }
@@ -158,14 +173,21 @@ pub fn save(path: &Path, project: &Project) -> Result<String> {
         format: "gstudio".into(),
         // Versi 4 hanya bila perlu, agar proyek biasa tetap terbuka di versi sebelumnya.
         format_version: match &project.pattern {
+            Some(p)
+                if !p.artworks.is_empty()
+                    || !p.panel_styles.is_empty()
+                    || !p.artwork_assets.is_empty() =>
+            {
+                5
+            }
             Some(p) if sewing::needs_segments(p) => 4,
             Some(_) => 3,
             None => 1,
         },
     };
     let mut entries = vec![
-        ("manifest.json", serde_json::to_vec(&manifest)?),
-        ("project.json", serde_json::to_vec(project)?),
+        ("manifest.json".to_string(), serde_json::to_vec(&manifest)?),
+        ("project.json".to_string(), serde_json::to_vec(project)?),
     ];
     if let Some(pattern) = &project.pattern {
         // Jangan menulis file yang nanti tidak bisa dibuka.
@@ -173,7 +195,16 @@ pub fn save(path: &Path, project: &Project) -> Result<String> {
         if !is_loadable(pattern) || data.len() as u64 > MAX_ENTRY {
             bail!("Pola project tidak bisa disimpan");
         }
-        entries.push(("pattern.json", data));
+        entries.push(("pattern.json".to_string(), data));
+        for asset in &pattern.artwork_assets {
+            if asset.bytes.is_empty() {
+                bail!("Aset gambar kosong");
+            }
+            if asset.bytes.len() as u64 > MAX_FILE {
+                bail!("Aset gambar terlalu besar");
+            }
+            entries.push((format!("assets/{}", asset.id), asset.bytes.clone()));
+        }
     }
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     let mut zip = ZipWriter::new(tmp.as_file_mut());

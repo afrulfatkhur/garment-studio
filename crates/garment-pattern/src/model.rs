@@ -240,6 +240,56 @@ pub struct Template {
     pub pdf_imports: Vec<PdfImportRecord>,
     #[serde(default)]
     pub seams: Vec<SeamPair>,
+    #[serde(default)]
+    pub artwork_assets: Vec<ArtworkAsset>,
+    #[serde(default)]
+    pub artworks: Vec<ArtworkInstance>,
+    #[serde(default)]
+    pub panel_styles: Vec<PanelStyle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArtworkAsset {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub width_px: u32,
+    pub height_px: u32,
+    #[serde(skip)]
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArtworkInstance {
+    pub id: String,
+    pub asset_id: String,
+    pub piece_id: String,
+    pub x_mm: f64,
+    pub y_mm: f64,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub rotation_deg: f64,
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub locked: bool,
+    pub hidden: bool,
+    pub opacity: f64,
+    pub layer: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PanelGradient {
+    pub start_rgba: [u8; 4],
+    pub end_rgba: [u8; 4],
+    pub angle_deg: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PanelStyle {
+    pub piece_id: String,
+    pub base_rgba: [u8; 4],
+    pub gradient: Option<PanelGradient>,
+    pub background_asset_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

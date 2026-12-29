@@ -111,5 +111,8 @@ pub fn basic_tee_m() -> Template {
         ],
         pdf_imports: Vec::new(),
         seams: Vec::new(),
+        artwork_assets: Vec::new(),
+        artworks: Vec::new(),
+        panel_styles: Vec::new(),
     }
 }
