@@ -1,6 +1,6 @@
 //! Pola dasar bawaan. Contoh proporsional, BELUM diverifikasi untuk produksi.
 use crate::geometry::{pt, Point};
-use crate::{Notch, Piece, Template, Vertex};
+use crate::{sewing, sewing::Segment, Notch, Piece, Template, Vertex};
 
 type Side = (f64, f64, &'static str, Option<[Point; 2]>);
 
@@ -115,4 +115,78 @@ pub fn basic_tee_m() -> Template {
         artworks: Vec::new(),
         panel_styles: Vec::new(),
     }
+}
+
+/// Basic T-Shirt lengkap dengan jahitan standarnya.
+///
+/// Pola lengan kanan bentuknya sama dengan lengan kiri (kepala lengan simetris), tetapi nama
+/// sisinya ditukar: dengan sisi tergambar menghadap luar, x kecil lengan kanan ada di
+/// belakang badan.
+pub fn basic_tee_m_sewn() -> Template {
+    let mut t = basic_tee_m();
+    let sleeve = &mut t.pieces[3];
+    for (vertex, name) in sleeve
+        .outline
+        .iter_mut()
+        .zip(["kepala_belakang", "kepala_depan"])
+    {
+        vertex.edge = name.into();
+    }
+    sleeve.notches[0].edge = "kepala_belakang".into();
+
+    let one = |piece: &str, edge: &str| vec![Segment::whole(piece, edge)];
+    let mut seams = vec![
+        (one("front", "bahu_kanan"), one("back", "bahu_kiri")),
+        (one("front", "bahu_kiri"), one("back", "bahu_kanan")),
+        (one("front", "sisi_kanan"), one("back", "sisi_kiri")),
+        (one("front", "sisi_kiri"), one("back", "sisi_kanan")),
+        (
+            one("sleeve-left", "kepala_depan"),
+            one("front", "kerung_kanan"),
+        ),
+        (
+            one("sleeve-left", "kepala_belakang"),
+            one("back", "kerung_kiri"),
+        ),
+        (
+            one("sleeve-right", "kepala_depan"),
+            one("front", "kerung_kiri"),
+        ),
+        (
+            one("sleeve-right", "kepala_belakang"),
+            one("back", "kerung_kanan"),
+        ),
+        (
+            one("sleeve-left", "bawah_lengan_kanan"),
+            one("sleeve-left", "bawah_lengan_kiri"),
+        ),
+        (
+            one("sleeve-right", "bawah_lengan_kanan"),
+            one("sleeve-right", "bawah_lengan_kiri"),
+        ),
+        (one("collar", "ujung_kanan"), one("collar", "ujung_kiri")),
+    ];
+    // Kerah mulai dan berakhir di tengah belakang.
+    seams.push((
+        one("collar", "leher"),
+        vec![
+            Segment::part("back", "leher", 0.5, 1.0),
+            Segment::whole("front", "leher"),
+            Segment::part("back", "leher", 0.0, 0.5),
+        ],
+    ));
+    for (a, b) in seams {
+        let reversed = sewing::auto_reversed(&t, &a, &b);
+        // Semua rujukan berasal dari pola di atas, jadi pemasangan tidak bisa gagal.
+        if sewing::add_sides(&mut t, a, b, reversed).is_ok() {
+            if let Some(seam) = t.seams.last_mut() {
+                // Selisih panjang pola dasar disengaja (kerah rib, kelonggaran lengan).
+                // Dibulatkan agar tetap sama persis setelah disimpan sebagai JSON.
+                let round = |v: f64| (v * 1000.0).round() / 1000.0;
+                seam.lengths_mm = seam.lengths_mm.map(round);
+                seam.ease_mm = round(seam.lengths_mm[0] - seam.lengths_mm[1]);
+            }
+        }
+    }
+    t
 }

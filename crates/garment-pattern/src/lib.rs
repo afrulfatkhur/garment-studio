@@ -8,7 +8,7 @@ pub mod pdf;
 pub mod recognition;
 mod validate;
 
-pub use basic_tee::basic_tee_m;
+pub use basic_tee::{basic_tee_m, basic_tee_m_sewn};
 pub use geometry::Point;
 pub use legacy::LegacyTemplate;
 pub use library::{Entry, Key, Library, Status};

@@ -1,6 +1,6 @@
 //! Penataan awal panel di ruang 3D (seperti "arrangement point"). Ini BUKAN simulasi kain:
 //! panel hanya dilengkungkan mengelilingi badan, lengan, dan leher bayangan.
-use crate::camera::{add, cross, dot, normalize, scale, Vec3};
+use crate::camera::{add, cross, normalize, scale, Vec3};
 use garment_pattern::{
     assembly::{Assembly, Role},
     Point, Template,
@@ -39,15 +39,6 @@ pub enum Placement {
 }
 
 impl Placement {
-    /// Benar bila pola, dilihat dari luar garmen, tampak tercermin (tabung sisi kanan).
-    /// Dipakai agar normal tetap menghadap ke luar.
-    pub fn mirrored(&self) -> bool {
-        match *self {
-            Self::Tube { axis, outward, .. } => dot(cross(outward, axis), [0.0, 0.0, -1.0]) < 0.0,
-            _ => false,
-        }
-    }
-
     pub fn point(&self, p: Point) -> Vec3 {
         let (x, y) = (p.x as f32, p.y as f32);
         match *self {
@@ -57,7 +48,8 @@ impl Placement {
                 top,
                 back,
             } => {
-                let angle = (x - center_x) / radius;
+                // Jarak mendatar pada pola = panjang busur elips, agar lebar tidak terjepit.
+                let angle = ellipse_angle((x - center_x) / radius);
                 let sign = if back { -1.0 } else { 1.0 };
                 [
                     sign * radius * angle.sin(),
@@ -74,11 +66,12 @@ impl Placement {
                 top,
             } => {
                 let (sin, cos) = ((x - center_x) / radius).sin_cos();
-                // x kecil pada pola menghadap ke depan.
-                let front = [0.0, 0.0, -1.0];
+                // Arah x pola: dari luar tabung selalu ke kanan, sehingga tidak tercermin.
+                // Lengan kiri: x kecil di depan; lengan kanan: x kecil di belakang.
+                let across = normalize(cross(outward, axis));
                 add(
                     add(origin, scale(axis, y - top)),
-                    add(scale(outward, radius * cos), scale(front, radius * sin)),
+                    add(scale(outward, radius * cos), scale(across, radius * sin)),
                 )
             }
             Self::Ring {
@@ -93,6 +86,25 @@ impl Placement {
             Self::Flat { origin, left, top } => add(origin, [x - left, top - y, 0.0]),
         }
     }
+}
+
+/// Sudut pada elips (setengah sumbu 1 dan `DEPTH`) sejauh `arc` dari titik tengah depan.
+fn ellipse_angle(arc: f32) -> f32 {
+    const STEP: f32 = 0.02;
+    let speed = |a: f32| (a.cos().powi(2) + (DEPTH * a.sin()).powi(2)).sqrt();
+    let (mut angle, mut left) = (0.0_f32, arc.abs());
+    while left > 0.0 && angle < std::f32::consts::PI {
+        let v = speed(angle + STEP / 2.0);
+        angle += STEP.min(left / v);
+        left -= STEP * v;
+    }
+    angle.copysign(arc)
+}
+
+/// Panjang setengah keliling elips tersebut (rumus Ramanujan).
+fn half_ellipse() -> f32 {
+    let h = ((1.0 - DEPTH) / (1.0 + DEPTH)).powi(2);
+    std::f32::consts::FRAC_PI_2 * (1.0 + DEPTH) * (1.0 + 3.0 * h / (10.0 + (4.0 - 3.0 * h).sqrt()))
 }
 
 struct Size {
@@ -123,7 +135,7 @@ pub fn arrange(t: &Template, assembly: &Assembly) -> Vec<Placement> {
         .map(|i| sizes[i].width)
         .fold(0.0_f32, f32::max);
     let torso = if body > 0.0 {
-        body / std::f32::consts::PI
+        body / half_ellipse()
     } else {
         160.0
     };

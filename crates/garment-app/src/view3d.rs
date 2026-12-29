@@ -1,6 +1,6 @@
-//! Viewport 3D. Mesh panel dihitung di thread latar; di sini hanya ditempatkan, diunggah per
-//! panel yang berubah, dan digambar ke tekstur sendiri (depth + MSAA) lewat device eframe.
-//! Ini pratinjau penataan panel, BUKAN simulasi kain.
+//! Viewport 3D. Garmen dirakit di thread latar (`garment_mesh::garment`); di sini hanya diberi
+//! ketebalan, diunggah per panel yang berubah, dan digambar ke tekstur sendiri (depth + MSAA)
+//! lewat device eframe. Ini rakitan kaku, BUKAN simulasi kain.
 use crate::theme;
 use eframe::{
     egui::{self, Color32},
@@ -8,17 +8,17 @@ use eframe::{
     wgpu,
 };
 use garment_mesh::{
-    arrange::{arrange, Placement},
     camera::{self, Camera, Vec3, View},
     cloth::Fabric,
-    service::{geometry_hash, Lod, MeshService},
+    garment::Garment,
+    service::{GarmentService, Lod},
     solid::{self, SurfaceMesh},
 };
 use garment_pattern::{
     assembly::{assemble, Assembly, Role},
-    sewing, Template,
+    Template,
 };
-use std::{collections::HashMap, collections::HashSet, sync::Arc};
+use std::collections::{HashMap, HashSet};
 
 const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -153,48 +153,22 @@ fn vertex_data(surface: &SurfaceMesh, color: [f32; 3]) -> Vec<f32> {
     data
 }
 
-struct Scene {
-    template: Template,
-    assembly: Assembly,
-    placements: Vec<Placement>,
-    /// Bagian pola yang memengaruhi benang: outline, jahitan, visibilitas.
-    key: String,
-}
-
-impl Scene {
-    fn new(template: &Template) -> Self {
-        let assembly = assemble(template);
-        let placements = arrange(template, &assembly);
-        let pieces: Vec<_> = template
-            .pieces
-            .iter()
-            .map(|p| (geometry_hash(p), p.visible))
-            .collect();
-        Self {
-            key: format!("{pieces:?}{:?}{placements:?}", template.seams),
-            template: template.clone(),
-            assembly,
-            placements,
-        }
-    }
-
-    fn bounds(&self) -> (Vec3, Vec3) {
-        let mut lo = [f32::MAX; 3];
-        let mut hi = [f32::MIN; 3];
-        for (piece, placement) in self.template.pieces.iter().zip(&self.placements) {
-            for p in piece.polygon() {
-                let q = placement.point(p);
-                for k in 0..3 {
-                    lo[k] = lo[k].min(q[k]);
-                    hi[k] = hi[k].max(q[k]);
-                }
+/// Kotak batas seluruh permukaan garmen.
+fn bounds(garment: &Garment) -> (Vec3, Vec3) {
+    let mut lo = [f32::MAX; 3];
+    let mut hi = [f32::MIN; 3];
+    for panel in garment.panels.iter().flatten() {
+        for q in &panel.positions {
+            for k in 0..3 {
+                lo[k] = lo[k].min(q[k]);
+                hi[k] = hi[k].max(q[k]);
             }
         }
-        if lo[0] > hi[0] {
-            return ([-100.0; 3], [100.0; 3]);
-        }
-        (lo, hi)
     }
+    if lo[0] > hi[0] {
+        return ([-100.0; 3], [100.0; 3]);
+    }
+    (lo, hi)
 }
 
 #[derive(Default)]
@@ -204,9 +178,10 @@ pub struct View3d {
     fast: bool,
     thickness: Thickness,
     hide_threads: bool,
-    service: Option<MeshService>,
+    service: Option<GarmentService>,
     gpu: Option<Gpu>,
-    scene: Option<Scene>,
+    /// Peran panel untuk rakitan pada revisi tertentu.
+    assembly: Option<(u64, Assembly)>,
     fit: bool,
     fitted_for: Option<(String, u32)>,
     /// Keadaan terakhir yang digambar; sama berarti tekstur lama dipakai lagi.
@@ -271,67 +246,45 @@ fn ribbon(out: &mut Vec<f32>, line: &[Vec3], width: f32, color: [f32; 3]) {
     }
 }
 
-/// Tepi panel dan benang jahit.
-fn threads(
-    scene: &Scene,
-    hidden: &HashSet<usize>,
-    selected_seam: Option<u32>,
-    seams: bool,
-) -> Vec<f32> {
+/// Tepi panel yang terbuka dan garis jahit.
+fn threads(garment: &Garment, shown: &[bool], selected_seam: Option<u32>, seams: bool) -> Vec<f32> {
     let mut out = Vec::new();
-    let t = &scene.template;
-    let place = |i: usize, p| scene.placements[i].point(p);
-    // Garis lurus pada pola ikut melengkung di 3D, jadi dibagi pendek-pendek.
-    let fine = |i: usize, line: &[garment_pattern::Point]| -> Vec<Vec3> {
-        let mut points = Vec::new();
-        for w in line.windows(2) {
-            let steps = (w[0].distance(w[1]) / 20.0).ceil().max(1.0) as usize;
-            points.extend((0..steps).map(|k| place(i, w[0].lerp(w[1], k as f64 / steps as f64))));
-        }
-        points.extend(line.last().map(|&p| place(i, p)));
-        points
-    };
     let edge = linear(Color32::from_rgb(56, 66, 84));
-    for (i, piece) in t.pieces.iter().enumerate() {
-        if hidden.contains(&i) || !piece.visible {
-            continue;
+    for (panel, _) in garment.panels.iter().zip(shown).filter(|(_, &v)| v) {
+        let Ok(panel) = panel else { continue };
+        let mut uses: HashMap<(u32, u32), u32> = HashMap::new();
+        for &[a, b, c] in &panel.mesh.triangles {
+            for (x, y) in [(a, b), (b, c), (c, a)] {
+                *uses.entry((x.min(y), x.max(y))).or_default() += 1;
+            }
         }
-        for e in 0..piece.outline.len() {
-            ribbon(&mut out, &fine(i, &piece.edge_line(e)), 2.0, edge);
+        let mut open: Vec<_> = uses
+            .into_iter()
+            .filter(|(e, count)| *count == 1 && !panel.sewn.contains(e))
+            .map(|(e, _)| e)
+            .collect();
+        open.sort_unstable();
+        for (a, b) in open {
+            let line = [a, b].map(|v| panel.positions[v as usize]);
+            ribbon(&mut out, &line, 2.0, edge);
         }
     }
     if !seams {
         return out;
     }
-    for seam in t
-        .seams
-        .iter()
-        .filter(|s| scene.assembly.seams.contains(&s.id))
-    {
-        let chosen = selected_seam == Some(seam.id);
-        let color = linear(theme::seam_color(seam.id));
-        let width = if chosen { 7.0 } else { 3.5 };
-        for segment in seam.a.iter().chain(&seam.b) {
-            let (Some((i, _)), Some(line)) = (segment.locate(t), segment.line(t)) else {
-                continue;
-            };
-            if !hidden.contains(&i) {
-                ribbon(&mut out, &fine(i, &line), width, color);
-            }
-        }
-        let length = sewing::side_length(t, &seam.a).unwrap_or(0.0);
-        let count = ((length / 45.0).ceil() as usize + 1).clamp(3, 24);
-        for link in sewing::matched(t, seam, count) {
-            if hidden.contains(&link.a_piece) || hidden.contains(&link.b_piece) {
-                continue;
-            }
-            ribbon(
-                &mut out,
-                &[place(link.a_piece, link.a), place(link.b_piece, link.b)],
-                if chosen { 3.0 } else { 1.5 },
-                color,
-            );
-        }
+    for seam in &garment.seams {
+        let chosen = selected_seam == Some(seam.seam);
+        let color = linear(theme::seam_color(seam.seam));
+        let width = if chosen { 7.0 } else { 2.5 };
+        let line: Vec<Vec3> = seam
+            .a
+            .iter()
+            .filter(|(piece, _)| shown.get(*piece) == Some(&true))
+            .filter_map(|&(piece, v)| {
+                Some(garment.panels[piece].as_ref().ok()?.positions[v as usize])
+            })
+            .collect();
+        ribbon(&mut out, &line, width, color);
     }
     out
 }
@@ -638,22 +591,10 @@ impl View3d {
         let ctx = ui.ctx().clone();
         let service = self
             .service
-            .get_or_insert_with(|| MeshService::new(move || ctx.request_repaint()));
-        if self.scene.as_ref().is_none_or(|s| s.template != *template) {
-            self.scene = Some(Scene::new(template));
-        }
-        let Some(scene) = &self.scene else { return };
-
+            .get_or_insert_with(|| GarmentService::new(move || ctx.request_repaint()));
         let available = ui.available_size().max(egui::vec2(32.0, 32.0));
         let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
         let aspect = rect.width() / rect.height();
-        let identity = (template.id.clone(), template.version);
-        if self.fit || self.fitted_for.as_ref() != Some(&identity) {
-            let (lo, hi) = scene.bounds();
-            self.camera.fit(lo, hi, aspect);
-            self.fit = false;
-            self.fitted_for = Some(identity);
-        }
         let delta = response.drag_delta();
         if response.dragged_by(egui::PointerButton::Secondary)
             || response.dragged_by(egui::PointerButton::Middle)
@@ -682,39 +623,74 @@ impl View3d {
             (false, Quality::Auto) => Lod::for_zoom(self.camera.pixels_per_mm(rect.height() * ppp)),
         };
         service.poll();
-        service.request(&template.pieces, lod);
+        service.request(template, lod);
         let busy = service.busy();
+        let colors = theme::palette(ui);
+        let Some((shape, garment)) = service.get(&template.id) else {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Merakit garmen…",
+                egui::FontId::proportional(13.0),
+                colors.muted,
+            );
+            return;
+        };
+        let revision = service.revision;
+        if self.assembly.as_ref().is_none_or(|(r, _)| *r != revision) {
+            self.assembly = Some((revision, assemble(shape)));
+        }
+        let Some((_, assembly)) = &self.assembly else {
+            return;
+        };
+        let identity = (template.id.clone(), template.version);
+        if self.fit || self.fitted_for.as_ref() != Some(&identity) {
+            let (lo, hi) = bounds(garment);
+            self.camera.fit(lo, hi, aspect);
+            self.fit = false;
+            self.fitted_for = Some(identity);
+        }
+
+        // Rakitan bisa sedikit tertinggal dari pola yang sedang diedit: cocokkan lewat ID.
+        let index_of = |id: &str| template.pieces.iter().position(|p| p.id == id);
+        let shown: Vec<bool> = shape
+            .pieces
+            .iter()
+            .map(|p| {
+                index_of(&p.id).is_some_and(|i| !hidden.contains(&i) && template.pieces[i].visible)
+            })
+            .collect();
 
         let Some(gpu) = &mut self.gpu else { return };
+        let thickness = self.thickness.0;
         let mut changed = false;
         let mut alive = HashSet::new();
         let mut failed = Vec::new();
-        for (i, piece) in template.pieces.iter().enumerate() {
-            if hidden.contains(&i) || !piece.visible {
+        for (i, piece) in shape.pieces.iter().enumerate() {
+            if !shown[i] {
                 continue;
             }
-            let Some(mesh) = service.get(&piece.id, lod) else {
-                if let Some(error) = service.error(&piece.id, lod) {
+            let panel = match &garment.panels[i] {
+                Ok(panel) => panel,
+                Err(error) => {
                     failed.push(format!("{}: {}", piece.name, error.label()));
+                    continue;
                 }
-                continue;
             };
-            let placement = scene.placements[i];
-            let mut color = role_color(scene.assembly.panels[i].role);
-            if selected_piece == Some(i) {
+            let mut color = role_color(assembly.panels[i].role);
+            if selected_piece.is_some() && selected_piece == index_of(&piece.id) {
                 // Sedikit lebih terang agar warna peran tetap terbaca.
                 color = color.lerp_to_gamma(Color32::WHITE, 0.22);
             }
             alive.insert(piece.id.clone());
-            // Hanya panel yang mesh, penempatan, atau warnanya berubah yang diunggah ulang.
-            let thickness = self.thickness.0;
-            let stamp = format!("{:p}{placement:?}{color:?}{thickness}", Arc::as_ptr(mesh));
+            // Hanya panel yang rakitan, warna, atau ketebalannya berubah yang diunggah ulang.
+            let stamp = format!("{revision}{color:?}{thickness}");
             if gpu.panels.get(&piece.id).is_some_and(|p| p.stamp == stamp) {
                 continue;
             }
-            let surface = solid::build(mesh, &placement, piece.bounds(), thickness);
+            let surface = solid::build(panel, piece.bounds(), thickness);
             let data = vertex_data(&surface, linear(color));
-            let panel = Panel {
+            let buffers = Panel {
                 stamp,
                 vertices: gpu.buffer(
                     &bytes(&data, f32::to_le_bytes),
@@ -727,7 +703,7 @@ impl View3d {
                     surface.indices.len(),
                 ),
             };
-            gpu.panels.insert(piece.id.clone(), panel);
+            gpu.panels.insert(piece.id.clone(), buffers);
             changed = true;
         }
         let before = gpu.panels.len();
@@ -739,15 +715,13 @@ impl View3d {
             (rect.width() * ppp).round().clamp(1.0, 4096.0) as u32,
             (rect.height() * ppp).round().clamp(1.0, 4096.0) as u32,
         ];
-        let mut hidden_list: Vec<_> = hidden.iter().collect();
-        hidden_list.sort();
         let lines_key = format!(
-            "{}{}{:?}{:?}{}",
-            service.revision, scene.key, hidden_list, selected_seam, self.hide_threads
+            "{revision}{shown:?}{:?}{}",
+            selected_seam, self.hide_threads
         );
         let key = format!("{lines_key}{:?}{dark}{size:?}", self.camera);
         if gpu.threads.is_none() || !self.drawn.starts_with(&lines_key) {
-            let data = threads(scene, hidden, selected_seam, !self.hide_threads);
+            let data = threads(garment, &shown, selected_seam, !self.hide_threads);
             gpu.threads = Some(gpu.buffer(
                 &bytes(&data, f32::to_le_bytes),
                 wgpu::BufferUsages::VERTEX,
@@ -768,22 +742,34 @@ impl View3d {
             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
             Color32::WHITE,
         );
-        let colors = theme::palette(ui);
-        let loose: Vec<&str> = scene
-            .assembly
+        let loose: Vec<&str> = assembly
             .unconnected()
             .into_iter()
-            .map(|i| template.pieces[i].name.as_str())
+            .map(|i| shape.pieces[i].name.as_str())
             .collect();
-        let mut note = vec!["Pratinjau penataan panel · belum ada simulasi kain".to_owned()];
+        let mut note = vec!["Rakitan kaku dari data jahitan · tanpa simulasi kain".to_owned()];
+        if garment.seams.is_empty() {
+            note.push("Belum ada jahitan yang bisa dipakai: panel hanya ditata".to_owned());
+        }
         if !loose.is_empty() {
             note.push(format!("Belum tersambung: {}", loose.join(", ")));
+        }
+        for (id, reason) in garment.rejected.iter().take(3) {
+            note.push(format!("Jahitan #{id} tidak dipakai — {reason}"));
+        }
+        for (id, reason) in garment.warnings.iter().take(2) {
+            note.push(format!("Periksa jahitan #{id} — {reason}"));
+        }
+        let more =
+            garment.rejected.len().saturating_sub(3) + garment.warnings.len().saturating_sub(2);
+        if more > 0 {
+            note.push(format!("… dan {more} catatan jahitan lain"));
         }
         if !failed.is_empty() {
             note.push(format!("Tidak bisa dibuat 3D — {}", failed.join("; ")));
         }
-        if busy > 0 {
-            note.push(format!("Menghitung mesh ({busy} panel)…"));
+        if busy {
+            note.push("Merakit ulang…".to_owned());
         }
         for (i, text) in note.iter().enumerate() {
             painter.text(

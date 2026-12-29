@@ -1,6 +1,6 @@
 //! Library template berversi di SQLite (`patterns.db`).
 //! Versi terbit tidak pernah diubah; perubahan dibuat sebagai draf versi baru.
-use crate::{basic_tee_m, validate, Piece, Template};
+use crate::{basic_tee_m, basic_tee_m_sewn, validate, Piece, Template};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use std::path::Path;
@@ -75,10 +75,23 @@ fn prepare(c: Connection) -> rusqlite::Result<Connection> {
 impl Library {
     fn init(c: Connection) -> Result<Self> {
         let library = Self(c);
-        let tee = basic_tee_m();
+        let tee = basic_tee_m_sewn();
+        let data = serde_json::to_string(&tee)?;
         library.0.execute(
             "INSERT OR IGNORE INTO pattern_versions VALUES(?1, ?2, ?3, 'published', ?4)",
-            params![tee.id, tee.size, tee.version, serde_json::to_string(&tee)?],
+            params![tee.id, tee.size, tee.version, data],
+        )?;
+        // Bawaan lama tanpa jahitan yang belum pernah diubah diganti dengan yang berjahitan.
+        library.0.execute(
+            "UPDATE pattern_versions SET data = ?4
+             WHERE id = ?1 AND size = ?2 AND version = ?3 AND data = ?5",
+            params![
+                tee.id,
+                tee.size,
+                tee.version,
+                data,
+                serde_json::to_string(&basic_tee_m())?
+            ],
         )?;
         Ok(library)
     }

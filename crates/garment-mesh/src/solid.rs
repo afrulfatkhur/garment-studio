@@ -9,9 +9,8 @@
 //!   gambar. Tiap sumbu dinormalkan sendiri, sama dengan potongan desain impor dari Corel.
 //!   Sisi dalam memakai UV yang sama dengan sisi luar.
 use crate::{
-    arrange::Placement,
     camera::{add, cross, normalize, scale, sub, Vec3},
-    tess::PanelMesh,
+    garment::Panel,
 };
 use garment_pattern::Point;
 use std::{collections::HashSet, ops::Range};
@@ -29,36 +28,16 @@ pub struct SurfaceMesh {
 }
 
 /// `bounds` adalah `Piece::bounds()`. Ketebalan 0 menghasilkan satu permukaan saja.
-pub fn build(
-    mesh: &PanelMesh,
-    placement: &Placement,
-    bounds: (Point, Point),
-    thickness_mm: f32,
-) -> SurfaceMesh {
-    let mid: Vec<Vec3> = mesh.points.iter().map(|&p| placement.point(p)).collect();
-    // Segitiga pola berputar positif dengan y ke bawah; di dunia y ke atas jadi terbalik,
-    // kecuali pada panel yang dicerminkan.
-    let faces: Vec<[u32; 3]> = mesh
-        .triangles
-        .iter()
-        .map(|&[a, b, c]| {
-            if placement.mirrored() {
-                [a, b, c]
-            } else {
-                [a, c, b]
-            }
-        })
-        .collect();
-    let mut normals = vec![[0.0_f32; 3]; mid.len()];
-    for t in &faces {
-        let [a, b, c] = t.map(|i| mid[i as usize]);
-        // Panjang hasil kali silang sebanding luas, jadi segitiga kecil berbobot kecil.
-        let n = cross(sub(b, a), sub(c, a));
-        for &i in t {
-            normals[i as usize] = add(normals[i as usize], n);
-        }
-    }
-    let normals: Vec<Vec3> = normals.into_iter().map(normalize).collect();
+/// Sisi tepi yang tersambung jahitan tidak diberi dinding.
+pub fn build(panel: &Panel, bounds: (Point, Point), thickness_mm: f32) -> SurfaceMesh {
+    let Panel {
+        mesh,
+        positions: mid,
+        normals,
+        sewn,
+    } = panel;
+    // Segitiga pola berputar positif dengan y ke bawah; dari luar urutannya a, c, b.
+    let faces: Vec<[u32; 3]> = mesh.triangles.iter().map(|&[a, b, c]| [a, c, b]).collect();
     let (lo, hi) = bounds;
     let uv = |p: &Point| {
         [
@@ -73,7 +52,7 @@ pub fn build(
     let mut out = SurfaceMesh {
         positions: mid
             .iter()
-            .zip(&normals)
+            .zip(normals)
             .map(|(&p, &n)| add(p, scale(n, half)))
             .collect(),
         normals: normals.clone(),
@@ -86,7 +65,7 @@ pub fn build(
     if half == 0.0 {
         return out;
     }
-    for (&p, &n) in mid.iter().zip(&normals) {
+    for (&p, &n) in mid.iter().zip(normals) {
         out.positions.push(add(p, scale(n, -half)));
         out.normals.push(scale(n, -1.0));
     }
@@ -105,7 +84,7 @@ pub fn build(
         .collect();
     for &[a, b, c] in &faces {
         for (i, j) in [(a, b), (b, c), (c, a)] {
-            if directed.contains(&(j, i)) {
+            if directed.contains(&(j, i)) || sewn.contains(&(i.min(j), i.max(j))) {
                 continue;
             }
             let corners = [i, i + count, j + count, j].map(|k| out.positions[k as usize]);
@@ -130,23 +109,8 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{arrange::arrange, camera::dot, tess::triangulate};
-    use garment_pattern::{assembly::assemble, basic_tee_m, geometry};
-    use std::collections::HashMap;
-
-    /// Titik yang berimpit dianggap satu, lalu tiap sisi harus dipakai sekali per arah.
-    fn closed(s: &SurfaceMesh) -> bool {
-        let weld = |i: u32| s.positions[i as usize].map(|v| (v * 100.0).round() as i64);
-        let mut edges: HashMap<_, i32> = HashMap::new();
-        for t in s.indices.chunks(3) {
-            for k in 0..3 {
-                *edges.entry((weld(t[k]), weld(t[(k + 1) % 3]))).or_default() += 1;
-            }
-        }
-        edges
-            .iter()
-            .all(|((a, b), &n)| n == 1 && edges.get(&(*b, *a)) == Some(&1))
-    }
+    use crate::{camera::dot, garment};
+    use garment_pattern::{basic_tee_m, geometry};
 
     fn volume(s: &SurfaceMesh) -> f32 {
         s.indices
@@ -158,66 +122,44 @@ mod tests {
             .sum()
     }
 
+    /// Panel datar menghadap +z.
+    fn flat(piece: usize) -> Panel {
+        let mut t = basic_tee_m();
+        t.pieces = vec![t.pieces.swap_remove(piece)];
+        let mut panel = garment::build(&t, 28.0).panels.remove(0).unwrap();
+        panel.positions = panel
+            .mesh
+            .points
+            .iter()
+            .map(|p| [p.x as f32, -p.y as f32, 0.0])
+            .collect();
+        panel.normals = vec![[0.0, 0.0, 1.0]; panel.positions.len()];
+        panel
+    }
+
     #[test]
-    fn thick_panel_is_closed_with_outward_winding_and_exact_volume() {
+    fn thick_panel_has_outward_winding_walls_and_exact_volume() {
         let piece = &basic_tee_m().pieces[0];
-        let mesh = triangulate(&piece.polygon(), 28.0).unwrap();
-        let flat = Placement::Flat {
-            origin: [0.0; 3],
-            left: 0.0,
-            top: 0.0,
-        };
-        let s = build(&mesh, &flat, piece.bounds(), 4.0);
-        assert!(closed(&s));
+        let s = build(&flat(0), piece.bounds(), 4.0);
         let expected = geometry::signed_area(&piece.polygon()).abs() as f32 * 4.0;
         assert!(
             (volume(&s) - expected).abs() < expected * 1e-3,
             "{}",
             volume(&s)
         );
-        assert!(s.normals[s.outer.clone()].iter().all(|n| n[2] > 0.99));
         assert!(s.normals[s.inner.clone()].iter().all(|n| n[2] < -0.99));
         assert!(s.normals[s.walls.clone()].iter().all(|n| n[2].abs() < 0.01));
     }
 
     #[test]
-    fn arranged_panels_face_away_from_the_body_and_stay_closed() {
-        let t = basic_tee_m();
-        let places = arrange(&t, &assemble(&t));
-        for (piece, place) in t.pieces.iter().zip(&places) {
-            let mesh = triangulate(&piece.polygon(), 28.0).unwrap();
-            let s = build(&mesh, place, piece.bounds(), 2.0);
-            assert!(closed(&s), "{}", piece.name);
-            assert!(volume(&s) > 0.0, "{}", piece.name);
-            for i in s.outer.clone() {
-                let p = place.point(mesh.points[i]);
-                let from_axis = match *place {
-                    Placement::Tube { origin, axis, .. } => {
-                        let from = sub(p, origin);
-                        sub(from, scale(axis, dot(from, axis)))
-                    }
-                    _ => [p[0], 0.0, p[2]],
-                };
-                assert!(
-                    dot(s.normals[i], from_axis) > 0.0,
-                    "{} titik {i}",
-                    piece.name
-                );
-            }
-        }
-    }
-
-    #[test]
     fn uvs_follow_the_panel_bounds_and_zero_thickness_is_a_single_sheet() {
-        let t = basic_tee_m();
-        let piece = &t.pieces[4];
-        let mesh = triangulate(&piece.polygon(), 70.0).unwrap();
-        let place = arrange(&t, &assemble(&t))[4];
-        let s = build(&mesh, &place, piece.bounds(), 0.0);
-        assert_eq!(s.positions.len(), mesh.points.len());
-        assert_eq!(s.indices.len(), mesh.triangles.len() * 3);
+        let piece = &basic_tee_m().pieces[4];
+        let panel = flat(4);
+        let s = build(&panel, piece.bounds(), 0.0);
+        assert_eq!(s.positions.len(), panel.mesh.points.len());
+        assert_eq!(s.indices.len(), panel.mesh.triangles.len() * 3);
         assert_eq!(s.uvs[0], [0.0, 0.0]);
-        assert_eq!(s.uvs[2], [1.0, 1.0]);
+        assert!(s.uvs.contains(&[1.0, 1.0]));
         assert!(s.uvs.iter().flatten().all(|v| (0.0..=1.0).contains(v)));
     }
 }

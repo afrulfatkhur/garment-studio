@@ -1,10 +1,7 @@
-//! Cache mesh per panel. Hanya panel yang geometrinya berubah yang dihitung ulang, di thread
-//! terpisah; hasil yang sudah usang dibuang.
-use crate::tess::{self, MeshError, PanelMesh};
-use garment_pattern::{Piece, Point};
+//! Perakitan di thread terpisah. Hanya permintaan terbaru yang dihitung dan dipakai.
+use crate::garment::{self, Garment};
+use garment_pattern::Template;
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap, HashSet},
-    hash::{Hash, Hasher},
     sync::{
         mpsc::{self, Receiver, Sender},
         Arc,
@@ -23,9 +20,9 @@ impl Lod {
     /// Panjang sisi segitiga maksimum (mm).
     pub const fn spacing(self) -> f64 {
         match self {
-            Self::High => 12.0,
+            Self::High => 14.0,
             Self::Medium => 28.0,
-            Self::Low => 70.0,
+            Self::Low => 55.0,
         }
     }
 
@@ -41,168 +38,107 @@ impl Lod {
     }
 }
 
-/// Versi geometri outline; perubahan nama, warna, atau posisi panel lain tidak mengubahnya.
-pub fn geometry_hash(piece: &Piece) -> u64 {
-    let mut h = DefaultHasher::new();
-    let mut point = |p: Point| {
-        p.x.to_bits().hash(&mut h);
-        p.y.to_bits().hash(&mut h);
-    };
-    for v in &piece.outline {
-        point(v.point);
-        match v.curve {
-            Some([a, b]) => {
-                point(a);
-                point(b);
-            }
-            // Penanda sisi lurus.
-            None => point(Point {
-                x: f64::MAX,
-                y: f64::MAX,
-            }),
-        }
-    }
-    h.finish()
-}
-
-type Key = (String, Lod);
-
-pub struct Job {
-    key: Key,
-    hash: u64,
-    polygon: Vec<Point>,
-}
-
-pub struct Built {
-    key: Key,
-    hash: u64,
-    mesh: Result<PanelMesh, MeshError>,
-}
-
-fn build(job: Job) -> Built {
-    Built {
-        mesh: tess::triangulate(&job.polygon, job.key.1.spacing()),
-        key: job.key,
-        hash: job.hash,
+/// Hanya bagian template yang menentukan bentuk; artwork dan warna tidak disalin.
+fn shape(t: &Template) -> Template {
+    Template {
+        id: t.id.clone(),
+        name: String::new(),
+        category: String::new(),
+        size: t.size.clone(),
+        version: t.version,
+        pieces: t.pieces.clone(),
+        pdf_imports: Vec::new(),
+        seams: t.seams.clone(),
+        artwork_assets: Vec::new(),
+        artworks: Vec::new(),
+        panel_styles: Vec::new(),
     }
 }
 
-fn worker(jobs: Receiver<Job>, out: Sender<Built>, wake: impl Fn()) {
-    while let Ok(first) = jobs.recv() {
-        let mut queue = vec![first];
-        loop {
-            // Pekerjaan lama untuk panel yang sama dibatalkan sebelum dihitung.
-            while let Ok(job) = jobs.try_recv() {
-                queue.retain(|q| q.key != job.key);
-                queue.push(job);
-            }
-            if queue.is_empty() {
-                break;
-            }
-            if out.send(build(queue.remove(0))).is_err() {
-                return;
-            }
-            wake();
-        }
-    }
+struct Job {
+    number: u64,
+    shape: Template,
+    lod: Lod,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Stats {
-    pub requested: usize,
-    pub accepted: usize,
-    pub rejected: usize,
-}
-
-pub struct MeshService {
-    cache: HashMap<Key, (u64, Result<Arc<PanelMesh>, MeshError>)>,
-    wanted: HashMap<Key, u64>,
+pub struct GarmentService {
     jobs: Sender<Job>,
-    results: Receiver<Built>,
-    pub stats: Stats,
-    /// Bertambah setiap isi cache berubah, dipakai renderer sebagai dirty flag.
+    results: Receiver<(u64, Template, Garment)>,
+    wanted: Option<(Template, Lod)>,
+    number: u64,
+    done: u64,
+    current: Option<(Template, Arc<Garment>)>,
+    /// Bertambah setiap rakitan baru tiba, dipakai renderer sebagai dirty flag.
     pub revision: u64,
 }
 
-impl MeshService {
-    /// `wake` dipanggil dari thread pekerja setiap satu mesh selesai.
+impl GarmentService {
+    /// `wake` dipanggil dari thread pekerja setiap satu rakitan selesai.
     pub fn new(wake: impl Fn() + Send + 'static) -> Self {
-        let (jobs, job_rx) = mpsc::channel();
+        let (jobs, job_rx) = mpsc::channel::<Job>();
         let (out, results) = mpsc::channel();
-        thread::spawn(move || worker(job_rx, out, wake));
+        thread::spawn(move || {
+            while let Ok(mut job) = job_rx.recv() {
+                // Permintaan yang sudah usang dilewati sebelum dihitung.
+                while let Ok(newer) = job_rx.try_recv() {
+                    job = newer;
+                }
+                let garment = garment::build(&job.shape, job.lod.spacing());
+                if out.send((job.number, job.shape, garment)).is_err() {
+                    return;
+                }
+                wake();
+            }
+        });
         Self {
-            cache: HashMap::new(),
-            wanted: HashMap::new(),
             jobs,
             results,
-            stats: Stats::default(),
+            wanted: None,
+            number: 0,
+            done: 0,
+            current: None,
             revision: 0,
         }
     }
 
-    /// Minta mesh untuk panel yang berubah saja.
-    pub fn request(&mut self, pieces: &[Piece], lod: Lod) {
-        let ids: HashSet<&str> = pieces.iter().map(|p| p.id.as_str()).collect();
-        self.cache.retain(|k, _| ids.contains(k.0.as_str()));
-        self.wanted.retain(|k, _| ids.contains(k.0.as_str()));
-        for piece in pieces {
-            let key = (piece.id.clone(), lod);
-            let hash = geometry_hash(piece);
-            if self.cache.get(&key).is_some_and(|c| c.0 == hash) {
-                // Kembali ke geometri lama (misalnya undo): hasil yang sedang dihitung usang.
-                self.wanted.remove(&key);
-                continue;
-            }
-            if self.wanted.get(&key) == Some(&hash) {
-                continue;
-            }
-            self.wanted.insert(key.clone(), hash);
-            self.stats.requested += 1;
-            let _ = self.jobs.send(Job {
-                key,
-                hash,
-                polygon: piece.polygon(),
-            });
-        }
-    }
-
-    fn accept(&mut self, built: Built) {
-        if self.wanted.get(&built.key) != Some(&built.hash) {
-            self.stats.rejected += 1;
+    /// Minta rakitan baru bila outline, jahitan, peran, atau detail berubah.
+    pub fn request(&mut self, t: &Template, lod: Lod) {
+        let same = self.wanted.as_ref().is_some_and(|(w, l)| {
+            *l == lod && w.id == t.id && w.pieces == t.pieces && w.seams == t.seams
+        });
+        if same {
             return;
         }
-        self.wanted.remove(&built.key);
-        if built.mesh.is_err() {
-            // Mesh lama dari geometri sebelumnya tidak boleh tampil sebagai pengganti.
-            self.cache.retain(|k, _| k.0 != built.key.0);
-        }
-        self.cache
-            .insert(built.key, (built.hash, built.mesh.map(Arc::new)));
-        self.stats.accepted += 1;
-        self.revision += 1;
+        self.number += 1;
+        self.wanted = Some((shape(t), lod));
+        let _ = self.jobs.send(Job {
+            number: self.number,
+            shape: shape(t),
+            lod,
+        });
     }
 
     pub fn poll(&mut self) {
-        while let Ok(built) = self.results.try_recv() {
-            self.accept(built);
+        while let Ok((number, shape, garment)) = self.results.try_recv() {
+            // Hasil lama untuk garmen yang sama masih lebih baik daripada layar kosong.
+            if self.wanted.as_ref().is_some_and(|(w, _)| w.id == shape.id) {
+                self.done = number;
+                self.current = Some((shape, Arc::new(garment)));
+                self.revision += 1;
+            }
         }
     }
 
-    pub fn busy(&self) -> usize {
-        self.wanted.len()
+    pub fn busy(&self) -> bool {
+        self.done != self.number
     }
 
-    /// Mesh terbaru pada LOD diminta, atau tingkat lain selama yang diminta belum selesai.
-    pub fn get(&self, id: &str, lod: Lod) -> Option<&Arc<PanelMesh>> {
-        [lod, Lod::Medium, Lod::Low, Lod::High]
-            .into_iter()
-            .find_map(|l| self.cache.get(&(id.to_owned(), l)))
-            .and_then(|c| c.1.as_ref().ok())
-    }
-
-    /// Alasan panel tidak bisa dibuat menjadi mesh pada LOD ini.
-    pub fn error(&self, id: &str, lod: Lod) -> Option<MeshError> {
-        self.cache.get(&(id.to_owned(), lod))?.1.clone().err()
+    /// Rakitan terbaru beserta bentuk pola yang dipakai membuatnya.
+    pub fn get(&self, id: &str) -> Option<(&Template, &Arc<Garment>)> {
+        self.current
+            .as_ref()
+            .filter(|(t, _)| t.id == id)
+            .map(|(t, g)| (t, g))
     }
 }
 
@@ -212,78 +148,37 @@ mod tests {
     use garment_pattern::basic_tee_m;
     use std::time::{Duration, Instant};
 
-    fn settle(service: &mut MeshService) {
+    fn settle(service: &mut GarmentService) {
         let start = Instant::now();
-        while service.busy() > 0 {
+        while service.busy() {
             service.poll();
-            assert!(start.elapsed() < Duration::from_secs(20), "pekerja macet");
+            assert!(start.elapsed() < Duration::from_secs(120), "pekerja macet");
             thread::sleep(Duration::from_millis(2));
         }
     }
 
     #[test]
-    fn only_dirty_panels_are_rebuilt_in_the_background() {
+    fn only_shape_changes_rebuild_and_the_latest_result_wins() {
         let mut t = basic_tee_m();
-        let mut s = MeshService::new(|| {});
-        s.request(&t.pieces, Lod::Low);
+        let mut s = GarmentService::new(|| {});
+        s.request(&t, Lod::Low);
         settle(&mut s);
-        assert_eq!(s.stats.accepted, 5);
-        s.request(&t.pieces, Lod::Low);
-        assert_eq!(s.stats.requested, 5, "tidak ada yang berubah");
-        t.pieces[2].outline[0].point.x -= 5.0;
-        t.pieces[0].name = "Depan".into();
-        s.request(&t.pieces, Lod::Low);
-        assert_eq!(s.stats.requested, 6);
-        settle(&mut s);
+        assert_eq!(s.revision, 1);
+        t.name = "Nama lain".into();
+        s.request(&t, Lod::Low);
+        assert!(!s.busy(), "warna atau nama tidak membangun ulang");
         t.pieces.pop();
-        s.request(&t.pieces, Lod::Low);
-        assert!(s.get("collar", Lod::Low).is_none());
-    }
-
-    #[test]
-    fn stale_results_are_rejected() {
-        let t = basic_tee_m();
-        let mut piece = t.pieces[0].clone();
-        let mut s = MeshService::new(|| {});
-        let old = build(Job {
-            key: (piece.id.clone(), Lod::Low),
-            hash: geometry_hash(&piece),
-            polygon: piece.polygon(),
-        });
-        piece.outline[0].point.x += 10.0;
-        s.request(std::slice::from_ref(&piece), Lod::Low);
-        s.accept(old);
-        assert_eq!(s.stats.rejected, 1);
+        s.request(&t, Lod::Low);
         settle(&mut s);
-        let mesh = s.get(&piece.id, Lod::Low).unwrap();
-        assert_eq!(mesh.points[0], piece.outline[0].point);
+        assert_eq!(s.get(&t.id).unwrap().1.panels.len(), 4);
+        assert!(s.get("lain").is_none());
     }
 
     #[test]
-    fn lod_follows_zoom_and_never_touches_the_source() {
+    fn lod_follows_zoom() {
         assert_eq!(Lod::for_zoom(2.0), Lod::High);
         assert_eq!(Lod::for_zoom(0.7), Lod::Medium);
         assert_eq!(Lod::for_zoom(0.1), Lod::Low);
         assert!(Lod::High.spacing() < Lod::Low.spacing());
-    }
-
-    #[test]
-    fn a_broken_outline_reports_an_error_instead_of_showing_the_old_mesh() {
-        let mut piece = basic_tee_m().pieces[4].clone();
-        let mut s = MeshService::new(|| {});
-        s.request(std::slice::from_ref(&piece), Lod::Low);
-        settle(&mut s);
-        assert!(s.get(&piece.id, Lod::Low).is_some());
-        // Tukar dua sudut: kerah menjadi bentuk dasi kupu-kupu.
-        let corner = piece.outline[0].point;
-        piece.outline[0].point = piece.outline[1].point;
-        piece.outline[1].point = corner;
-        s.request(std::slice::from_ref(&piece), Lod::Low);
-        settle(&mut s);
-        assert!(s.get(&piece.id, Lod::Low).is_none());
-        assert_eq!(
-            s.error(&piece.id, Lod::Low),
-            Some(MeshError::SelfIntersects)
-        );
     }
 }

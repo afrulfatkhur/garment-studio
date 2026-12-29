@@ -1,6 +1,6 @@
 use garment_pattern::{
-    basic_tee_m, geometry, validate, HandleMode, Library, NativePath, PathCommand, Piece, Point,
-    Status, Template,
+    basic_tee_m, basic_tee_m_sewn, geometry, validate, HandleMode, Library, NativePath,
+    PathCommand, Piece, Point, Status, Template,
 };
 
 fn p(x: f64, y: f64) -> Point {
@@ -335,7 +335,7 @@ fn library_versioning_persists() {
     let (lib, warning) = Library::open_or_repair(&db).unwrap();
     assert!(warning.is_none());
     let v1 = lib.published().unwrap().remove(0);
-    assert_eq!(v1, basic_tee_m());
+    assert_eq!(v1, basic_tee_m_sewn());
     assert!(
         lib.save_draft(&v1.key(), &v1).is_err(),
         "versi terbit tidak boleh diubah"
@@ -397,4 +397,19 @@ fn saving_an_unstored_draft_inserts_it() {
     t.name = "Diubah".into();
     lib.save_draft(&key, &t).unwrap();
     assert_eq!(lib.get(&key).unwrap().unwrap().template.name, "Diubah");
+}
+
+#[test]
+fn unsewn_builtin_tee_is_upgraded_to_the_sewn_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("patterns.db");
+    drop(Library::open_or_repair(&db).unwrap());
+    // Tiru library buatan versi lama: template bawaan tanpa jahitan.
+    let old = serde_json::to_string(&basic_tee_m()).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE pattern_versions SET data = ?1", [old])
+        .unwrap();
+    let (lib, _) = Library::open_or_repair(&db).unwrap();
+    assert!(!lib.published().unwrap()[0].seams.is_empty());
 }
