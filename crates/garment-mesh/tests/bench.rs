@@ -25,7 +25,7 @@ fn load_times_on_a_real_model() {
     let data = std::fs::read(&path).unwrap();
     println!("baca FBX      {:?} ({} MB)", t.elapsed(), data.len() >> 20);
     let t = Instant::now();
-    let model = fbx::parse(&data).unwrap();
+    let (model, facts) = fbx::parse_with_facts(&data).unwrap();
     println!("parse FBX     {:?}", t.elapsed());
     drop(data);
     let t = Instant::now();
@@ -33,17 +33,29 @@ fn load_times_on_a_real_model() {
     println!("inspeksi      {:?}", t.elapsed());
     println!("puncak RAM    {:?} MB", peak_mb());
 
-    let source = cache::Stamp::of(&path).unwrap();
     let t = Instant::now();
-    cache::store(&cached, source, &model, &report).unwrap();
+    let source = cache::Stamp::of(&path).unwrap();
+    println!("sidik file    {:?}", t.elapsed());
+    let t = Instant::now();
+    cache::store(&cached, source, &model, &report, &facts).unwrap();
     println!(
         "tulis cache   {:?} ({} MB)",
         t.elapsed(),
         std::fs::metadata(&cached).unwrap().len() >> 20
     );
     let t = Instant::now();
-    let (again, _) = cache::load(&cached, source).unwrap();
+    let (again, ..) = cache::load(&cached, source).unwrap();
     println!("baca cache    {:?}", t.elapsed());
+    let shadow = folder.path().join("model.shadow");
+    for label in ["bayangan baru", "bayangan cache"] {
+        let t = Instant::now();
+        let result = cache::occlusion(Some(&shadow), &model);
+        println!(
+            "{label} {:?} (dari cache: {})",
+            t.elapsed(),
+            result.from_cache
+        );
+    }
     assert_eq!(again.positions, model.positions);
     assert_eq!(again.uvs, model.uvs);
     assert_eq!(again.indices, model.indices);

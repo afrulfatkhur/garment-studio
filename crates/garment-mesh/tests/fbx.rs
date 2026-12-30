@@ -259,13 +259,18 @@ fn cache_returns_the_same_mesh_and_rejects_stale_or_damaged_files() {
     std::fs::write(&source, &bytes).unwrap();
     let model = parse(&bytes).unwrap();
     let report = inspect::inspect(&model);
+    let facts = garment_mesh::fbx::Facts {
+        tangents: true,
+        textures: vec!["kain.png".into()],
+    };
     let stamp = cache::Stamp::of(&source).unwrap();
     let path = folder.path().join("cache/model.mesh");
 
     assert!(cache::load(&path, stamp).is_none());
-    cache::store(&path, stamp, &model, &report).unwrap();
+    cache::store(&path, stamp, &model, &report, &facts).unwrap();
     for _ in 0..2 {
-        let (again, checked) = cache::load(&path, stamp).unwrap();
+        let (again, checked, known) = cache::load(&path, stamp).unwrap();
+        assert_eq!(known, facts);
         assert_eq!(again.positions, model.positions);
         assert_eq!(again.normals, model.normals);
         assert_eq!(again.uvs, model.uvs);
@@ -281,6 +286,18 @@ fn cache_returns_the_same_mesh_and_rejects_stale_or_damaged_files() {
     std::fs::write(&source, [bytes.as_slice(), &[0; 16]].concat()).unwrap();
     assert!(cache::load(&path, cache::Stamp::of(&source).unwrap()).is_none());
 
+    // Isi diganti dengan ukuran dan waktu ubah yang sama: tetap ditolak.
+    let modified = |p: &std::path::Path| std::fs::metadata(p).unwrap().modified().unwrap();
+    std::fs::write(&source, &bytes).unwrap();
+    let before = modified(&source);
+    let first = cache::Stamp::of(&source).unwrap();
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    std::fs::write(&source, &changed).unwrap();
+    let file = std::fs::File::options().write(true).open(&source).unwrap();
+    file.set_modified(before).unwrap();
+    assert_ne!(cache::Stamp::of(&source).unwrap(), first);
+
     // Satu byte rusak atau file terpotong: ditolak, bukan dibaca salah.
     let good = std::fs::read(&path).unwrap();
     let mut bad = good.clone();
@@ -289,6 +306,33 @@ fn cache_returns_the_same_mesh_and_rejects_stale_or_damaged_files() {
     assert!(cache::load(&path, stamp).is_none());
     std::fs::write(&path, &good[..good.len() / 2]).unwrap();
     assert!(cache::load(&path, stamp).is_none());
+}
+
+#[test]
+fn shadow_cache_follows_the_geometry() {
+    use garment_mesh::cache;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("model.shadow");
+    let mut model = parse(&quad(&[0, 1, 2, -4])).unwrap();
+
+    let first = cache::occlusion(Some(&path), &model);
+    assert!(!first.from_cache && first.write_error.is_none());
+    let again = cache::occlusion(Some(&path), &model);
+    assert!(again.from_cache);
+    assert_eq!(again.values, first.values);
+
+    // Geometri lain (pose lain atau file diganti) tidak boleh memakai hasil lama.
+    model.positions[0][2] += 5.0;
+    assert!(!cache::occlusion(Some(&path), &model).from_cache);
+
+    // Cache rusak dihitung ulang.
+    let mut bad = std::fs::read(&path).unwrap();
+    let last = bad.len() - 9;
+    bad[last] ^= 1;
+    std::fs::write(&path, &bad).unwrap();
+    let repaired = cache::occlusion(Some(&path), &model);
+    assert!(!repaired.from_cache);
+    assert!(cache::occlusion(Some(&path), &model).from_cache);
 }
 
 fn object(kind: &'static str, id: i64, name: &str, class: &str, children: Vec<N>) -> N {

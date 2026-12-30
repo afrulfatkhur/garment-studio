@@ -12,7 +12,7 @@ use garment_mesh::{
     guide::{self, Guide},
     inner,
     inspect::{self, Report},
-    occlusion, panels, stitch,
+    panels, stitch,
 };
 use std::{
     collections::HashMap,
@@ -440,22 +440,20 @@ fn load(path: PathBuf, maps: Maps, cached: Option<PathBuf>, fit: Fit) -> Result<
     let stamp = cache::Stamp::of(&path).map_err(|e| e.to_string())?;
     let hit = cached.as_deref().and_then(|c| cache::load(c, stamp));
     let from_cache = hit.is_some();
-    let mut facts = None;
-    let (mut model, report) = match hit {
+    let (mut model, report, facts) = match hit {
         Some(found) => found,
         None => {
             let data = std::fs::read(&path).map_err(|e| e.to_string())?;
-            let model = fbx::parse(&data)?;
-            facts = fbx::facts(&data).ok();
+            let (model, facts) = fbx::parse_with_facts(&data)?;
             drop(data);
             let report = inspect::inspect(&model);
             if let Some(c) = &cached {
                 // Cache hanya pelengkap; kegagalannya tidak menggagalkan pemuatan.
-                if let Err(e) = cache::store(c, stamp, &model, &report) {
+                if let Err(e) = cache::store(c, stamp, &model, &report, &facts) {
                     log::warn!("Cache mesh tidak bisa ditulis: {e}");
                 }
             }
-            (model, report)
+            (model, report, facts)
         }
     };
     // Cache menyimpan hasil parser; penempatan pose diterapkan sesudahnya.
@@ -480,9 +478,18 @@ fn load(path: PathBuf, maps: Maps, cached: Option<PathBuf>, fit: Fit) -> Result<
     let panels = panels::panels(&model, &stitches);
     let inner = inner::inner(&model, &stitches);
     let shadow_start = std::time::Instant::now();
-    let occlusion = occlusion::occlusion(&model);
+    let shadow_file = cached.as_deref().map(|c| c.with_extension("shadow"));
+    let shadow = cache::occlusion(shadow_file.as_deref(), &model);
+    if let Some(e) = &shadow.write_error {
+        log::warn!("Cache bayangan tidak bisa ditulis: {e}");
+    }
     log::info!(
-        "Bayangan celah dihitung: {} ms",
+        "Bayangan celah {}: {} ms",
+        if shadow.from_cache {
+            "dari cache"
+        } else {
+            "dihitung"
+        },
         shadow_start.elapsed().as_millis()
     );
     let mut lo = [f32::MAX; 3];
@@ -508,8 +515,8 @@ fn load(path: PathBuf, maps: Maps, cached: Option<PathBuf>, fit: Fit) -> Result<
         panels,
         stitches,
         inner,
-        occlusion,
-        facts,
+        occlusion: shadow.values,
+        facts: Some(facts),
         has_normal,
         converted,
         bounds: (lo, hi),
@@ -1181,6 +1188,9 @@ impl ModelView {
         sampler: &wgpu::Sampler,
     ) -> bool {
         self.poll();
+        if self.loading.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
         let wanted = self.wanted();
         let Some(loaded) = &mut self.loaded else {
             return false;
@@ -1329,7 +1339,8 @@ impl ModelView {
     pub fn notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
         if self.loading.is_some() {
-            notes.push("Memuat model…".into());
+            let seconds = self.started.map_or(0, |s| s.elapsed().as_secs());
+            notes.push(format!("Memuat model… {seconds} dtk"));
         } else if self.building.is_some() {
             notes.push("Menyiapkan tekstur…".into());
         }

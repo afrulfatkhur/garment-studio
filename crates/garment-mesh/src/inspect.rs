@@ -205,8 +205,21 @@ pub fn inspect(model: &Model) -> Report {
 pub enum Level {
     Ok,
     /// Tidak bisa dipastikan otomatis; admin perlu melihat sendiri.
-    Manual,
+    Unverified,
     Warn,
+    /// Data tidak bisa dipakai.
+    Error,
+}
+
+impl Level {
+    pub fn label(self) -> &'static str {
+        match self {
+            Level::Ok => "Valid",
+            Level::Unverified => "Tidak dapat diverifikasi",
+            Level::Warn => "Peringatan",
+            Level::Error => "Error",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -216,7 +229,7 @@ pub struct Check {
     pub detail: String,
 }
 
-/// Laporan validasi dalam bahasa sehari-hari. `facts` kosong bila mesh dibaca dari cache.
+/// Laporan validasi dalam bahasa sehari-hari, hanya dari data yang benar-benar dibaca.
 pub fn checklist(model: &Model, report: &Report, facts: Option<&Facts>) -> Vec<Check> {
     let check = |label, level, detail: String| Check {
         label,
@@ -229,10 +242,35 @@ pub fn checklist(model: &Model, report: &Report, facts: Option<&Facts>) -> Vec<C
     names.sort_unstable();
     let empty = names.iter().filter(|n| n.is_empty()).count();
     let repeated = names.windows(2).filter(|w| w[0] == w[1]).count();
+    let vertices = model.positions.len();
+    let bad_normals = model
+        .normals
+        .iter()
+        .filter(|n| {
+            let length = n.iter().map(|v| v * v).sum::<f32>();
+            !(0.25..=2.25).contains(&length)
+        })
+        .count();
+    let normal_level = if model.normals.len() != vertices || bad_normals >= vertices {
+        Level::Error
+    } else {
+        warn_if(bad_normals > 0)
+    };
+    let flat_uv = model.uvs.windows(2).all(|p| p[0] == p[1]);
+    let uv_level = if model.uvs.len() != vertices || flat_uv {
+        Level::Error
+    } else {
+        warn_if(report.overlap > 0.02 || report.outside > 0)
+    };
+    let mesh_level = if report.triangles == 0 || report.degenerate >= report.triangles {
+        Level::Error
+    } else {
+        warn_if(report.degenerate > 0)
+    };
     let mut list = vec![
         check(
             "Mesh",
-            warn_if(report.degenerate > 0),
+            mesh_level,
             format!(
                 "{} mesh, {} segitiga, {} tanpa luas",
                 model.parts.len(),
@@ -242,7 +280,7 @@ pub fn checklist(model: &Model, report: &Report, facts: Option<&Facts>) -> Vec<C
         ),
         check(
             "UV",
-            warn_if(report.overlap > 0.02 || report.outside > 0),
+            uv_level,
             format!(
                 "{} pulau, {:.1}% bertumpuk, {} titik di luar 0–1",
                 report.islands.len(),
@@ -252,8 +290,11 @@ pub fn checklist(model: &Model, report: &Report, facts: Option<&Facts>) -> Vec<C
         ),
         check(
             "Normal",
-            warn_if(model.normals.len() != model.positions.len()),
-            "Terbaca dari file".into(),
+            normal_level,
+            format!(
+                "{} terbaca, {bad_normals} panjangnya tidak wajar",
+                model.normals.len()
+            ),
         ),
         check(
             "Material",
@@ -276,7 +317,7 @@ pub fn checklist(model: &Model, report: &Report, facts: Option<&Facts>) -> Vec<C
         ),
         check(
             "Arah depan",
-            Level::Manual,
+            Level::Unverified,
             "Aplikasi menganggap depan menghadap +Z. Pastikan pratinjau menampilkan sisi depan."
                 .into(),
         ),
@@ -290,25 +331,36 @@ pub fn checklist(model: &Model, report: &Report, facts: Option<&Facts>) -> Vec<C
             },
         ),
     ];
-    if let Some(facts) = facts {
-        list.push(check(
-            "Tangen",
-            Level::Ok,
-            if facts.tangents {
-                "Ada di file, tidak dipakai (dihitung saat render)".into()
+    match facts {
+        Some(facts) => {
+            list.push(check(
+                "Tangen",
+                Level::Ok,
+                if facts.tangents {
+                    "Ada di file, tidak dipakai (dihitung saat render)".into()
+                } else {
+                    "Tidak ada di file; dihitung saat render".into()
+                },
+            ));
+            list.push(if facts.textures.is_empty() {
+                check("Referensi tekstur", Level::Ok, "Tidak ada di file".into())
             } else {
-                "Tidak ada di file; dihitung saat render".into()
-            },
-        ));
-        list.push(check(
-            "Referensi tekstur",
-            Level::Ok,
-            if facts.textures.is_empty() {
-                "Tidak ada".into()
-            } else {
-                format!("{} (tidak dimuat)", facts.textures.join(", "))
-            },
-        ));
+                // Hanya nama yang tercatat di FBX; file gambarnya tidak dibuka.
+                check(
+                    "Referensi tekstur",
+                    Level::Unverified,
+                    format!(
+                        "{} — hanya referensi; file teksturnya tidak dibaca",
+                        facts.textures.join(", ")
+                    ),
+                )
+            });
+        }
+        None => {
+            for label in ["Tangen", "Referensi tekstur"] {
+                list.push(check(label, Level::Unverified, "File tidak dibaca".into()));
+            }
+        }
     }
     list
 }

@@ -39,6 +39,11 @@ memilih pose di panel kanan "Pose lengan". Rincian dan batasannya ada di `docs/a
 - `link.exe not found`: pasang Build Tools C++. Rust minimal 1.89.
 - Log: `%APPDATA%\GarmentStudio\data\garment-studio.log`.
 - File utama rusak: salin `nama.gstudio.bak` menjadi file baru berakhiran `.gstudio`.
+- Model tampil salah atau laporan aneh: tutup aplikasi, hapus folder `%APPDATA%\GarmentStudio\data\Cache`,
+  buka lagi.
+- "Model tidak punya UV/normal": ekspor ulang FBX dari CLO3D dengan UV dan normal.
+- Pemuatan lambat: baris `Model dimuat` dan `Bayangan celah` di log menunjukkan lamanya.
+- Lainnya: `docs/windows.md`, `docs/performa.md`, `docs/produksi.md`.
 
 ## Checklist uji manual Windows
 

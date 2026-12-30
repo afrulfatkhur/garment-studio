@@ -495,6 +495,10 @@ pub struct Facts {
 }
 
 pub fn facts(data: &[u8]) -> Result<Facts, String> {
+    Ok(facts_of(&nodes(data)?))
+}
+
+fn facts_of(top: &[Node]) -> Facts {
     fn walk(node: &Node, found: &mut Facts) {
         if node.name == b"LayerElementTangent" {
             found.tangents = true;
@@ -511,12 +515,21 @@ pub fn facts(data: &[u8]) -> Result<Facts, String> {
         node.children.iter().for_each(|c| walk(c, found));
     }
     let mut found = Facts::default();
-    nodes(data)?.iter().for_each(|n| walk(n, &mut found));
-    Ok(found)
+    top.iter().for_each(|n| walk(n, &mut found));
+    found
 }
 
 pub fn parse(data: &[u8]) -> Result<Model, String> {
+    build(&nodes(data)?)
+}
+
+/// Model dan fakta tambahan dengan sekali baca struktur file.
+pub fn parse_with_facts(data: &[u8]) -> Result<(Model, Facts), String> {
     let top = nodes(data)?;
+    Ok((build(&top)?, facts_of(&top)))
+}
+
+fn build(top: &[Node]) -> Result<Model, String> {
     let section = |name: &str| top.iter().find(|n| n.name == name.as_bytes());
     let objects = section("Objects").ok_or("Tidak ada mesh di dalam file FBX")?;
     let mut models = HashMap::new();

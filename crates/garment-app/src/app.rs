@@ -1902,13 +1902,17 @@ impl eframe::App for App {
         self.gate(ctx);
         let standard = self.standard_bar(ctx);
         self.status_bar(ctx);
-        let open_shortcut = !ctx.wants_keyboard_input()
-            && ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::O));
-        let save_shortcut = !ctx.wants_keyboard_input()
-            && ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::S));
         let designer =
             self.session.is_none() && self.screen == Screen::Designer && self.admin.is_some();
-        let mut action = if !designer && save_shortcut {
+        // Seperti Ctrl+Z: ketukan cepat tetap terbaca walau satu frame berjalan lambat.
+        let shortcut = |key| {
+            !ctx.wants_keyboard_input()
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key))
+        };
+        let open_shortcut = shortcut(egui::Key::O);
+        // Di Pattern Designer, Ctrl+S dibaca oleh editornya sendiri.
+        let save_shortcut = !designer && shortcut(egui::Key::S);
+        let mut action = if save_shortcut {
             Some(Action::Save)
         } else {
             open_shortcut

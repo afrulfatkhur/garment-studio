@@ -314,9 +314,13 @@ pub fn save(path: &Path, project: &Project) -> Result<String> {
     let mut written = Vec::new();
     tmp.as_file_mut().rewind()?;
     tmp.as_file_mut().read_to_end(&mut written)?;
-    // Jangan menimpa backup sehat dengan file utama yang rusak.
+    // Jangan menimpa backup sehat dengan file utama yang rusak. Cadangan disalin ke file
+    // sementara dulu, agar aplikasi yang mati di tengah penyalinan tidak merusak `.bak` lama.
     if load(path).is_ok() {
-        fs::copy(path, path.with_extension("gstudio.bak"))?;
+        let mut backup = tempfile::NamedTempFile::new_in(dir)?;
+        std::io::copy(&mut fs::File::open(path)?, backup.as_file_mut())?;
+        backup.as_file().sync_all()?;
+        backup.persist(path.with_extension("gstudio.bak"))?;
     }
     tmp.persist(path)?;
     Ok(fingerprint(&written))

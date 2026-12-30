@@ -1782,10 +1782,16 @@ fn step(ui: &mut egui::Ui, wizard: &mut Wizard) {
                 let p = theme::palette(ui);
                 let (icon, color) = match check.level {
                     Level::Ok => (Icon::Check, p.success),
-                    Level::Manual => (Icon::Info, p.muted),
+                    Level::Unverified => (Icon::Info, p.muted),
                     Level::Warn => (Icon::Warning, p.warning),
+                    Level::Error => (Icon::Warning, p.error),
                 };
-                let text = format!("{}: {}", check.label, check.detail);
+                let text = format!(
+                    "{} [{}]: {}",
+                    check.label,
+                    check.level.label(),
+                    check.detail
+                );
                 widgets::note(ui, icon, &text, color);
             }
             widgets::muted(ui, format!("Titik: {}", report.vertices));

@@ -2,20 +2,31 @@
 //! Cache boleh dihapus kapan saja: isi yang tidak cocok atau rusak diabaikan lalu dibuat ulang.
 
 use crate::{
-    fbx::{Model, Part},
+    fbx::{Facts, Model, Part},
     inspect::{Island, Report},
+    occlusion,
 };
-use std::{fs, io::Write, path::Path, time::UNIX_EPOCH};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    time::UNIX_EPOCH,
+};
 
 /// Naikkan bila hasil parser atau inspeksi berubah, agar cache lama tidak dipakai.
-const MAGIC: &[u8; 8] = b"GSMESH02";
+const MAGIC: &[u8; 8] = b"GSMESH03";
 const MAX_BYTES: u64 = 512 << 20;
+/// Cache bayangan celah; kuncinya isi geometri, jadi tidak bergantung pada nama file.
+const SHADOW_MAGIC: &[u8; 8] = b"GSSHAD01";
 
 /// Penanda file sumber yang menghasilkan cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stamp {
     bytes: u64,
     modified_nanos: u64,
+    /// Sidik isi: file yang diganti dengan ukuran dan waktu sama tetap terdeteksi.
+    content: u64,
 }
 
 impl Stamp {
@@ -28,7 +39,29 @@ impl Stamp {
         Ok(Self {
             bytes: meta.len(),
             modified_nanos: modified,
+            content: fingerprint(path)?,
         })
+    }
+}
+
+/// Sidik seluruh isi file, dibaca per potongan agar memorinya kecil.
+fn fingerprint(path: &Path) -> std::io::Result<u64> {
+    let mut file = fs::File::open(path)?;
+    let mut block = vec![0u8; 1 << 20];
+    let mut hash = 0u64;
+    loop {
+        // Isi potongan penuh agar hasilnya tidak bergantung pada ukuran tiap `read`.
+        let mut filled = 0;
+        while filled < block.len() {
+            match file.read(&mut block[filled..])? {
+                0 => break,
+                n => filled += n,
+            }
+        }
+        if filled == 0 {
+            return Ok(hash);
+        }
+        hash = (hash.rotate_left(17) ^ checksum(&block[..filled])).wrapping_mul(0x100_0000_01b3);
     }
 }
 
@@ -99,13 +132,14 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn encode(source: Stamp, model: &Model, report: &Report) -> Vec<u8> {
+fn encode(source: Stamp, model: &Model, report: &Report, facts: &Facts) -> Vec<u8> {
     let mut w = Writer(Vec::with_capacity(
         model.positions.len() * 32 + model.indices.len() * 4 + model.outline.len() * 16 + 4096,
     ));
     w.0.extend(MAGIC);
     w.u64(source.bytes);
     w.u64(source.modified_nanos);
+    w.u64(source.content);
     w.u64(model.positions.len() as u64);
     w.f32s(model.positions.as_flattened().iter());
     w.f32s(model.normals.as_flattened().iter());
@@ -142,18 +176,29 @@ fn encode(source: Stamp, model: &Model, report: &Report) -> Vec<u8> {
     for warning in &report.warnings {
         w.text(warning);
     }
+    w.u64(u64::from(facts.tangents));
+    w.u64(facts.textures.len() as u64);
+    for name in &facts.textures {
+        w.text(name);
+    }
     let sum = checksum(&w.0);
     w.u64(sum);
     w.0
 }
 
-fn decode(data: &[u8], source: Stamp) -> Option<(Model, Report)> {
+/// Isi cache tanpa jumlah periksa di akhir, bila cocok.
+fn verified(data: &[u8]) -> Option<&[u8]> {
     let (body, sum) = data.split_at_checked(data.len().checked_sub(8)?)?;
-    if checksum(body) != u64::from_le_bytes(sum.try_into().ok()?) {
-        return None;
-    }
-    let mut r = Reader(body);
-    if r.take(8)? != MAGIC || r.u64()? != source.bytes || r.u64()? != source.modified_nanos {
+    (checksum(body) == u64::from_le_bytes(sum.try_into().ok()?)).then_some(body)
+}
+
+fn decode(data: &[u8], source: Stamp) -> Option<(Model, Report, Facts)> {
+    let mut r = Reader(verified(data)?);
+    if r.take(8)? != MAGIC
+        || r.u64()? != source.bytes
+        || r.u64()? != source.modified_nanos
+        || r.u64()? != source.content
+    {
         return None;
     }
     let count = r.count(32)?;
@@ -214,6 +259,13 @@ fn decode(data: &[u8], source: Stamp) -> Option<(Model, Report)> {
     for _ in 0..r.count(8)? {
         warnings.push(r.text()?);
     }
+    let mut facts = Facts {
+        tangents: r.u64()? != 0,
+        ..Facts::default()
+    };
+    for _ in 0..r.count(8)? {
+        facts.textures.push(r.text()?);
+    }
     let report = Report {
         triangles: model.indices.len() / 3,
         vertices: count,
@@ -223,11 +275,11 @@ fn decode(data: &[u8], source: Stamp) -> Option<(Model, Report)> {
         degenerate,
         warnings,
     };
-    Some((model, report))
+    Some((model, report, facts))
 }
 
 /// `None` bila cache tidak ada, rusak, atau bukan dari file sumber ini.
-pub fn load(path: &Path, source: Stamp) -> Option<(Model, Report)> {
+pub fn load(path: &Path, source: Stamp) -> Option<(Model, Report, Facts)> {
     if fs::metadata(path).ok()?.len() > MAX_BYTES {
         return None;
     }
@@ -235,17 +287,91 @@ pub fn load(path: &Path, source: Stamp) -> Option<(Model, Report)> {
 }
 
 /// Tulis lewat file sementara agar cache setengah jadi tidak pernah terbaca.
-pub fn store(path: &Path, source: Stamp, model: &Model, report: &Report) -> std::io::Result<()> {
+/// Nama sementaranya unik, jadi dua pemuatan bersamaan tidak saling menimpa.
+fn write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_extension(format!("tmp-{}-{number}", std::process::id()));
     let mut file = fs::File::create(&temporary)?;
-    file.write_all(&encode(source, model, report))?;
+    let written = file.write_all(data);
     drop(file);
-    let renamed = fs::rename(&temporary, path);
+    let renamed = written.and_then(|()| fs::rename(&temporary, path));
     if renamed.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     renamed
+}
+
+pub fn store(
+    path: &Path,
+    source: Stamp,
+    model: &Model,
+    report: &Report,
+    facts: &Facts,
+) -> std::io::Result<()> {
+    write(path, &encode(source, model, report, facts))
+}
+
+/// Penanda geometri yang menentukan bayangan celah: posisi, normal, dan segitiga.
+fn geometry_key(model: &Model) -> [u64; 3] {
+    let mut bytes = Vec::with_capacity(model.positions.len() * 24 + model.indices.len() * 4);
+    for v in model
+        .positions
+        .as_flattened()
+        .iter()
+        .chain(model.normals.as_flattened())
+    {
+        bytes.extend(v.to_le_bytes());
+    }
+    for i in &model.indices {
+        bytes.extend(i.to_le_bytes());
+    }
+    [
+        model.positions.len() as u64,
+        model.indices.len() as u64,
+        checksum(&bytes),
+    ]
+}
+
+pub struct Shadow {
+    pub values: Vec<u8>,
+    pub from_cache: bool,
+    /// Gagal menulis cache; hasilnya tetap bisa dipakai.
+    pub write_error: Option<std::io::Error>,
+}
+
+/// Bayangan celah dari cache bila geometri dan versi algoritmanya sama, selain itu dihitung
+/// lalu disimpan.
+pub fn occlusion(path: Option<&Path>, model: &Model) -> Shadow {
+    let shadow = |values, from_cache, write_error| Shadow {
+        values,
+        from_cache,
+        write_error,
+    };
+    let Some(path) = path else {
+        return shadow(occlusion::occlusion(model), false, None);
+    };
+    let mut header = SHADOW_MAGIC.to_vec();
+    header.extend(occlusion::VERSION.to_le_bytes());
+    for part in geometry_key(model) {
+        header.extend(part.to_le_bytes());
+    }
+    let count = model.positions.len();
+    let size = (header.len() + count + 8) as u64;
+    if fs::metadata(path).is_ok_and(|m| m.len() == size) {
+        if let Ok(data) = fs::read(path) {
+            if let Some(values) = verified(&data).and_then(|b| b.strip_prefix(&header[..])) {
+                return shadow(values.to_vec(), true, None);
+            }
+        }
+    }
+    let values = occlusion::occlusion(model);
+    let mut data = header;
+    data.extend(&values);
+    data.extend(checksum(&data).to_le_bytes());
+    let failed = write(path, &data).err();
+    shadow(values, false, failed)
 }

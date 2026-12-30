@@ -4,6 +4,8 @@
 
 use crate::fbx::Model;
 
+/// Naikkan bila cara menghitung berubah, agar cache bayangan lama tidak dipakai.
+pub const VERSION: u32 = 1;
 const DIRECTIONS: usize = 32;
 const SIDE: usize = 384;
 /// Permukaan sedekat ini tidak dihitung menutupi (tebal kain, mm).

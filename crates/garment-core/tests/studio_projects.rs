@@ -329,3 +329,37 @@ fn stickers_survive_save_and_reopen_byte_for_byte() {
     project.studio.as_mut().unwrap().stickers[0].center = [1.5, 0.0];
     assert!(save(&path, &project).is_err());
 }
+
+#[test]
+fn many_tabs_with_large_designs_are_all_recovered_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("recovery");
+    let autosave = Autosaver::start(
+        Recovery::start(&root).unwrap(),
+        Duration::from_millis(20),
+        || {},
+    )
+    .unwrap();
+    let tabs: Vec<Session> = (0..8)
+        .map(|i| {
+            let mut data = data();
+            data.artwork = Some(artwork((4 << 20) + i));
+            data.color = [i as u8, 0, 0];
+            Session::studio(&format!("Tab {i}"), data)
+        })
+        .collect();
+    let mut active = None;
+    autosave.park(&tabs);
+    autosave.sync(&mut active);
+    // Proses berhenti segera; yang tertunda ditulis saat autosave ditutup.
+    drop(autosave);
+
+    let next = Recovery::start(&root).unwrap();
+    let mut pending = next.pending();
+    assert_eq!(pending.len(), tabs.len());
+    pending.sort_by_key(|p| p.project.as_ref().map(|p| p.name.clone()));
+    for (found, original) in pending.iter().zip(&tabs) {
+        let restored = Session::restore(&next, found).unwrap();
+        assert_eq!(restored.project().studio, original.project().studio);
+    }
+}

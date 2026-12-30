@@ -12,14 +12,17 @@ Satu sistem (`garment_core::fabrics` + shader di `app/model.rs`):
 
 ## Bayangan
 `garment_mesh::occlusion` menghitung bayangan celah per titik dari 32 arah saat model dimuat
-(CPU; sekitar 1,5–1,8 detik untuk 1,4 juta segitiga di mesin uji, belum di-cache). Tidak bergantung
+(CPU; sekitar 1,2 detik untuk 1,4 juta segitiga di mesin uji), lalu disimpan di cache
+(lihat `performa.md`). Tidak bergantung
 pada kamera sehingga tidak berkedip. Bukan shadow map: tidak ada bayangan jatuh dari satu lampu.
 
 ## Alur FBX
 Admin: Template → Impor model FBX. Langkah "Periksa mesh & UV" menampilkan laporan: mesh, UV,
 normal, material, skala, kotak batas, arah depan (diperiksa admin), nama mesh, tangen, referensi
-tekstur (tidak dimuat). Dua baris terakhir hanya ada saat FBX dibaca langsung, bukan dari cache.
-FBX tanpa normal atau UV ditolak saat impor.
+tekstur. Tiap baris berstatus **Valid**, **Peringatan**, **Error**, atau **Tidak dapat diverifikasi**.
+Referensi tekstur hanyalah nama yang tercatat di FBX; file gambarnya tidak dibaca. Arah depan selalu
+harus diperiksa admin. FBX tanpa normal atau UV ditolak saat impor dengan pesan penyebabnya.
+File FBX sumber tidak pernah diubah.
 
 ## Pose dan jahitan
 Pose: lihat `arm-pose.md`. Rig/skeleton dibaca tetapi **tidak** dipakai untuk menggerakkan model.
@@ -37,8 +40,7 @@ atau tembus (PNG); catatan; resolusi 2000×1900, 3000×2850, 4000×3800 (bila me
 ukurannya mengikuti gambar). Video MP4: lihat `kain-dan-mockup.md`.
 
 ## Build Windows
-Rust stable MSVC + Visual Studio Build Tools (C++), lalu `cargo build --release -p garment-app`.
-Hasil: `target\release\garment-app.exe`. **Belum pernah diuji di Windows** dari sesi pengembangan ini.
+Lihat `windows.md`. **Belum pernah diuji di Windows** dari sesi pengembangan ini.
 
 ## Belum ada / batasan
 - Impor model FBX oleh pengguna biasa, paket ekspor/impor template, installer, pembaruan online.
