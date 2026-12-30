@@ -1,4 +1,5 @@
 //! Format paket `.gstudio`.
+use crate::studio::{self, Preview, StudioData};
 use anyhow::{bail, Context, Result};
 use garment_pattern::{is_loadable, sewing, LegacyTemplate, Template};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -7,15 +8,22 @@ use std::{
     fs,
     io::{Cursor, Read, Seek, Write},
     path::Path,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 /// 1: tanpa pola. 2: pola di dalam `project.json` (hanya dibaca). 3: pola di `pattern.json`.
 /// 4: seperti 3, tetapi jahitan memakai ruas parsial atau banyak ruas.
 /// 5: pola dapat menyertakan artwork dan isian panel; aset gambar ada sebagai entri ZIP.
-pub const FORMAT_VERSION: u32 = 5;
+/// 6: project Studio 3D (`studio.json`, gambar desain asli, gambar kecil); tanpa pola.
+pub const FORMAT_VERSION: u32 = 6;
+/// Batas satu aset pada project pola.
 const MAX_FILE: u64 = 64 * 1024 * 1024;
+/// Batas seluruh paket; gambar desain resolusi penuh bisa besar.
+const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
+const ARTWORK_ENTRY: &str = "assets/artwork";
+const PREVIEW_ENTRY: &str = "preview.png";
 const MAX_ENTRY: u64 = 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -32,6 +40,9 @@ pub struct Project {
     /// Salinan master pattern milik project ini.
     #[serde(skip)]
     pub pattern: Option<Template>,
+    /// Ada pada project Studio 3D.
+    #[serde(skip)]
+    pub studio: Option<StudioData>,
 }
 
 pub(crate) fn now() -> u64 {
@@ -50,12 +61,14 @@ impl Project {
             created_at: at,
             updated_at: at,
             pattern: None,
+            studio: None,
         }
     }
     /// Salinan dengan ID baru.
     pub fn duplicate(&self) -> Self {
         Self {
             pattern: self.pattern.clone(),
+            studio: self.studio.clone(),
             ..Self::new(&format!("{} (salinan)", self.name))
         }
     }
@@ -90,9 +103,9 @@ pub(crate) fn fingerprint(bytes: &[u8]) -> String {
 fn read_limited(path: &Path) -> Result<Vec<u8>> {
     let file = fs::File::open(path).context("File tidak bisa dibuka")?;
     let mut bytes = Vec::new();
-    file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE {
-        bail!("File melebihi batas 64 MB");
+    file.take(MAX_PACKAGE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PACKAGE {
+        bail!("File melebihi batas 256 MB");
     }
     Ok(bytes)
 }
@@ -114,7 +127,7 @@ pub(crate) fn load_with_fingerprint(path: &Path) -> Result<(Project, String)> {
     // Nama di luar daftar (termasuk ../) ditolak.
     if zip
         .file_names()
-        .any(|n| matches!(n, Ok(n) if n != "manifest.json" && n != "project.json" && n != "pattern.json" && !n.starts_with("assets/")))
+        .any(|n| matches!(n, Ok(n) if n != "manifest.json" && n != "project.json" && n != "pattern.json" && n != "studio.json" && n != PREVIEW_ENTRY && !n.starts_with("assets/")))
     {
         bail!("Isi paket tidak dikenal");
     }
@@ -141,6 +154,9 @@ pub(crate) fn load_with_fingerprint(path: &Path) -> Result<(Project, String)> {
             .map(Template::from),
         _ => None,
     };
+    if manifest.format_version == 6 {
+        project.studio = Some(read_studio(&mut zip)?);
+    }
     if manifest.format_version == 5 {
         if let Some(pattern) = &mut project.pattern {
             for asset in &mut pattern.artwork_assets {
@@ -163,6 +179,35 @@ pub(crate) fn load_with_fingerprint(path: &Path) -> Result<(Project, String)> {
     Ok((project, hash))
 }
 
+fn bytes_of(zip: &mut ZipArchive<Cursor<Vec<u8>>>, name: &str, max: usize) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    zip.by_name(name)
+        .with_context(|| format!("{name} tidak ada"))?
+        .take(max as u64 + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > max {
+        bail!("{name} terlalu besar");
+    }
+    Ok(buf)
+}
+
+fn read_studio(zip: &mut ZipArchive<Cursor<Vec<u8>>>) -> Result<StudioData> {
+    let mut data: StudioData = entry(zip, "studio.json")?;
+    if let Some(artwork) = &mut data.artwork {
+        let bytes = bytes_of(zip, ARTWORK_ENTRY, studio::MAX_ARTWORK)?;
+        if studio::hash(&bytes) != artwork.sha256 {
+            bail!("Gambar desain di dalam project rusak");
+        }
+        artwork.bytes = Arc::new(bytes);
+    }
+    // Gambar kecil hanya pelengkap; kerusakannya tidak menggagalkan project.
+    data.preview = Preview(Arc::new(
+        bytes_of(zip, PREVIEW_ENTRY, studio::MAX_PREVIEW).unwrap_or_default(),
+    ));
+    data.validate()?;
+    Ok(data)
+}
+
 /// Simpan atomik: tulis file sementara, sync, lalu ganti. Versi lama menjadi `.bak`.
 pub fn save(path: &Path, project: &Project) -> Result<String> {
     let dir = path
@@ -182,6 +227,7 @@ pub fn save(path: &Path, project: &Project) -> Result<String> {
             }
             Some(p) if sewing::needs_segments(p) => 4,
             Some(_) => 3,
+            None if project.studio.is_some() => 6,
             None => 1,
         },
     };
@@ -206,11 +252,36 @@ pub fn save(path: &Path, project: &Project) -> Result<String> {
             entries.push((format!("assets/{}", asset.id), asset.bytes.clone()));
         }
     }
+    // Entri gambar sudah terkompresi; disimpan apa adanya agar autosave cepat.
+    let mut stored: Vec<(&str, &[u8])> = Vec::new();
+    if let Some(data) = &project.studio {
+        if project.pattern.is_some() {
+            bail!("Project tidak boleh berisi pola sekaligus Studio 3D");
+        }
+        data.validate()?;
+        let json = serde_json::to_vec(data)?;
+        if json.len() as u64 > MAX_ENTRY {
+            bail!("Data Studio 3D terlalu besar");
+        }
+        entries.push(("studio.json".to_string(), json));
+        if let Some(artwork) = &data.artwork {
+            stored.push((ARTWORK_ENTRY, &artwork.bytes));
+        }
+        let preview = &data.preview.0;
+        if !preview.is_empty() && preview.len() <= studio::MAX_PREVIEW {
+            stored.push((PREVIEW_ENTRY, preview));
+        }
+    }
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     let mut zip = ZipWriter::new(tmp.as_file_mut());
     for (name, data) in entries {
         zip.start_file(name, SimpleFileOptions::default())?;
         zip.write_all(&data)?;
+    }
+    for (name, data) in stored {
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        zip.start_file(name, options)?;
+        zip.write_all(data)?;
     }
     zip.finish()?;
     tmp.as_file().sync_all()?;

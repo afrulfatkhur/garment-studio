@@ -8,6 +8,7 @@ mod draw;
 mod icons;
 mod logging;
 mod model;
+mod projects;
 mod shell;
 mod status_bar;
 mod studio;

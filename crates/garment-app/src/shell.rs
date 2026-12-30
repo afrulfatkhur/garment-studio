@@ -152,7 +152,13 @@ pub fn standard_bar(
                         chosen = Some(command);
                     }
                 };
-                button(ui, Icon::New, "Project pola baru", true, Command::New);
+                button(
+                    ui,
+                    Icon::New,
+                    "Project 3D baru (pilih template)",
+                    true,
+                    Command::New,
+                );
                 button(ui, Icon::Open, "Buka project (Ctrl+O)", true, Command::Open);
                 button(ui, Icon::Save, "Simpan (Ctrl+S)", project, Command::Save);
                 button(ui, Icon::SaveAs, "Simpan sebagai", project, Command::SaveAs);

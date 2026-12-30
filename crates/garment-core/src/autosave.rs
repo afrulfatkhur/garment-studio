@@ -17,11 +17,16 @@ struct State {
     written: Option<Snapshot>,
     due: Option<Instant>,
     error: Option<String>,
+    /// Kapan recovery terakhir berhasil ditulis, selama masih ada perubahan.
+    saved_at: Option<Instant>,
     stop: bool,
 }
 
 struct Shared {
     state: Mutex<State>,
+    /// Dipegang selama menulis atau menghapus recovery. Selalu diambil sebelum `state`,
+    /// agar `sync` tiap frame tidak menunggu penulisan file besar.
+    io: Mutex<()>,
     wake: Condvar,
     recovery: Recovery,
     interval: Duration,
@@ -33,17 +38,26 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&self, state: &mut State) {
-        let Some(snapshot) = state.latest.clone() else {
-            state.due = None;
+    fn io(&self) -> MutexGuard<'_, ()> {
+        self.io.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) {
+        let _io = self.io();
+        let Some(snapshot) = self.lock().latest.clone() else {
+            self.lock().due = None;
             return;
         };
         let (project, origin) = &snapshot;
-        match self.recovery.write(project, origin.as_ref()) {
+        let result = self.recovery.write(project, origin.as_ref());
+        let mut state = self.lock();
+        match result {
             Ok(path) => {
                 log::info!("Autosave berhasil: {}", path.display());
+                state.due = (state.latest.as_ref() != Some(&snapshot))
+                    .then(|| Instant::now() + self.interval);
                 state.written = Some(snapshot);
-                state.due = None;
+                state.saved_at = Some(Instant::now());
                 state.error = None;
             }
             Err(e) => {
@@ -52,6 +66,7 @@ impl Shared {
                 state.error = Some(format!("Autosave gagal: {e:#}"));
             }
         }
+        drop(state);
         (self.notify)();
     }
 
@@ -71,14 +86,17 @@ impl Shared {
                         .0
                 }
                 Some(_) => {
-                    self.write(&mut state);
-                    state
+                    drop(state);
+                    self.write();
+                    self.lock()
                 }
             };
         }
         // Keluar tanpa sempat menutup project (misalnya logoff): tulis yang tertunda.
-        if state.due.is_some() {
-            self.write(&mut state);
+        let pending = state.due.is_some();
+        drop(state);
+        if pending {
+            self.write();
         }
     }
 }
@@ -96,6 +114,7 @@ impl Autosaver {
     ) -> Result<Self> {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
+            io: Mutex::default(),
             wake: Condvar::new(),
             recovery,
             interval,
@@ -124,25 +143,36 @@ impl Autosaver {
         session: &mut Option<Session>,
         f: impl FnOnce(&mut Option<Session>, &Recovery) -> T,
     ) -> T {
-        let mut state = self.shared.lock();
+        let _io = self.shared.io();
         let result = f(session, &self.shared.recovery);
+        self.schedule(session);
+        result
+    }
+
+    /// Panggil setelah project mungkin berubah. Tidak pernah menunggu penulisan file.
+    pub fn sync(&self, session: &mut Option<Session>) {
+        self.schedule(session);
+    }
+
+    fn schedule(&self, session: &Option<Session>) {
+        let mut state = self.shared.lock();
         state.latest = session.as_ref().and_then(Session::unsaved);
         if state.latest.is_none() {
             state.written = None;
             state.due = None;
             state.error = None;
+            state.saved_at = None;
         } else if state.latest == state.written {
             state.due = None;
         } else if state.due.is_none() {
             state.due = Some(Instant::now() + self.shared.interval);
+            self.shared.wake.notify_all();
         }
-        self.shared.wake.notify_all();
-        result
     }
 
-    /// Panggil setelah project mungkin berubah.
-    pub fn sync(&self, session: &mut Option<Session>) {
-        self.with(session, |_, _| ());
+    /// Detik sejak recovery terakhir ditulis; `None` bila belum ada untuk perubahan sekarang.
+    pub fn saved_seconds_ago(&self) -> Option<u64> {
+        self.shared.lock().saved_at.map(|t| t.elapsed().as_secs())
     }
 
     pub fn take_error(&self) -> Option<String> {

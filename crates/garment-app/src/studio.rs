@@ -4,12 +4,15 @@ use crate::{
     model::{self, ModelView},
     theme,
     view3d::View3d,
-    widgets,
+    viewer, widgets,
 };
 use eframe::egui::{self, Color32, RichText};
-use garment_core::templates::{
-    Asset, Category, Draft, GarmentTemplate, NewVersion, Permission, Role, Source, Status,
-    TemplateStore,
+use garment_core::{
+    studio::{Artwork, Material, StudioData, MAX_ARTWORK, MAX_ARTWORK_SIDE},
+    templates::{
+        Asset, Category, Draft, GarmentTemplate, NewVersion, Permission, Role, Source, Status,
+        TemplateStore,
+    },
 };
 use garment_mesh::{camera::View, inspect};
 use rfd::FileDialog;
@@ -87,7 +90,7 @@ impl Wizard {
     fn load(&mut self, ctx: &egui::Context) {
         if let Some(path) = self.model_file.clone() {
             self.accepted = false;
-            self.model.load(ctx, path, self.normal.clone());
+            self.model.load(ctx, path, self.normal.clone(), None);
             self.model.set_color(self.color);
         }
     }
@@ -146,12 +149,14 @@ fn render_thumbnail(model: &garment_mesh::fbx::Model, color: [u8; 3]) -> Option<
     Some(out.into_inner())
 }
 
-/// Template yang sedang dibuka di Studio.
-struct Opened {
-    id: String,
-    name: String,
-    category: Category,
-    version: u32,
+/// Project yang modelnya sedang ada di memori.
+struct Attached {
+    project: String,
+    template: (String, u32),
+    /// Alasan template tidak bisa dimuat.
+    missing: Option<String>,
+    /// Keterangan tentang rujukan template, mis. ada versi lebih baru.
+    note: Option<String>,
 }
 
 /// Isian admin pada dok detail Library.
@@ -174,7 +179,10 @@ pub struct Studio {
     confirm_delete: Option<String>,
     thumbnails: HashMap<PathBuf, Option<egui::TextureHandle>>,
     wizard: Option<Wizard>,
-    opened: Option<Opened>,
+    attached: Option<Attached>,
+    /// Project baru yang diminta dari Library; diambil oleh aplikasi.
+    request: Option<StudioData>,
+    cache: PathBuf,
     view: View3d,
     model: ModelView,
     message: Option<String>,
@@ -195,7 +203,9 @@ impl Studio {
             confirm_delete: None,
             thumbnails: HashMap::new(),
             wizard: None,
-            opened: None,
+            attached: None,
+            request: None,
+            cache: data.join("Cache").join("mesh"),
             view: View3d::default(),
             model: ModelView::default(),
             message: None,
@@ -216,11 +226,6 @@ impl Studio {
         self.wizard.is_some()
     }
 
-    /// Nama template yang terbuka di Studio 3D.
-    pub fn opened_name(&self) -> Option<&str> {
-        self.opened.as_ref().map(|o| o.name.as_str())
-    }
-
     pub fn start_import(&mut self) {
         if self.admin() && self.wizard.is_none() {
             self.wizard = Some(Wizard::new(None));
@@ -228,13 +233,17 @@ impl Studio {
     }
 
     /// Isi warna dasar dari palet, pada ruang kerja yang sedang tampil.
-    pub fn fill(&mut self, at: Go, color: [u8; 3]) {
+    pub fn fill(&mut self, data: Option<&mut StudioData>, at: Go, color: [u8; 3]) {
         match (at, &mut self.wizard) {
             (Go::Wizard, Some(wizard)) => {
                 wizard.color = color;
                 wizard.model.set_color(color);
             }
-            (Go::Studio, _) => self.model.set_color(color),
+            (Go::Studio, _) => {
+                if let Some(data) = data {
+                    data.color = color;
+                }
+            }
             _ => {}
         }
     }
@@ -245,7 +254,7 @@ impl Studio {
                 .wizard
                 .as_ref()
                 .is_some_and(|w| w.model.model().is_some()),
-            Go::Studio => self.model.model().is_some(),
+            Go::Studio => self.attached.is_some() && self.model.model().is_some(),
             Go::Library => false,
         }
     }
@@ -257,12 +266,15 @@ impl Studio {
                 .wizard
                 .as_ref()
                 .map_or_else(String::new, |w| STEPS[w.step].to_owned()),
-            Go::Studio => match (&self.opened, self.model.report()) {
-                (Some(o), Some(r)) => format!(
-                    "{} · v{} · {} segitiga · {} titik",
-                    o.name, o.version, r.triangles, r.vertices
+            Go::Studio => match (self.model.report(), self.model.load_time()) {
+                (Some(r), Some((millis, cached))) => format!(
+                    "{} segitiga · {} titik · dimuat {:.1} dtk{}",
+                    r.triangles,
+                    r.vertices,
+                    millis as f64 / 1000.0,
+                    if cached { " (cache)" } else { "" }
                 ),
-                _ => "Belum ada template".into(),
+                _ => "Siap".into(),
             },
         }
     }
@@ -298,8 +310,8 @@ impl Studio {
             .clone()
     }
 
-    /// Buka versi terbaru template di Studio 3D.
-    fn open(&mut self, ctx: &egui::Context, id: &str) -> anyhow::Result<()> {
+    /// Siapkan project baru dari versi terbaru template.
+    fn new_project(&mut self, id: &str) -> anyhow::Result<()> {
         let Ok(store) = &self.store else {
             anyhow::bail!("Library tidak tersedia");
         };
@@ -307,19 +319,112 @@ impl Studio {
         let version = template
             .latest()
             .ok_or_else(|| anyhow::anyhow!("Template tidak punya versi"))?;
-        let model = store
-            .asset(id, version.number, Asset::Model)?
-            .ok_or_else(|| anyhow::anyhow!("Template tidak punya model"))?;
-        let normal = store.asset(id, version.number, Asset::Normal)?;
-        self.model.load(ctx, model, normal);
-        self.model.set_color(version.default_color);
-        self.opened = Some(Opened {
-            id: template.id.clone(),
-            name: template.name.clone(),
-            category: template.category,
-            version: version.number,
-        });
+        self.request = Some(StudioData::new(
+            &template.id,
+            version.number,
+            &template.name,
+            template.category,
+            version.default_color,
+        ));
         Ok(())
+    }
+
+    pub fn take_request(&mut self) -> Option<StudioData> {
+        self.request.take()
+    }
+
+    /// Lepaskan model dan teksturnya dari memori.
+    pub fn detach(&mut self) {
+        self.attached = None;
+        self.model.clear();
+    }
+
+    /// Samakan tampilan dengan data project; muat model bila project atau templatenya lain.
+    pub fn sync(&mut self, ctx: &egui::Context, project: &str, data: &StudioData) {
+        let template = (data.template_id.clone(), data.template_version);
+        let current = self
+            .attached
+            .as_ref()
+            .is_some_and(|a| a.project == project && a.template == template);
+        if !current {
+            self.attach(ctx, project, data);
+        }
+        self.model.set_color(data.color);
+        self.model.set_material(data.material);
+        self.model.set_artwork(data.artwork.as_ref());
+    }
+
+    fn cache_file(&self, id: &str, version: u32) -> PathBuf {
+        self.cache.join(format!("{id}-v{version}.mesh"))
+    }
+
+    fn attach(&mut self, ctx: &egui::Context, project: &str, data: &StudioData) {
+        let (id, version) = (data.template_id.as_str(), data.template_version);
+        let found = match &self.store {
+            Ok(store) => store.asset(id, version, Asset::Model).and_then(|model| {
+                let model = model.ok_or_else(|| anyhow::anyhow!("Versi tidak punya model"))?;
+                Ok((model, store.asset(id, version, Asset::Normal)?))
+            }),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        };
+        // Hanya keterangan; template project tidak pernah diganti otomatis.
+        let note = self
+            .store
+            .as_ref()
+            .ok()
+            .and_then(|s| s.get(id).ok())
+            .and_then(|t| {
+                let latest = t.latest()?.number;
+                if t.status == Status::Archived {
+                    Some("Template sudah diarsipkan; project tetap bisa dibuka.".to_owned())
+                } else if latest > version {
+                    Some(format!(
+                        "Library punya versi {latest}. Project tetap memakai versi {version}."
+                    ))
+                } else {
+                    None
+                }
+            });
+        let missing = match found {
+            Ok((model, normal)) => {
+                let cached = self.cache_file(id, version);
+                self.model.load(ctx, model, normal, Some(cached));
+                self.view.open_camera(data.camera);
+                None
+            }
+            Err(e) => {
+                self.model.clear();
+                self.view.open_camera(None);
+                let known = self.store.as_ref().is_ok_and(|s| s.get(id).is_ok());
+                let reason = if known {
+                    format!("{e:#}")
+                } else {
+                    "tidak ada di Library komputer ini".into()
+                };
+                Some(format!(
+                    "Template “{}” versi {version} tidak tersedia: {reason}. \
+                     ID: {id}. Isi project tidak diubah.",
+                    data.template_name
+                ))
+            }
+        };
+        self.attached = Some(Attached {
+            project: project.to_owned(),
+            template: (id.to_owned(), version),
+            missing,
+            note,
+        });
+    }
+
+    /// Gambar kecil project dari tampilan 3D saat ini, bila sudah sesuai pilihan terakhir.
+    pub fn preview(&self, project: &str) -> Option<Vec<u8>> {
+        let ready = self
+            .attached
+            .as_ref()
+            .is_some_and(|a| a.project == project && a.missing.is_none());
+        (ready && self.model.settled())
+            .then(|| self.view.snapshot(320))
+            .flatten()
     }
 
     // ---- Library ----------------------------------------------------------
@@ -366,8 +471,8 @@ impl Studio {
             ui.label(&entry.description);
         }
         ui.add_space(6.0);
-        if widgets::primary(ui, Icon::Library, "Pakai template (lihat 3D)", true).clicked() {
-            match self.open(ui.ctx(), &entry.id) {
+        if widgets::primary(ui, Icon::New, "Project baru dari template ini", true).clicked() {
+            match self.new_project(&entry.id) {
                 Ok(()) => go = Some(Go::Studio),
                 Err(e) => self.message = Some(format!("{e:#}")),
             }
@@ -581,7 +686,7 @@ impl Studio {
             self.selected = Some(entry.id.clone());
         }
         if response.double_clicked() {
-            match self.open(ui.ctx(), &entry.id) {
+            match self.new_project(&entry.id) {
                 Ok(()) => return Some(Go::Studio),
                 Err(e) => self.message = Some(format!("{e:#}")),
             }
@@ -621,14 +726,24 @@ impl Studio {
             return;
         }
         if let Ok(store) = &self.store {
+            let versions = self
+                .entries
+                .iter()
+                .find(|t| t.id == id)
+                .map_or_else(Vec::new, |t| t.versions.iter().map(|v| v.number).collect());
             let result = store.delete(&id, |folder| Ok(trash::delete(folder)?));
+            if result.is_ok() {
+                for version in versions {
+                    let _ = std::fs::remove_file(self.cache_file(&id, version));
+                }
+            }
             self.message = Some(match result {
                 Ok(()) => "Template dipindahkan ke Recycle Bin".into(),
                 Err(e) => format!("{e:#}"),
             });
-            if self.opened.as_ref().is_some_and(|o| o.id == id) {
-                self.opened = None;
-                self.model = ModelView::default();
+            // Project yang memakainya akan memeriksa ulang dan memberi peringatan.
+            if self.attached.as_ref().is_some_and(|a| a.template.0 == id) {
+                self.detach();
             }
             self.selected = None;
             self.stale = true;
@@ -676,81 +791,162 @@ impl Studio {
         }
     }
 
-    pub fn pick_design(&mut self) {
-        self.model.pick_design();
+    /// Pilih file desain; byte aslinya yang disimpan di project.
+    pub fn pick_design(&mut self, data: &mut StudioData) {
+        let Some(path) = FileDialog::new()
+            .add_filter("Gambar", &["png", "jpg", "jpeg", "pdf", "svg"])
+            .pick_file()
+        else {
+            return;
+        };
+        match read_artwork(&path) {
+            Ok(artwork) => {
+                let (w, h) = (artwork.width, artwork.height);
+                self.message = Some(if w.abs_diff(h) > w.max(h) / 100 {
+                    format!(
+                        "Gambar {w}×{h} tidak persegi, ditaruh di tengah. \
+                         Ekspor seukuran panduan UV agar posisinya pas."
+                    )
+                } else if w < 2048 {
+                    format!("Resolusi {w}×{h} kecil; disarankan minimal 2048×2048")
+                } else {
+                    format!("Desain {w}×{h} dipasang")
+                });
+                data.artwork = Some(artwork);
+            }
+            Err(e) => self.message = Some(format!("Desain tidak bisa dibuka: {e:#}")),
+        }
     }
 
     pub fn save_guide(&mut self) {
         self.model.save_guide();
     }
 
-    pub fn studio_dock(&mut self, ctx: &egui::Context) -> Option<Go> {
+    /// Dok kanan Studio 3D. `name` adalah nama project yang sedang disunting.
+    pub fn studio_dock(
+        &mut self,
+        ctx: &egui::Context,
+        data: Option<&mut StudioData>,
+        name: &mut String,
+    ) -> Option<Go> {
         let mut go = None;
         egui::SidePanel::right("studio_dock")
             .default_width(290.0)
             .width_range(260.0..=400.0)
             .show(ctx, |ui| {
-                let Some(opened) = &self.opened else {
+                let Some(data) = data else {
                     widgets::title(ui, "Studio 3D");
-                    widgets::muted(ui, "Pilih template di Library untuk mulai.");
+                    widgets::muted(
+                        ui,
+                        "Buat project dari template di Library, atau buka project tersimpan.",
+                    );
                     if widgets::primary(ui, Icon::Library, "Buka Library", true).clicked() {
                         go = Some(Go::Library);
                     }
                     return;
                 };
-                widgets::title(ui, &opened.name);
-                widgets::muted(
-                    ui,
-                    format!("{} · versi {}", opened.category.label(), opened.version),
-                );
-                ui.separator();
-                let ready = self.model.model().is_some();
-                widgets::section(ui, "Desain", true, |ui| {
-                    ui.add_enabled_ui(ready, |ui| {
-                        if widgets::button(ui, Icon::Save, "1 · Ekspor panduan UV (PNG)").clicked()
-                        {
-                            self.model.save_guide();
-                        }
-                        widgets::muted(
-                            ui,
-                            "Buka PNG di CorelDRAW, taruh motif dan logo mengikuti garisnya, \
-                             lalu ekspor seukuran panduan.",
-                        );
-                        if widgets::primary(ui, Icon::ImportImage, "2 · Impor desain", ready)
-                            .clicked()
-                        {
-                            self.model.pick_design();
-                        }
-                        if let Some(name) = self.model.design_name().map(str::to_owned) {
-                            widgets::muted(ui, format!("Desain: {name}"));
-                            if ui.button("Lepas desain").clicked() {
-                                self.model.clear_design();
-                            }
-                        }
-                    });
-                    widgets::muted(
-                        ui,
-                        "Panduan UV bukan pola potong skala 1:1. PDF produksi belum tersedia.",
-                    );
-                });
-                widgets::section(ui, "Warna dasar kain", true, |ui| {
-                    let mut color = self.model.color();
-                    ui.horizontal(|ui| {
-                        ui.add_enabled_ui(ready, |ui| {
-                            if ui.color_edit_button_srgb(&mut color).changed() {
-                                self.model.set_color(color);
-                            }
-                        });
-                        let [r, g, b] = color;
-                        widgets::muted(ui, format!("R{r} G{g} B{b} · atau klik palet"));
-                    });
-                });
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| self.project_panel(ui, data, name));
             });
         go
     }
 
-    pub fn canvas(&mut self, ui: &mut egui::Ui) {
+    fn project_panel(&mut self, ui: &mut egui::Ui, data: &mut StudioData, name: &mut String) {
+        widgets::section(ui, "Project", true, |ui| {
+            let label = ui.label("Nama project");
+            ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY))
+                .labelled_by(label.id);
+            widgets::muted(
+                ui,
+                format!(
+                    "Template: {} · versi {} · {}",
+                    data.template_name,
+                    data.template_version,
+                    data.category.label()
+                ),
+            );
+            if let Some(attached) = &self.attached {
+                if let Some(missing) = &attached.missing {
+                    let color = theme::palette(ui).error;
+                    widgets::note(ui, Icon::Alert, missing, color);
+                }
+                if let Some(note) = &attached.note {
+                    let color = theme::palette(ui).warning;
+                    widgets::note(ui, Icon::Info, note, color);
+                }
+            }
+        });
+        let ready = self.model.model().is_some();
+        widgets::section(ui, "Desain", true, |ui| {
+            ui.add_enabled_ui(ready, |ui| {
+                if widgets::button(ui, Icon::Save, "1 · Ekspor panduan UV (PNG)").clicked() {
+                    self.model.save_guide();
+                }
+            });
+            widgets::muted(
+                ui,
+                "Buka PNG di CorelDRAW, taruh motif dan logo mengikuti garisnya, lalu ekspor \
+                 seukuran panduan.",
+            );
+            if widgets::primary(ui, Icon::ImportImage, "2 · Impor desain", true).clicked() {
+                self.pick_design(data);
+            }
+            if let Some(art) = &data.artwork {
+                widgets::muted(
+                    ui,
+                    format!(
+                        "{} · {}×{} · {}",
+                        art.file_name,
+                        art.width,
+                        art.height,
+                        art.format.to_uppercase()
+                    ),
+                );
+                if ui.button("Lepas desain").clicked() {
+                    data.artwork = None;
+                }
+            }
+            widgets::muted(
+                ui,
+                "Panduan UV bukan pola potong skala 1:1. PDF produksi belum tersedia.",
+            );
+        });
+        widgets::section(ui, "Warna dasar kain", true, |ui| {
+            ui.horizontal(|ui| {
+                ui.color_edit_button_srgb(&mut data.color);
+                let [r, g, b] = data.color;
+                widgets::muted(ui, format!("R{r} G{g} B{b} · atau klik palet"));
+            });
+        });
+        widgets::section(ui, "Material", true, |ui| {
+            let m = &mut data.material;
+            ui.add(
+                egui::Slider::new(&mut m.normal_strength, 0.0..=2.0).text("Tekstur (peta normal)"),
+            );
+            ui.add(egui::Slider::new(&mut m.roughness, 0.0..=1.0).text("Kekasaran"));
+            if *m != Material::default() && ui.button("Kembalikan bawaan").clicked() {
+                *m = Material::default();
+            }
+            widgets::muted(ui, "Preset jenis kain belum tersedia.");
+        });
+    }
+
+    pub fn canvas(&mut self, ui: &mut egui::Ui, data: Option<&mut StudioData>) {
         self.view.studio(ui, &mut self.model);
+        let Some(data) = data else { return };
+        // Tanpa model tidak ada kamera yang perlu dicatat.
+        if self.model.empty() && !self.model.loading() {
+            return;
+        }
+        // Catat setelah seretan selesai, agar tidak berubah tiap frame.
+        if ui.input(|i| !i.pointer.any_down()) {
+            if let Some(camera) = self.view.camera_state() {
+                if data.camera != Some(camera) {
+                    data.camera = Some(camera);
+                }
+            }
+        }
     }
 
     // ---- Wizard impor -----------------------------------------------------
@@ -902,6 +1098,30 @@ impl Studio {
             ),
         }
     }
+}
+
+fn read_artwork(path: &Path) -> anyhow::Result<Artwork> {
+    let size = std::fs::metadata(path)?.len();
+    anyhow::ensure!(
+        size <= MAX_ARTWORK as u64,
+        "File desain terlalu besar (maksimum 200 MB)"
+    );
+    let bytes = std::fs::read(path)?;
+    let format = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (width, height) = viewer::decode_rgba(&bytes, &format)?.dimensions();
+    anyhow::ensure!(
+        width <= MAX_ARTWORK_SIDE && height <= MAX_ARTWORK_SIDE,
+        "Dimensi gambar terlalu besar"
+    );
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("desain");
+    Ok(Artwork::new(name, &format, width, height, bytes))
 }
 
 fn category_box(ui: &mut egui::Ui, id: &str, value: &mut Category) {

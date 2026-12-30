@@ -5,7 +5,10 @@
 //! Masukan dianggap tidak tepercaya: setiap panjang dan indeks diperiksa.
 
 use crate::transform::{self, Matrix};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{BuildHasherDefault, Hasher},
+};
 
 pub const HEIGHT_MM: f32 = 700.0;
 const MAGIC: &[u8] = b"Kaydara FBX Binary  \x00";
@@ -254,7 +257,35 @@ impl Layer<'_> {
 }
 
 /// Sisi UV → (jumlah pemakaian, titik ujungnya). Kunci: pasangan (titik, indeks UV).
-type Edges = HashMap<[(usize, usize); 2], (u32, [u32; 2])>;
+type Edges = FastMap<[(usize, usize); 2], (u32, [u32; 2])>;
+
+/// Hash cepat untuk kunci indeks. Tabelnya hanya hidup selama satu file dibaca, jadi
+/// ketahanan terhadap tabrakan yang disengaja tidak sepenting waktu muat.
+#[derive(Default)]
+struct IndexHasher(u64);
+
+impl Hasher for IndexHasher {
+    fn finish(&self) -> u64 {
+        // Bit atas dan bawah sama-sama dipakai tabel hash.
+        self.0 ^ (self.0 >> 29)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<IndexHasher>>;
 
 fn geometry(node: &Node, matrix: &Matrix, model: &mut Model) -> Result<bool, String> {
     let (Some(points), Some(corners)) = (node.floats("Vertices"), node.ints("PolygonVertexIndex"))
@@ -271,8 +302,13 @@ fn geometry(node: &Node, matrix: &Matrix, model: &mut Model) -> Result<bool, Str
         .child("LayerElementUV")
         .and_then(|n| Layer::of(n, "UV", "UVIndex"))
         .ok_or("Model tidak punya UV; desain tidak bisa ditempel")?;
-    let mut unique: HashMap<(usize, usize, usize), u32> = HashMap::new();
-    let mut edges: Edges = HashMap::new();
+    let vertex_count = points.len() / 3;
+    let mut unique: FastMap<(usize, usize, usize), u32> =
+        FastMap::with_capacity_and_hasher(vertex_count, Default::default());
+    let mut edges: Edges = FastMap::with_capacity_and_hasher(vertex_count * 2, Default::default());
+    // Titik yang posisi, normal, dan UV-nya persis sama digabung walau indeks sumbernya beda.
+    let mut welded: FastMap<[u32; 8], u32> =
+        FastMap::with_capacity_and_hasher(vertex_count, Default::default());
     let mut polygon: Vec<(u32, (usize, usize))> = Vec::new();
     for (corner, &raw) in corners.iter().enumerate() {
         // Indeks terakhir tiap poligon disimpan sebagai bit-komplemen.
@@ -297,10 +333,25 @@ fn geometry(node: &Node, matrix: &Matrix, model: &mut Model) -> Result<bool, Str
                 {
                     return Err(BROKEN.into());
                 }
-                let id = u32::try_from(model.positions.len()).map_err(|_| BROKEN)?;
-                model.positions.push(position);
-                model.normals.push(normal);
-                model.uvs.push([u, 1.0 - v]);
+                let next = u32::try_from(model.positions.len()).map_err(|_| BROKEN)?;
+                let uv = [u, 1.0 - v];
+                let key = [
+                    position[0],
+                    position[1],
+                    position[2],
+                    normal[0],
+                    normal[1],
+                    normal[2],
+                    uv[0],
+                    uv[1],
+                ]
+                .map(f32::to_bits);
+                let id = *welded.entry(key).or_insert(next);
+                if id == next {
+                    model.positions.push(position);
+                    model.normals.push(normal);
+                    model.uvs.push(uv);
+                }
                 unique.insert((vertex, n, t), id);
                 id
             }

@@ -4,6 +4,8 @@ mod file;
 mod recent;
 mod recovery;
 mod session;
+pub mod studio;
+mod summary;
 pub mod templates;
 
 pub use autosave::Autosaver;
@@ -11,6 +13,7 @@ pub use file::{load, save, Project, FORMAT_VERSION};
 pub use recent::Recent;
 pub use recovery::{Origin, Pending, Recovery};
 pub use session::{file_name_for, Session};
+pub use summary::{duplicate_file, rename_file, summary, Summary};
 
 use std::{fs, io, path::Path};
 

@@ -1,4 +1,4 @@
-# Garment Studio (Milestone 2)
+# Garment Studio
 
 Pemakaian pola dan Pattern Designer: `docs/pattern-system.md`.
 
@@ -15,8 +15,9 @@ Pattern Designer: `cargo run -p garment-app -- --admin` (tutup dulu jendela yang
 
 1. Admin: `cargo run --release -p garment-app -- --admin`, lalu **Impor FBX** (FBX biner).
 2. Ikuti wizard sampai **Terbitkan**.
-3. Pengguna: `cargo run --release -p garment-app`, buka **Library Template**, **Pakai template**,
-   ekspor panduan UV, hias di CorelDRAW, lalu **Impor desain**.
+3. Pengguna: `cargo run --release -p garment-app`, buka **Library Template**, **Project baru dari
+   template ini**, ekspor panduan UV, hias di CorelDRAW, **Impor desain**, lalu **Simpan**.
+4. Project tersimpan ada di tab **Project Saya**. Lihat `docs/studio-projects-and-performance.md`.
 
 `--admin` memisahkan alur, bukan pengamanan. Lihat `docs/fbx-library-architecture.md`.
 
@@ -25,9 +26,9 @@ Pattern Designer: `cargo run -p garment-app -- --admin` (tutup dulu jendela yang
 - Log: `%APPDATA%\GarmentStudio\data\garment-studio.log`.
 - File utama rusak: salin `nama.gstudio.bak` menjadi file baru berakhiran `.gstudio`.
 
-## Checklist uji manual Windows (wajib sebelum Milestone 2)
+## Checklist uji manual Windows
 
-Uji autosave: Baru, ketik `TEST AUTOSAVE`, tunggu 20 detik. Harus ada
+Uji autosave: Baru, ketik `TEST AUTOSAVE`, tunggu 40 detik. Harus ada
 `%APPDATA%\GarmentStudio\data\recovery\<sesi>\<id>.gstudio` (di dalam subfolder sesi, di samping `.lock`)
 dan baris `Autosave berhasil` di log. Ulangi dengan jendela diminimalkan. Lalu End task dan buka lagi:
 muncul Pulihkan, Abaikan, Hapus Recovery. Abaikan hanya menyembunyikan sampai aplikasi dibuka lagi.
@@ -41,9 +42,11 @@ muncul Pulihkan, Abaikan, Hapus Recovery. Abaikan hanya menyembunyikan sampai ap
 - [ ] Hapus memindahkan file ke Recycle Bin.
 - [ ] Tombol X dan Alt+F4 pada project berubah: Simpan, Jangan Simpan, Batal.
 - [ ] Buka instance kedua: muncul pemberitahuan.
-- [ ] Matikan lewat Task Manager setelah 20 detik, buka lagi, Pulihkan (ulangi untuk dua project).
+- [ ] Matikan lewat Task Manager setelah 40 detik, buka lagi, Pulihkan (ulangi untuk dua project).
 - [ ] Logoff/shutdown saat ada perubahan: pekerjaan muncul sebagai recovery.
 - [ ] Buat log di atas 1 MB saat `.log.lama` sudah ada, buka aplikasi: cadangan baru dibuat, yang lama utuh.
+- [ ] Project 3D: impor desain, ganti warna dan tampak, Simpan, tutup aplikasi, buka lagi: sama persis.
+- [ ] Project 3D: ubah, tunggu 40 detik, End task, Pulihkan.
 - [ ] Jadikan log besar read-only atau kunci dengan program lain: aplikasi tetap terbuka (atau tampil pesan jelas).
 - [ ] Buat recovery, ubah file asli, Pulihkan: Simpan meminta lokasi.
 - [ ] Rusakkan `recent.db`: aplikasi terbuka dengan peringatan.

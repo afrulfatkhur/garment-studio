@@ -1,6 +1,7 @@
 //! Mesh panel, cache, pekerja latar belakang, penataan 3D, dan data kain.
 //! Tidak bergantung pada UI maupun GPU. Pola sumber hanya dibaca, tidak pernah diubah.
 pub mod arrange;
+pub mod cache;
 pub mod camera;
 pub mod cloth;
 pub mod fbx;

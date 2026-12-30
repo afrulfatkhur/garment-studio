@@ -10,7 +10,7 @@
 | core `file` | Model `Project`, format `.gstudio`, validasi, simpan atomik, `.bak` |
 | core `session` | Buka, ubah nama, Simpan, Simpan sebagai, Duplikat, Tutup, Hapus, status berubah |
 | core `recovery` | Autosave per sesi, daftar/pulihkan/buang recovery |
-| core `autosave` | Thread autosave 15 detik, tidak bergantung pada loop UI; operasi project lewat `Autosaver::with` |
+| core `autosave` | Thread autosave 30 detik, tidak bergantung pada loop UI; operasi project lewat `Autosaver::with` |
 | core `recent` | SQLite daftar terbaru dan pemulihan database rusak |
 | core `lib` | Kunci file (satu instance, sesi hidup) |
 | app `main` | Folder data, satu instance, jendela |

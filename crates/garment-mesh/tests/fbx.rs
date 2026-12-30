@@ -248,3 +248,44 @@ fn shared_uv_is_reported_only_when_surfaces_are_far_apart() {
     assert!(second(3.0) < 0.02, "dua sisi kain tebal");
     assert!(second(200.0) > 0.9, "dua tempat berbeda");
 }
+
+#[test]
+fn cache_returns_the_same_mesh_and_rejects_stale_or_damaged_files() {
+    use garment_mesh::{cache, inspect};
+    let folder = tempfile::tempdir().unwrap();
+    let source = folder.path().join("model.fbx");
+    let bytes = quad(&[0, 1, 2, -4]);
+    std::fs::write(&source, &bytes).unwrap();
+    let model = parse(&bytes).unwrap();
+    let report = inspect::inspect(&model);
+    let stamp = cache::Stamp::of(&source).unwrap();
+    let path = folder.path().join("cache/model.mesh");
+
+    assert!(cache::load(&path, stamp).is_none());
+    cache::store(&path, stamp, &model, &report).unwrap();
+    for _ in 0..2 {
+        let (again, checked) = cache::load(&path, stamp).unwrap();
+        assert_eq!(again.positions, model.positions);
+        assert_eq!(again.normals, model.normals);
+        assert_eq!(again.uvs, model.uvs);
+        assert_eq!(again.indices, model.indices);
+        assert_eq!(again.outline, model.outline);
+        assert_eq!(again.size_cm, model.size_cm);
+        assert_eq!(again.parts.len(), model.parts.len());
+        assert_eq!(checked.islands.len(), report.islands.len());
+        assert_eq!(checked.warnings, report.warnings);
+    }
+
+    // Sumber berubah: cache tidak boleh dipakai.
+    std::fs::write(&source, [bytes.as_slice(), &[0; 16]].concat()).unwrap();
+    assert!(cache::load(&path, cache::Stamp::of(&source).unwrap()).is_none());
+
+    // Satu byte rusak atau file terpotong: ditolak, bukan dibaca salah.
+    let good = std::fs::read(&path).unwrap();
+    let mut bad = good.clone();
+    bad[good.len() / 2] ^= 1;
+    std::fs::write(&path, &bad).unwrap();
+    assert!(cache::load(&path, stamp).is_none());
+    std::fs::write(&path, &good[..good.len() / 2]).unwrap();
+    assert!(cache::load(&path, stamp).is_none());
+}

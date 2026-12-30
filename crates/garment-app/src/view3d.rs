@@ -7,6 +7,7 @@ use eframe::{
     egui_wgpu::RenderState,
     wgpu,
 };
+use garment_core::studio::{CameraState, SavedView};
 use garment_mesh::{
     camera::{self, Camera, Vec3, View},
     cloth::Fabric,
@@ -149,6 +150,8 @@ struct Target {
     multisample: wgpu::TextureView,
     depth: wgpu::TextureView,
     resolve: wgpu::TextureView,
+    /// Disimpan untuk mengambil gambar kecil project.
+    resolve_texture: wgpu::Texture,
     id: egui::TextureId,
 }
 
@@ -241,6 +244,11 @@ pub struct View3d {
     images: texture::Images,
     /// Seret kiri menggeser alih-alih memutar (alat Geser).
     pub pan_tool: bool,
+    /// Kamera sudah diubah pengguna, sehingga perlu disimpan.
+    touched: bool,
+    last_view: Option<SavedView>,
+    /// Kamera tersimpan yang menunggu model selesai dimuat.
+    restore: Option<CameraState>,
     /// Rakitan dalam pose lengan terpilih, untuk revisi tertentu.
     posed: Option<(u64, f32, Garment)>,
     service: Option<GarmentService>,
@@ -260,6 +268,16 @@ impl Drop for View3d {
                 gpu.state.renderer.write().free_texture(&target.id);
             }
         }
+    }
+}
+
+fn saved_view(view: View) -> Option<SavedView> {
+    match view {
+        View::Front => Some(SavedView::Front),
+        View::Back => Some(SavedView::Back),
+        View::Side => Some(SavedView::Left),
+        View::OtherSide => Some(SavedView::Right),
+        View::Top => None,
     }
 }
 
@@ -558,31 +576,31 @@ impl Gpu {
         }
         let device = &self.state.device;
         let texture = |samples, format, usage| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: None,
-                    size: wgpu::Extent3d {
-                        width: size[0],
-                        height: size[1],
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: samples,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
         };
         let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let multisample = texture(SAMPLES, COLOR_FORMAT, attachment);
-        let depth = texture(SAMPLES, DEPTH_FORMAT, attachment);
-        let resolve = texture(
+        let view = |t: wgpu::Texture| t.create_view(&Default::default());
+        let multisample = view(texture(SAMPLES, COLOR_FORMAT, attachment));
+        let depth = view(texture(SAMPLES, DEPTH_FORMAT, attachment));
+        let resolve_texture = texture(
             1,
             COLOR_FORMAT,
-            attachment | wgpu::TextureUsages::TEXTURE_BINDING,
+            attachment | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         );
+        let resolve = resolve_texture.create_view(&Default::default());
         let mut renderer = self.state.renderer.write();
         let id = match &self.target {
             Some(old) => {
@@ -602,6 +620,7 @@ impl Gpu {
             multisample,
             depth,
             resolve,
+            resolve_texture,
             id,
         });
     }
@@ -629,6 +648,12 @@ impl Gpu {
             eye[2],
             0.0,
         ]);
+        // Shader model jadi memakai dua slot cadangan untuk material.
+        if let Some(model) = model {
+            let material = model.material();
+            uniform[19] = material.normal_strength;
+            uniform[23] = material.roughness;
+        }
         self.state
             .queue
             .write_buffer(&self.uniform, 0, &bytes(&uniform, f32::to_le_bytes));
@@ -690,16 +715,46 @@ impl Gpu {
 impl View3d {
     pub fn fit(&mut self) {
         self.fit = true;
+        self.touched = true;
     }
 
     pub fn view(&mut self, view: View) {
         self.camera.view(view);
         self.fit = true;
+        self.touched = true;
+        self.last_view = saved_view(view);
     }
 
     pub fn reset(&mut self) {
         self.camera = Camera::default();
         self.fit = true;
+        self.touched = true;
+        self.last_view = None;
+    }
+
+    /// Kamera untuk disimpan; `None` selama pengguna belum mengubah tampilan bawaan.
+    pub fn camera_state(&self) -> Option<CameraState> {
+        if self.restore.is_some() {
+            return self.restore;
+        }
+        self.touched.then_some(CameraState {
+            yaw: self.camera.yaw,
+            pitch: self.camera.pitch,
+            distance: self.camera.distance,
+            target: self.camera.target,
+            view: self.last_view,
+        })
+    }
+
+    /// Pakai kamera tersimpan begitu model selesai dimuat; `None` berarti tampak depan.
+    pub fn open_camera(&mut self, saved: Option<CameraState>) {
+        self.restore = saved;
+        self.touched = saved.is_some();
+        self.last_view = saved.and_then(|c| c.view);
+        if saved.is_none() {
+            self.camera = Camera::default();
+        }
+        self.fit = false;
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
@@ -772,6 +827,7 @@ impl View3d {
 
     /// Putar, geser, dan perbesar kamera dengan tetikus.
     fn interact(&mut self, ui: &egui::Ui, response: &egui::Response, rect: egui::Rect) {
+        let before = self.camera;
         let delta = response.drag_delta();
         if response.dragged_by(egui::PointerButton::Secondary)
             || response.dragged_by(egui::PointerButton::Middle)
@@ -790,7 +846,14 @@ impl View3d {
         }
         if response.double_clicked() {
             self.fit = true;
+            self.touched = true;
             ui.ctx().request_repaint();
+        }
+        if self.camera != before {
+            self.touched = true;
+            if (self.camera.yaw, self.camera.pitch) != (before.yaw, before.pitch) {
+                self.last_view = None;
+            }
         }
     }
 
@@ -809,6 +872,59 @@ impl View3d {
 
     pub fn zoom(&mut self, factor: f32) {
         self.camera.zoom(factor);
+        self.touched = true;
+    }
+
+    /// Gambar kecil (PNG) dari tampilan 3D terakhir, tanpa merender ulang.
+    pub fn snapshot(&self, width: u32) -> Option<Vec<u8>> {
+        let gpu = self.gpu.as_ref()?;
+        let target = gpu.target.as_ref()?;
+        if self.drawn.is_empty() {
+            return None;
+        }
+        let [w, h] = target.size;
+        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = gpu.state.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("snapshot"),
+            size: u64::from(row) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.state.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.resolve_texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            target.resolve_texture.size(),
+        );
+        gpu.state.queue.submit([encoder.finish()]);
+        let (send, receive) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = send.send(result.is_ok());
+            });
+        gpu.state.device.poll(wgpu::Maintain::Wait);
+        if !receive.recv().unwrap_or(false) {
+            return None;
+        }
+        let data = buffer.slice(..).get_mapped_range();
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for line in data.chunks(row as usize) {
+            pixels.extend_from_slice(&line[..(w * 4) as usize]);
+        }
+        let image = image::RgbaImage::from_raw(w, h, pixels)?;
+        let height = (u64::from(h) * u64::from(width) / u64::from(w.max(1))).max(1) as u32;
+        let small = image::imageops::thumbnail(&image, width, height);
+        let mut png = std::io::Cursor::new(Vec::new());
+        small.write_to(&mut png, image::ImageFormat::Png).ok()?;
+        Some(png.into_inner())
     }
 
     /// Kanvas untuk model jadi.
@@ -829,6 +945,7 @@ impl View3d {
         ];
         let Some(gpu) = &mut self.gpu else { return };
         let ready = model.prepare(
+            ui.ctx(),
             &gpu.state,
             &gpu.frame_layout,
             &gpu.texture_layout,
@@ -837,6 +954,14 @@ impl View3d {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, background);
         if ready {
+            if model.refit {
+                if let Some(c) = self.restore.take() {
+                    (self.camera.yaw, self.camera.pitch) = (c.yaw, c.pitch);
+                    (self.camera.distance, self.camera.target) = (c.distance, c.target);
+                    self.fit = false;
+                    model.refit = false;
+                }
+            }
             if self.fit || model.refit {
                 if let Some((lo, hi)) = model.bounds() {
                     if model.refit {
@@ -852,6 +977,7 @@ impl View3d {
             if self.drawn != key {
                 gpu.render(&self.camera, background, 0.0, Some(model));
                 self.drawn = key;
+                model.rendered();
             }
             if let Some(target) = &gpu.target {
                 painter.image(

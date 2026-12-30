@@ -1,0 +1,208 @@
+//! Data project Studio 3D: rujukan template berversi, gambar desain asli, dan tampilan.
+//! FBX tidak pernah disalin ke project.
+
+use crate::templates::Category;
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+pub const STUDIO_SCHEMA: u32 = 1;
+pub const MAX_ARTWORK: usize = 200 << 20;
+pub(crate) const MAX_PREVIEW: usize = 2 << 20;
+/// Sisi gambar terbesar yang diterima.
+pub const MAX_ARTWORK_SIDE: u32 = 20_000;
+pub const ARTWORK_FORMATS: [&str; 5] = ["png", "jpg", "jpeg", "pdf", "svg"];
+
+/// Cara gambar desain dipetakan ke model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mapping {
+    /// Satu gambar mengikuti layout UV model: utuh, tidak diregangkan, di tengah bila tidak persegi.
+    #[default]
+    UvLayoutContain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Material {
+    /// 0 mematikan peta normal, 1 sesuai aslinya.
+    pub normal_strength: f32,
+    /// 0 mengilap, 1 kusam.
+    pub roughness: f32,
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            normal_strength: 1.0,
+            roughness: 0.5,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SavedView {
+    Front,
+    Back,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraState {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    /// Titik yang dilihat; berubah saat digeser.
+    pub target: [f32; 3],
+    /// Sudut pandang baku yang terakhir dipilih, bila kamera belum diputar lagi.
+    #[serde(default)]
+    pub view: Option<SavedView>,
+}
+
+/// Gambar desain asli, disimpan byte demi byte.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Artwork {
+    pub file_name: String,
+    /// Ekstensi huruf kecil: png, jpg, jpeg, pdf, atau svg.
+    pub format: String,
+    pub width: u32,
+    pub height: u32,
+    pub sha256: String,
+    /// Disimpan sebagai entri terpisah. `Arc` agar salinan untuk autosave murah.
+    #[serde(skip)]
+    pub bytes: Arc<Vec<u8>>,
+}
+
+impl Artwork {
+    pub fn new(file_name: &str, format: &str, width: u32, height: u32, bytes: Vec<u8>) -> Self {
+        Self {
+            file_name: file_name.to_owned(),
+            format: format.to_ascii_lowercase(),
+            width,
+            height,
+            sha256: hash(&bytes),
+            bytes: Arc::new(bytes),
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !ARTWORK_FORMATS.contains(&self.format.as_str()) {
+            bail!("Format gambar desain tidak didukung");
+        }
+        if self.bytes.is_empty() || self.bytes.len() > MAX_ARTWORK {
+            bail!("Ukuran file gambar desain tidak wajar (maksimum 200 MB)");
+        }
+        let side = 1..=MAX_ARTWORK_SIDE;
+        if !side.contains(&self.width) || !side.contains(&self.height) {
+            bail!("Dimensi gambar desain tidak wajar");
+        }
+        if self.file_name.len() > 512 {
+            bail!("Nama file gambar terlalu panjang");
+        }
+        Ok(())
+    }
+}
+
+/// Isi gambar diwakili hash-nya, agar perbandingan tiap frame tidak membaca puluhan MB.
+impl PartialEq for Artwork {
+    fn eq(&self, other: &Self) -> bool {
+        self.sha256 == other.sha256
+            && self.file_name == other.file_name
+            && self.format == other.format
+    }
+}
+
+pub(crate) fn hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Gambar kecil (PNG) untuk daftar project. Bukan isi kerja, jadi tidak membuat project "berubah".
+#[derive(Clone, Debug, Default)]
+pub struct Preview(pub Arc<Vec<u8>>);
+
+impl PartialEq for Preview {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StudioData {
+    pub schema: u32,
+    pub template_id: String,
+    pub template_version: u32,
+    /// Disimpan agar template yang hilang tetap bisa disebutkan.
+    pub template_name: String,
+    pub category: Category,
+    pub color: [u8; 3],
+    #[serde(default)]
+    pub material: Material,
+    #[serde(default)]
+    pub mapping: Mapping,
+    #[serde(default)]
+    pub camera: Option<CameraState>,
+    #[serde(default)]
+    pub artwork: Option<Artwork>,
+    #[serde(skip)]
+    pub preview: Preview,
+}
+
+impl StudioData {
+    pub fn new(
+        template_id: &str,
+        template_version: u32,
+        template_name: &str,
+        category: Category,
+        color: [u8; 3],
+    ) -> Self {
+        Self {
+            schema: STUDIO_SCHEMA,
+            template_id: template_id.to_owned(),
+            template_version,
+            template_name: template_name.to_owned(),
+            category,
+            color,
+            material: Material::default(),
+            mapping: Mapping::default(),
+            camera: None,
+            artwork: None,
+            preview: Preview::default(),
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.schema > STUDIO_SCHEMA {
+            bail!("Project dibuat dengan versi aplikasi yang lebih baru");
+        }
+        // ID dipakai sebagai nama folder Library.
+        if uuid::Uuid::parse_str(&self.template_id).is_err() {
+            bail!("ID template di project tidak valid");
+        }
+        if self.template_version == 0 || self.template_name.len() > 512 {
+            bail!("Rujukan template di project tidak valid");
+        }
+        let m = self.material;
+        if !(0.0..=2.0).contains(&m.normal_strength) || !(0.0..=1.0).contains(&m.roughness) {
+            bail!("Pengaturan material di project tidak valid");
+        }
+        if let Some(c) = self.camera {
+            let finite = [c.yaw, c.pitch, c.distance]
+                .iter()
+                .chain(&c.target)
+                .all(|v| v.is_finite());
+            if !finite || c.distance <= 0.0 {
+                bail!("Data kamera di project tidak valid");
+            }
+        }
+        if let Some(artwork) = &self.artwork {
+            artwork.validate()?;
+        }
+        Ok(())
+    }
+}

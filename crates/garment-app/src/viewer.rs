@@ -175,9 +175,22 @@ pub fn decode_image(path: &std::path::Path) -> anyhow::Result<(String, u32, u32,
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let rgba = decode_rgba(&bytes, &extension)?;
+    let mime = match extension.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        _ => "image/png",
+    };
+    let (width, height) = rgba.dimensions();
+    let mut png = Vec::new();
+    rgba.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
+    Ok((mime.into(), width, height, png))
+}
+
+/// Isi file gambar, PDF halaman pertama, atau SVG menjadi piksel.
+pub fn decode_rgba(bytes: &[u8], extension: &str) -> anyhow::Result<image::RgbaImage> {
     if extension == "svg" {
         let options = resvg::usvg::Options::default();
-        let tree = resvg::usvg::Tree::from_data(&bytes, &options)
+        let tree = resvg::usvg::Tree::from_data(bytes, &options)
             .map_err(|e| anyhow::anyhow!("SVG tidak valid: {e}"))?;
         let size = tree.size().to_int_size();
         let mut pixmap = resvg::tiny_skia::Pixmap::new(size.width(), size.height())
@@ -187,25 +200,14 @@ pub fn decode_image(path: &std::path::Path) -> anyhow::Result<(String, u32, u32,
             resvg::tiny_skia::Transform::identity(),
             &mut pixmap.as_mut(),
         );
-        let mut png = Vec::new();
-        image::RgbaImage::from_raw(size.width(), size.height(), pixmap.data().to_vec())
-            .ok_or_else(|| anyhow::anyhow!("Raster SVG gagal"))?
-            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
-        return Ok(("image/png".into(), size.width(), size.height(), png));
+        return image::RgbaImage::from_raw(size.width(), size.height(), pixmap.data().to_vec())
+            .ok_or_else(|| anyhow::anyhow!("Raster SVG gagal"));
     }
-    let rgba = if bytes.starts_with(b"%PDF") {
-        decode_pdf(bytes)?
+    if bytes.starts_with(b"%PDF") {
+        decode_pdf(bytes.to_vec())
     } else {
-        image::load_from_memory(&bytes)?.to_rgba8()
-    };
-    let mime = match extension.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        _ => "image/png",
-    };
-    let (width, height) = rgba.dimensions();
-    let mut png = Vec::new();
-    rgba.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
-    Ok((mime.into(), width, height, png))
+        Ok(image::load_from_memory(bytes)?.to_rgba8())
+    }
 }
 
 impl Viewer {

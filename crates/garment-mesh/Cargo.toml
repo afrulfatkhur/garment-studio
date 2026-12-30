@@ -7,3 +7,6 @@ rust-version = "1.89"
 [dependencies]
 garment-pattern = { path = "../garment-pattern" }
 miniz_oxide = "0.8"
+
+[dev-dependencies]
+tempfile = "3.27.0"

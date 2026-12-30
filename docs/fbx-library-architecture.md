@@ -71,7 +71,7 @@ belum membacanya, dan tidak membuat PDF produksi 1:1 darinya.
 ## Migrasi project lama
 
 `.gstudio` v1–v5 dibuka seperti sebelumnya lewat alur pola lama (tab Pattern Library dan project pola). Tidak ada
-konversi otomatis. Project berbasis template akan memakai versi format baru di Milestone 4.
+konversi otomatis. Project berbasis template memakai format 6 (lihat `studio-projects-and-performance.md`).
 
 ## Milestone dan kriteria selesai
 
@@ -92,6 +92,8 @@ Modul legacy baru boleh dihapus setelah Milestone 4 terbukti berjalan di Windows
 - **Milestone 2:** alur impor → periksa → terbitkan → Library → pakai template → tempel desain
   teruji di Linux (Xvfb) dengan satu model CLO nyata. Belum diuji di Windows. Belum dicoba lewat
   UI: versi model baru, arsip, draft, dan hapus (penyimpanannya diuji unit).
-- **Milestone 3–5:** belum dibuat. Desain dan warna di Studio 3D hilang saat aplikasi ditutup.
+- **Milestone 4:** project Studio 3D tersimpan, dengan autosave, recovery, dan Project Saya;
+  optimasi pemuatan FBX. Teruji di Linux, belum di Windows.
+- **Milestone 3 dan 5:** belum dibuat.
 - **UI:** tata letak gaya CorelDRAW (menu, toolbar standar, bar properti, tab dokumen, kotak alat,
   docker, palet, status bar). Penggaris hanya ada di kanvas pola.

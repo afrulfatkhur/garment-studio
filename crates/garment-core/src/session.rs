@@ -1,7 +1,9 @@
 //! Project yang sedang terbuka: buka, ubah, simpan, tutup, recovery.
 use crate::{
     file::{file_fingerprint, load_with_fingerprint, now},
-    save, Origin, Pending, Project, Recovery,
+    save,
+    studio::StudioData,
+    Origin, Pending, Project, Recovery,
 };
 use anyhow::{bail, Result};
 use garment_pattern::Template;
@@ -98,6 +100,26 @@ impl Session {
         s
     }
 
+    /// Project Studio 3D baru. Belum punya file sampai disimpan.
+    pub fn studio(name: &str, data: StudioData) -> Self {
+        let mut s = Self::create();
+        s.project.name = name.to_owned();
+        s.project.studio = Some(data);
+        s
+    }
+
+    /// Isi cadangan `.bak` saat file utama rusak. Simpan akan meminta lokasi baru,
+    /// jadi file yang rusak tidak tertimpa.
+    pub fn open_backup(path: &Path) -> Result<Self> {
+        let (project, _) = load_with_fingerprint(&path.with_extension("gstudio.bak"))?;
+        Ok(Self {
+            project,
+            path: None,
+            saved: None,
+            base: None,
+        })
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let (project, hash) = load_with_fingerprint(path)?;
         Ok(Self {
@@ -183,6 +205,9 @@ impl Session {
             (None, Some(p)) => p.clone(),
             (None, None) => bail!("Pilih lokasi file"),
         };
+        if self.project.studio.is_some() && self.is_dirty() {
+            self.project.updated_at = now();
+        }
         let hash = save(&path, &self.project)?;
         self.base = Some(hash);
         self.path = Some(path.clone());
