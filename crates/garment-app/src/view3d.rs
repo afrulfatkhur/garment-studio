@@ -1,6 +1,7 @@
 //! Viewport 3D. Garmen dirakit di thread latar (`garment_mesh::garment`); di sini hanya diberi
 //! ketebalan, diunggah per panel yang berubah, dan digambar ke tekstur sendiri (depth + MSAA)
 //! lewat device eframe. Ini rakitan kaku, BUKAN simulasi kain.
+use crate::stickers::Editor;
 use crate::{model::ModelView, texture, theme};
 use eframe::{
     egui::{self, Color32},
@@ -8,6 +9,7 @@ use eframe::{
     wgpu,
 };
 use garment_core::studio::{CameraState, SavedView};
+use garment_core::studio::{Sticker, MAX_STICKERS};
 use garment_mesh::{
     camera::{self, Camera, Vec3, View},
     cloth::Fabric,
@@ -25,7 +27,9 @@ use std::collections::{HashMap, HashSet};
 
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// Kamera, cahaya, material, dan empat warna benang.
-const UNIFORM_FLOATS: usize = 24 + 4 * panels::MAX_PANELS + 4 * stitch::MAX_GROUPS;
+/// Sebelum warna sisi dalam: matriks, cahaya, mata, panel, dan benang.
+const FIXED_FLOATS: usize = 24 + 4 * panels::MAX_PANELS + 4 * stitch::MAX_GROUPS;
+const UNIFORM_FLOATS: usize = FIXED_FLOATS + 4 + 8 * MAX_STICKERS;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub const SAMPLES: u32 = 4;
 /// Float per titik: posisi, normal, warna, UV desain, koordinat pola (mm).
@@ -749,6 +753,11 @@ impl Gpu {
                     None => uniform.extend([0.0; 4]),
                 }
             }
+            uniform.resize(FIXED_FLOATS, 0.0);
+            let [r, g, b] = material.inner.unwrap_or([255; 3]);
+            let [r, g, b] = linear(egui::Color32::from_rgb(r, g, b));
+            uniform.extend([r, g, b, model.sticker_layers() as f32]);
+            uniform.extend(model.sticker_uniform().into_iter().flatten());
         }
         // Buffer selalu ditulis utuh agar sisa model sebelumnya tidak terbawa.
         uniform.resize(UNIFORM_FLOATS, 0.0);
@@ -1062,7 +1071,12 @@ impl View3d {
     }
 
     /// Tampilan 2D: tekstur desain menurut layout UV, dengan garis tepi polanya.
-    pub fn flat(&mut self, ui: &mut egui::Ui, model: &mut ModelView) {
+    pub fn flat(
+        &mut self,
+        ui: &mut egui::Ui,
+        model: &mut ModelView,
+        stickers: Option<(&mut Vec<Sticker>, &mut Editor)>,
+    ) {
         if !self.ready(ui) {
             return;
         }
@@ -1086,7 +1100,6 @@ impl View3d {
         } else {
             1.0
         };
-        self.flat_pan += response.drag_delta();
         let mut zoom_now = zoom;
         if let Some(pointer) = response.hover_pos() {
             let factor = ui.input(|i| i.zoom_delta() * (i.smooth_scroll_delta.y * 0.0015).exp());
@@ -1119,6 +1132,11 @@ impl View3d {
                     egui::Stroke::new(1.0_f32, Color32::from_rgb(30, 30, 30)),
                 ));
             }
+        }
+        let busy = stickers
+            .is_some_and(|(list, editor)| editor.canvas(ui, &response, square, rect, model, list));
+        if !busy {
+            self.flat_pan += response.drag_delta();
         }
         if model.empty() {
             painter.text(

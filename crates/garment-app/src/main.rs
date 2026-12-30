@@ -15,6 +15,7 @@ mod poses;
 mod projects;
 mod shell;
 mod status_bar;
+mod stickers;
 mod studio;
 mod templates;
 mod texture;

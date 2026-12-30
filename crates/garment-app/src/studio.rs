@@ -3,7 +3,7 @@ use crate::{
     icons::Icon,
     model::{self, Catalog, Maps, ModelView},
     poses::{self, PoseManager},
-    theme, uvexport,
+    stickers, theme, uvexport,
     view3d::{self, View3d},
     viewer, widgets,
 };
@@ -261,6 +261,7 @@ pub struct Studio {
     model: ModelView,
     fabrics: Fabrics,
     catalog: Catalog,
+    sticker_editor: stickers::Editor,
     /// Tampilan Studio: 2D (UV), keduanya, atau 3D.
     mode: view3d::Mode,
     message: Option<String>,
@@ -277,6 +278,7 @@ impl Studio {
         Self {
             fabrics,
             catalog,
+            sticker_editor: Default::default(),
             store,
             entries: Vec::new(),
             broken: Vec::new(),
@@ -476,6 +478,7 @@ impl Studio {
         self.model.set_catalog(self.catalog.clone());
         self.model.set_material(data.material.clone());
         self.model.set_artwork(data.artwork.as_ref());
+        self.model.set_stickers(&data.stickers);
     }
 
     fn cache_file(&self, id: &str, version: u32, pose: Option<&str>) -> PathBuf {
@@ -1320,6 +1323,49 @@ impl Studio {
         widgets::section(ui, "Kain", true, |ui| {
             fabric_controls(ui, &mut data.material, &self.catalog, &panels, has_normal);
         });
+        let mode = self.mode;
+        widgets::section(ui, "Stiker sablon", true, |ui| {
+            if mode == view3d::Mode::Model {
+                let count = data.stickers.len();
+                widgets::muted(
+                    ui,
+                    format!("{count} stiker. Tambah dan atur dari tampilan 2D atau 2D + 3D."),
+                );
+                return;
+            }
+            ui.add_enabled_ui(ready, |ui| {
+                let side_mm = self.model.guide().and_then(|g| g.side_mm);
+                let mut error = None;
+                self.sticker_editor.panel(
+                    ui,
+                    &mut data.stickers,
+                    side_mm,
+                    || {
+                        let path = FileDialog::new()
+                            .add_filter("Gambar", &["png", "jpg", "jpeg", "pdf", "svg"])
+                            .pick_file()?;
+                        Some(read_artwork(&path).map_err(|e| format!("{e:#}")))
+                    },
+                    &mut error,
+                );
+                if error.is_some() {
+                    self.message = error;
+                }
+            });
+        });
+        data.update_schema();
+        widgets::section(ui, "Sisi dalam", true, |ui| {
+            ui.horizontal(|ui| {
+                let mut color = data.material.inner.unwrap_or([255; 3]);
+                if ui.color_edit_button_srgb(&mut color).changed() {
+                    data.material.inner = (color != [255; 3]).then_some(color);
+                }
+                widgets::muted(ui, "Warna bagian dalam pakaian");
+                if data.material.inner.is_some() && ui.button("Putih").clicked() {
+                    data.material.inner = None;
+                }
+            });
+        });
         let stitches = self.model.stitches().to_vec();
         if !self.model.empty() {
             widgets::section(ui, "Warna Jahitan", true, |ui| {
@@ -1328,9 +1374,11 @@ impl Studio {
         }
     }
 
-    pub fn canvas(&mut self, ui: &mut egui::Ui, data: Option<&mut StudioData>) {
+    pub fn canvas(&mut self, ui: &mut egui::Ui, mut data: Option<&mut StudioData>) {
+        let editor = &mut self.sticker_editor;
+        let stickers = data.as_deref_mut().map(|d| (&mut d.stickers, editor));
         match self.mode {
-            view3d::Mode::Pattern => self.view.flat(ui, &mut self.model),
+            view3d::Mode::Pattern => self.view.flat(ui, &mut self.model, stickers),
             view3d::Mode::Model => self.view.studio(ui, &mut self.model),
             view3d::Mode::Split => {
                 egui::SidePanel::left("uv_split")
@@ -1338,7 +1386,7 @@ impl Studio {
                     .default_width(ui.available_width() * 0.5)
                     .width_range(220.0..=(ui.available_width() - 220.0).max(221.0))
                     .frame(egui::Frame::new())
-                    .show_inside(ui, |ui| self.view.flat(ui, &mut self.model));
+                    .show_inside(ui, |ui| self.view.flat(ui, &mut self.model, stickers));
                 self.view.studio(ui, &mut self.model);
             }
         }
@@ -1922,6 +1970,7 @@ fn fabric_controls(
     // Warna jahitan punya panel dan reset sendiri.
     let plain = Material {
         stitches: material.stitches.clone(),
+        inner: material.inner,
         ..Material::default()
     };
     if *material != plain && ui.button("Lepas semua pengaturan kain").clicked() {

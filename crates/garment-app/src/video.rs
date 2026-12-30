@@ -73,6 +73,77 @@ const SIZES: [([u32; 2], &str); 3] = [
     ([1920, 1080], "Lanskap 1920×1080"),
 ];
 
+/// Latar video, terpisah dari latar ekspor gambar; disimpan di folder Export.
+struct Background {
+    color: [u8; 3],
+    picture: Option<Arc<RgbaImage>>,
+    folder: PathBuf,
+}
+
+impl Background {
+    const PICTURE: &str = "latar-video";
+    const COLOR: &str = "latar-video.txt";
+    /// Sisi terpanjang gambar latar yang dipegang di memori.
+    const LIMIT: u32 = 3840;
+
+    fn open(folder: PathBuf) -> Self {
+        let color = std::fs::read_to_string(folder.join(Self::COLOR))
+            .ok()
+            .and_then(|text| {
+                let mut parts = text.split_whitespace().map(|v| v.parse().ok());
+                Some([parts.next()??, parts.next()??, parts.next()??])
+            })
+            .unwrap_or([232, 234, 238]);
+        let picture = read_picture(&folder.join(Self::PICTURE)).ok().map(Arc::new);
+        Self {
+            color,
+            picture,
+            folder,
+        }
+    }
+
+    fn backdrop(&self) -> Backdrop {
+        self.picture
+            .clone()
+            .map_or(Backdrop::Color(self.color), Backdrop::Picture)
+    }
+
+    fn set_picture(&mut self, path: &Path) -> anyhow::Result<()> {
+        let image = read_picture(path)?;
+        std::fs::create_dir_all(&self.folder)?;
+        std::fs::copy(path, self.folder.join(Self::PICTURE))?;
+        self.picture = Some(Arc::new(image));
+        Ok(())
+    }
+
+    fn remove_picture(&mut self) {
+        self.picture = None;
+        let _ = std::fs::remove_file(self.folder.join(Self::PICTURE));
+    }
+
+    fn store_color(&self) -> std::io::Result<()> {
+        let [r, g, b] = self.color;
+        std::fs::create_dir_all(&self.folder)?;
+        std::fs::write(self.folder.join(Self::COLOR), format!("{r} {g} {b}"))
+    }
+}
+
+fn read_picture(path: &Path) -> anyhow::Result<RgbaImage> {
+    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(512 << 20);
+    reader.limits(limits);
+    let image = reader.decode()?;
+    let limit = Background::LIMIT;
+    Ok(if image.width().max(image.height()) > limit {
+        image
+            .resize(limit, limit, imageops::FilterType::Triangle)
+            .into_rgba8()
+    } else {
+        image.into_rgba8()
+    })
+}
+
 pub enum Backdrop {
     Color([u8; 3]),
     Picture(Arc<RgbaImage>),
@@ -239,7 +310,34 @@ struct Job {
     loaded: bool,
 }
 
+/// Pratinjau berjalan di layar dengan ukuran sepertiga; tidak menulis file.
+struct Preview {
+    data: StudioData,
+    started: Option<Instant>,
+    /// Latar yang sudah disiapkan: (ukuran, gambar, warna) dan hasilnya.
+    background: Option<([u32; 2], usize, [u8; 3], RgbImage)>,
+    texture: Option<egui::TextureHandle>,
+}
+
+/// Kamera animasi `motion` pada waktu `t` untuk bingkai berukuran `size`.
+fn frame_camera(motion: Motion, size: [u32; 2], t: f32) -> impl FnOnce(&ModelView) -> Camera {
+    move |model: &ModelView| {
+        let mut base = Camera {
+            pitch: 0.05,
+            ..Camera::default()
+        };
+        let mut height = 700.0;
+        if let Some((lo, hi)) = model.bounds() {
+            base.fit_turning(lo, hi, size[0] as f32 / size[1] as f32);
+            height = hi[1] - lo[1];
+        }
+        motion.camera(base, height, t)
+    }
+}
+
 pub struct Video {
+    background: Background,
+    preview: Option<Preview>,
     model: ModelView,
     view: View3d,
     motion: Motion,
@@ -250,9 +348,11 @@ pub struct Video {
     pub message: String,
 }
 
-impl Default for Video {
-    fn default() -> Self {
+impl Video {
+    pub fn new(folder: PathBuf) -> Self {
         Self {
+            background: Background::open(folder),
+            preview: None,
             model: ModelView::default(),
             view: View3d::default(),
             motion: Motion::Turntable,
@@ -263,9 +363,132 @@ impl Default for Video {
             message: String::new(),
         }
     }
-}
 
-impl Video {
+    pub fn previewing(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    fn stop_preview(&mut self) {
+        self.preview = None;
+        if self.job.is_none() {
+            self.model.clear();
+        }
+    }
+
+    /// Isi tengah layar selama pratinjau.
+    pub fn stage(&mut self, ui: &mut egui::Ui, studio: &Studio) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        let size = SIZES[self.size].0;
+        if preview.started.is_none() && self.model.empty() && !self.model.loading() {
+            match studio.source(&preview.data) {
+                Ok(source) => self.model.load(
+                    ui.ctx(),
+                    source.model,
+                    source.maps,
+                    Some(source.cache),
+                    source.fit,
+                ),
+                Err(e) => {
+                    self.message = format!("{e:#}");
+                    self.preview = None;
+                    return;
+                }
+            }
+        }
+        self.model.set_color(preview.data.color);
+        self.model.set_catalog(studio.catalog());
+        self.model.set_material(preview.data.material.clone());
+        self.model.set_artwork(preview.data.artwork.as_ref());
+        self.model.set_stickers(&preview.data.stickers);
+        let length = f64::from(self.seconds);
+        let elapsed = preview.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
+        let t = (elapsed % length / length) as f32;
+        let camera = frame_camera(self.motion, size, t);
+        let small = size.map(|v| v / 3);
+        match self
+            .view
+            .render_frame(ui.ctx(), &mut self.model, small, camera)
+        {
+            None => {
+                ui.centered_and_justified(|ui| ui.spinner());
+            }
+            Some(Err(e)) => {
+                self.message = e;
+                self.stop_preview();
+                return;
+            }
+            Some(Ok(frame)) => {
+                preview.started.get_or_insert_with(Instant::now);
+                let actual = [frame.width(), frame.height()];
+                let picture = self
+                    .background
+                    .picture
+                    .as_ref()
+                    .map_or(0, |p| Arc::as_ptr(p) as usize);
+                let key = (actual, picture, self.background.color);
+                let stale = preview
+                    .background
+                    .as_ref()
+                    .is_none_or(|b| (b.0, b.1, b.2) != key);
+                if stale {
+                    let canvas = self.background.backdrop().canvas(actual);
+                    preview.background = Some((key.0, key.1, key.2, canvas));
+                }
+                if let Some((.., canvas)) = &preview.background {
+                    let shown = over(canvas, &frame);
+                    let pixels =
+                        egui::ColorImage::from_rgb(actual.map(|v| v as usize), shown.as_raw());
+                    match &mut preview.texture {
+                        Some(texture) => texture.set(pixels, Default::default()),
+                        None => {
+                            preview.texture = Some(ui.ctx().load_texture(
+                                "pratinjau-video",
+                                pixels,
+                                Default::default(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(texture) = &preview.texture {
+            let area = ui.available_rect_before_wrap().shrink(16.0);
+            let actual = texture.size_vec2();
+            let scale = (area.width() / actual.x).min(area.height() / actual.y);
+            let rect = egui::Rect::from_center_size(area.center(), actual * scale);
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+            ui.painter()
+                .image(texture.id(), rect, uv, egui::Color32::WHITE);
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(15));
+    }
+
+    fn background_controls(&mut self, ui: &mut egui::Ui) {
+        ui.label("Latar video");
+        ui.horizontal(|ui| {
+            let color = ui.color_edit_button_srgb(&mut self.background.color);
+            if color.changed() {
+                if let Err(e) = self.background.store_color() {
+                    self.message = format!("Warna latar tidak tersimpan: {e}");
+                }
+            }
+            if ui.button("Gambar latar…").clicked() {
+                let file = FileDialog::new()
+                    .add_filter("Gambar", &["png", "jpg", "jpeg"])
+                    .pick_file();
+                if let Some(path) = file {
+                    if let Err(e) = self.background.set_picture(&path) {
+                        self.message = format!("Latar tidak bisa dibuka: {e:#}");
+                    }
+                }
+            }
+            if self.background.picture.is_some() && ui.button("Lepas").clicked() {
+                self.background.remove_picture();
+            }
+        });
+    }
     /// Kerjakan satu bingkai per pembaruan layar.
     pub fn work(&mut self, ctx: &egui::Context, studio: &Studio) {
         let Some(job) = &mut self.job else {
@@ -301,6 +524,7 @@ impl Video {
         self.model.set_catalog(studio.catalog());
         self.model.set_material(job.data.material.clone());
         self.model.set_artwork(job.data.artwork.as_ref());
+        self.model.set_stickers(&job.data.stickers);
         let Some(send) = &job.send else {
             return;
         };
@@ -320,18 +544,7 @@ impl Video {
         }
         let (motion, [w, h]) = (job.motion, job.size);
         let t = job.rendered as f32 / job.count as f32;
-        let camera = |model: &ModelView| {
-            let mut base = Camera {
-                pitch: 0.05,
-                ..Camera::default()
-            };
-            let mut height = 700.0;
-            if let Some((lo, hi)) = model.bounds() {
-                base.fit_turning(lo, hi, w as f32 / h as f32);
-                height = hi[1] - lo[1];
-            }
-            motion.camera(base, height, t)
-        };
+        let camera = frame_camera(motion, [w, h], t);
         match self
             .view
             .render_frame(ctx, &mut self.model, job.size, camera)
@@ -369,6 +582,8 @@ impl Video {
             ctx.request_repaint();
         });
         self.message.clear();
+        self.preview = None;
+        self.model.clear();
         self.job = Some(Job {
             data,
             motion: self.motion,
@@ -383,12 +598,7 @@ impl Video {
         });
     }
 
-    pub fn ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        open: &[(String, &StudioData)],
-        backdrop: impl FnOnce() -> Backdrop,
-    ) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, open: &[(String, &StudioData)]) {
         if let Some(job) = &self.job {
             let done = job.rendered as f32 / job.count as f32;
             let text = format!("Bingkai {} dari {}", job.rendered, job.count);
@@ -405,12 +615,15 @@ impl Video {
             widgets::muted(ui, "Buka project 3D di tab untuk dibuatkan video.");
         } else {
             self.project = self.project.min(open.len() - 1);
-            egui::ComboBox::from_label("Project").show_index(
+            let project = egui::ComboBox::from_label("Project").show_index(
                 ui,
                 &mut self.project,
                 open.len(),
                 |i| open[i].0.clone(),
             );
+            if project.changed() {
+                self.stop_preview();
+            }
             egui::ComboBox::from_label("Animasi")
                 .selected_text(self.motion.label())
                 .show_ui(ui, |ui| {
@@ -421,10 +634,21 @@ impl Video {
             egui::ComboBox::from_label("Ukuran")
                 .show_index(ui, &mut self.size, SIZES.len(), |i| SIZES[i].1);
             ui.add(egui::Slider::new(&mut self.seconds, 4..=20).text("Durasi (detik)"));
-            widgets::muted(
-                ui,
-                "30 fps · memakai latar di atas, tanpa catatan dan bayangan.",
-            );
+            self.background_controls(ui);
+            widgets::muted(ui, "30 fps · tanpa catatan dan bayangan.");
+            if self.preview.is_some() {
+                if ui.button("■ Tutup pratinjau").clicked() {
+                    self.stop_preview();
+                }
+            } else if ui.button("▶ Pratinjau").clicked() {
+                self.message.clear();
+                self.preview = Some(Preview {
+                    data: open[self.project].1.clone(),
+                    started: None,
+                    background: None,
+                    texture: None,
+                });
+            }
             if ui.button("Simpan video MP4…").clicked() {
                 let path = FileDialog::new()
                     .add_filter("MP4", &["mp4"])
@@ -438,7 +662,8 @@ impl Video {
                         path.as_mut_os_string().push(".mp4");
                     }
                     let data = open[self.project].1.clone();
-                    self.start(ui.ctx(), data, path, backdrop());
+                    let backdrop = self.background.backdrop();
+                    self.start(ui.ctx(), data, path, backdrop);
                 }
             }
         }

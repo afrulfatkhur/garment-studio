@@ -26,7 +26,7 @@ Tombol kamera di toolbar kiri: klik atau tekan-tahan untuk 9 sudut (depan, belak
 ## Video MP4
 
 Ekspor Gambar → **Video animasi**: turntable 360°, ayun, zoom detail, melayang; 1080×1920,
-1080×1080, atau 1920×1080; 4–20 detik, 30 fps, H.264. Latar mengikuti latar mockup; catatan dan
+1080×1080, atau 1920×1080; 4–20 detik, 30 fps, H.264. Latar video diatur sendiri, terpisah dari latar mockup (lihat stiker-dan-sisi-dalam.md); catatan dan
 bayangan tidak ikut. Animasi berjalan tidak ada karena FBX tidak memiliki rig.
 
 H.264 dikodekan `openh264` yang dibangun dari sumber (BSD). Paten H.264 terpisah dari lisensi

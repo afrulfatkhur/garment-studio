@@ -7,6 +7,7 @@ pub mod cloth;
 pub mod fbx;
 pub mod garment;
 pub mod guide;
+pub mod inner;
 pub mod inspect;
 pub mod panels;
 pub mod pose;

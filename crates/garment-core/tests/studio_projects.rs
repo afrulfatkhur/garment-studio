@@ -1,14 +1,14 @@
 //! Siklus hidup project Studio 3D lewat API publik yang dipakai aplikasi.
 
 use garment_core::{
-    duplicate_file, load, rename_file,
+    duplicate_file, load, rename_file, save,
     studio::{
         Artwork, CameraState, FabricLayer, Material, PoseKind, PoseRef, Preview, SavedView,
-        StudioData,
+        Sticker, StickerKind, StudioData,
     },
     summary,
     templates::Category,
-    Autosaver, Recovery, Session,
+    Autosaver, Project, Recovery, Session,
 };
 use std::{fs, io::Write, path::Path, sync::Arc, time::Duration};
 use zip::{write::SimpleFileOptions, ZipWriter};
@@ -286,4 +286,46 @@ fn stitch_colors_stay_with_their_own_project() {
     // Tanpa warna jahitan, isi yang ditulis sama seperti versi sebelumnya.
     let json = serde_json::to_string(&other).unwrap();
     assert!(!json.contains("stitches"));
+}
+
+#[test]
+fn stickers_survive_save_and_reopen_byte_for_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stiker.gstudio");
+    let mut data = StudioData::new(
+        "7f0c4b0e-2b5b-4a57-9f3e-0d6d4f2a1c11",
+        1,
+        "Kaos",
+        Category::Jersey,
+        [1, 2, 3],
+    );
+    data.material.inner = Some([250, 250, 250]);
+    for (name, bytes, inside) in [
+        ("logo.png", vec![1, 2, 3], false),
+        ("size.png", vec![9; 40], true),
+    ] {
+        data.stickers.push(Sticker {
+            kind: StickerKind::Hologram,
+            image: Artwork::new(name, "png", 200, 100, bytes),
+            center: [0.25, 0.5],
+            width: 0.2,
+            angle: 15.0,
+            inside,
+            flip: false,
+        });
+    }
+    data.update_schema();
+    assert_eq!(data.schema, 3);
+    assert_eq!(data.stickers[0].height(), 0.1);
+    let mut project = Project::new("Stiker");
+    project.studio = Some(data.clone());
+    save(&path, &project).unwrap();
+    let found = load(&path).unwrap().studio.unwrap();
+    assert_eq!(found.stickers, data.stickers);
+    assert_eq!(found.stickers[1].image.bytes, data.stickers[1].image.bytes);
+    assert_eq!(found.material.inner, Some([250, 250, 250]));
+
+    // Posisi di luar layout ditolak, bukan disimpan.
+    project.studio.as_mut().unwrap().stickers[0].center = [1.5, 0.0];
+    assert!(save(&path, &project).is_err());
 }

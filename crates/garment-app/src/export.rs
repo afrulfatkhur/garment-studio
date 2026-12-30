@@ -5,7 +5,7 @@ use crate::{
     model::ModelView,
     studio::Studio,
     theme,
-    video::{Backdrop, Video},
+    video::Video,
     view3d::View3d,
     widgets,
 };
@@ -217,7 +217,7 @@ impl Export {
             note: Note::default(),
             note_texture: None,
             quality: 92,
-            video: Video::default(),
+            video: Video::new(data.join("Export")),
             saving: None,
             message: String::new(),
         }
@@ -387,6 +387,7 @@ impl Export {
         self.model.set_catalog(studio.catalog());
         self.model.set_material(job.data.material.clone());
         self.model.set_artwork(job.data.artwork.as_ref());
+        self.model.set_stickers(&job.data.stickers);
         let Some(&index) = job.views.front() else {
             self.jobs.pop_front();
             ctx.request_repaint();
@@ -508,7 +509,13 @@ impl Export {
         let fill = theme::of(ctx.style().visuals.dark_mode).canvas;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(fill).inner_margin(12))
-            .show(ctx, |ui| self.stage(ui));
+            .show(ctx, |ui| {
+                if self.video.previewing() {
+                    self.video.stage(ui, studio);
+                } else {
+                    self.stage(ui);
+                }
+            });
     }
 
     fn sources(&mut self, ui: &mut egui::Ui, open: &[(String, &StudioData)]) {
@@ -581,13 +588,7 @@ impl Export {
 
     fn settings(&mut self, ui: &mut egui::Ui, open: &[(String, &StudioData)]) {
         widgets::section(ui, "Video animasi (MP4)", true, |ui| {
-            let (picture, color) = (
-                self.background.as_ref().map(|p| p.image.clone()),
-                self.color,
-            );
-            self.video.ui(ui, open, move || {
-                picture.map_or(Backdrop::Color(color), Backdrop::Picture)
-            });
+            self.video.ui(ui, open);
         });
         widgets::section(ui, "Latar", true, |ui| {
             if widgets::button(ui, Icon::ImportImage, "Unggah latar…").clicked() {

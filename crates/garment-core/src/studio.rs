@@ -9,7 +9,13 @@ use std::sync::Arc;
 
 /// Skema 2 dipakai hanya bila project memilih pose, agar aplikasi lama menolak membukanya
 /// daripada diam-diam membuang pilihan pose saat menyimpan.
-pub const STUDIO_SCHEMA: u32 = 2;
+/// Skema 3 dipakai bila ada stiker, dengan alasan yang sama.
+pub const STUDIO_SCHEMA: u32 = 3;
+const POSE_SCHEMA: u32 = 2;
+pub const MAX_STICKERS: usize = 8;
+pub const MAX_STICKER_BYTES: usize = 20 << 20;
+/// Lebar stiker sebagai bagian dari sisi layout UV.
+pub const STICKER_WIDTH: std::ops::RangeInclusive<f32> = 0.005..=1.0;
 pub const MAX_ARTWORK: usize = 200 << 20;
 pub(crate) const MAX_PREVIEW: usize = 2 << 20;
 /// Sisi gambar terbesar yang diterima.
@@ -41,6 +47,82 @@ pub struct Material {
     /// Warna benang untuk kelompok jahitan tertentu. Kelompok yang tidak disebut mengikuti kain.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stitches: Vec<StitchColor>,
+    /// Warna sisi dalam pakaian; `None` putih.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inner: Option<[u8; 3]>,
+}
+
+/// Bahan stiker; menentukan tekstur dan kilapnya.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StickerKind {
+    #[default]
+    Dtf,
+    Polyflex,
+    Rubber3d,
+    Hologram,
+    Reflective,
+}
+
+impl StickerKind {
+    pub const ALL: [Self; 5] = [
+        Self::Dtf,
+        Self::Polyflex,
+        Self::Rubber3d,
+        Self::Hologram,
+        Self::Reflective,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dtf => "DTF",
+            Self::Polyflex => "Polyflex",
+            Self::Rubber3d => "3D rubber",
+            Self::Hologram => "Hologram",
+            Self::Reflective => "Reflektif",
+        }
+    }
+}
+
+/// Satu sablon di atas layout UV.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sticker {
+    pub kind: StickerKind,
+    /// Gambar asli, disimpan byte demi byte.
+    pub image: Artwork,
+    /// Titik tengah pada layout UV (0..1, v ke bawah).
+    pub center: [f32; 2],
+    pub width: f32,
+    /// Derajat, searah jarum jam.
+    #[serde(default)]
+    pub angle: f32,
+    /// Ditempel di sisi dalam pakaian, mis. label ukuran di tengkuk.
+    #[serde(default)]
+    pub inside: bool,
+    /// Dicerminkan mendatar.
+    #[serde(default)]
+    pub flip: bool,
+}
+
+impl Sticker {
+    /// Tinggi sebagai bagian dari sisi layout UV, mengikuti rasio gambar.
+    pub fn height(&self) -> f32 {
+        self.width * self.image.height as f32 / self.image.width.max(1) as f32
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.image.validate()?;
+        if self.image.bytes.len() > MAX_STICKER_BYTES {
+            bail!("Gambar stiker terlalu besar (maksimum 20 MB)");
+        }
+        let place = self.center.iter().all(|v| (0.0..=1.0).contains(v))
+            && STICKER_WIDTH.contains(&self.width)
+            && self.angle.is_finite();
+        if !place {
+            bail!("Posisi stiker di project tidak valid");
+        }
+        Ok(())
+    }
 }
 
 /// Satu kain dari library beserta pengaturannya.
@@ -163,6 +245,7 @@ impl Default for Material {
             fabric: None,
             panels: Vec::new(),
             stitches: Vec::new(),
+            inner: None,
         }
     }
 }
@@ -293,6 +376,8 @@ pub struct StudioData {
     /// `None` berarti pose bawaan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pose: Option<PoseRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stickers: Vec<Sticker>,
     #[serde(skip)]
     pub preview: Preview,
 }
@@ -317,13 +402,25 @@ impl StudioData {
             camera: None,
             artwork: None,
             pose: None,
+            stickers: Vec::new(),
             preview: Preview::default(),
         }
     }
 
     pub fn set_pose(&mut self, pose: Option<PoseRef>) {
-        self.schema = if pose.is_some() { STUDIO_SCHEMA } else { 1 };
         self.pose = pose;
+        self.update_schema();
+    }
+
+    /// Panggil setelah pose atau daftar stiker berubah.
+    pub fn update_schema(&mut self) {
+        self.schema = if !self.stickers.is_empty() {
+            STUDIO_SCHEMA
+        } else if self.pose.is_some() {
+            POSE_SCHEMA
+        } else {
+            1
+        };
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -332,6 +429,12 @@ impl StudioData {
             if pose.id.is_empty() || !pose.id.chars().all(safe) || pose.name.len() > 160 {
                 bail!("Pose di project tidak valid");
             }
+        }
+        if self.stickers.len() > MAX_STICKERS {
+            bail!("Stiker terlalu banyak (maksimum {MAX_STICKERS})");
+        }
+        for sticker in &self.stickers {
+            sticker.validate()?;
         }
         if self.schema > STUDIO_SCHEMA {
             bail!("Project dibuat dengan versi aplikasi yang lebih baru");

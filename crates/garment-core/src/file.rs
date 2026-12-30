@@ -24,6 +24,10 @@ const MAX_FILE: u64 = 64 * 1024 * 1024;
 const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
 const ARTWORK_ENTRY: &str = "assets/artwork";
 const PREVIEW_ENTRY: &str = "preview.png";
+
+fn sticker_entry(index: usize) -> String {
+    format!("assets/sticker-{index}")
+}
 const MAX_ENTRY: u64 = 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -201,6 +205,18 @@ fn read_studio(zip: &mut ZipArchive<Cursor<Vec<u8>>>) -> Result<StudioData> {
         artwork.bytes = Arc::new(bytes);
     }
     // Gambar kecil hanya pelengkap; kerusakannya tidak menggagalkan project.
+    anyhow::ensure!(
+        data.stickers.len() <= studio::MAX_STICKERS,
+        "Stiker di project terlalu banyak"
+    );
+    for (i, sticker) in data.stickers.iter_mut().enumerate() {
+        let name = sticker_entry(i);
+        let bytes = bytes_of(zip, &name, studio::MAX_STICKER_BYTES)?;
+        if studio::hash(&bytes) != sticker.image.sha256 {
+            anyhow::bail!("Gambar stiker di project rusak");
+        }
+        sticker.image.bytes = Arc::new(bytes);
+    }
     data.preview = Preview(Arc::new(
         bytes_of(zip, PREVIEW_ENTRY, studio::MAX_PREVIEW).unwrap_or_default(),
     ));
@@ -253,7 +269,7 @@ pub fn save(path: &Path, project: &Project) -> Result<String> {
         }
     }
     // Entri gambar sudah terkompresi; disimpan apa adanya agar autosave cepat.
-    let mut stored: Vec<(&str, &[u8])> = Vec::new();
+    let mut stored: Vec<(String, &[u8])> = Vec::new();
     if let Some(data) = &project.studio {
         if project.pattern.is_some() {
             bail!("Project tidak boleh berisi pola sekaligus Studio 3D");
@@ -265,12 +281,22 @@ pub fn save(path: &Path, project: &Project) -> Result<String> {
         }
         entries.push(("studio.json".to_string(), json));
         if let Some(artwork) = &data.artwork {
-            stored.push((ARTWORK_ENTRY, &artwork.bytes));
+            stored.push((ARTWORK_ENTRY.into(), &artwork.bytes));
         }
         let preview = &data.preview.0;
         if !preview.is_empty() && preview.len() <= studio::MAX_PREVIEW {
-            stored.push((PREVIEW_ENTRY, preview));
+            stored.push((PREVIEW_ENTRY.into(), preview));
         }
+    }
+    if let Some(data) = &project.studio {
+        for (i, sticker) in data.stickers.iter().enumerate() {
+            stored.push((sticker_entry(i), &sticker.image.bytes));
+        }
+    }
+    // Sisakan ruang untuk data lain, agar file yang ditulis selalu bisa dibuka lagi.
+    let size: usize = stored.iter().map(|(_, data)| data.len()).sum();
+    if size as u64 > MAX_PACKAGE - (8 << 20) {
+        bail!("Desain dan stiker terlalu besar (maksimum sekitar 248 MB)");
     }
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     let mut zip = ZipWriter::new(tmp.as_file_mut());
