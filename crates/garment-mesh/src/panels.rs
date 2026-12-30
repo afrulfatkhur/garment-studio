@@ -49,6 +49,11 @@ fn trim_name(material: &str, on_sleeve: bool) -> String {
     }
 }
 
+/// Kerah dan bisban tetap bermotif di sisi dalamnya; panel lain memakai warna sisi dalam.
+pub fn printed_inside(name: &str) -> bool {
+    name == "Kerah" || name == "Lis leher dalam"
+}
+
 /// Urutan tampil: badan dan lengan dulu, lalu bagian kecil.
 fn rank(name: &str) -> usize {
     [

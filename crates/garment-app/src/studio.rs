@@ -1376,7 +1376,7 @@ impl Studio {
                 if ui.color_edit_button_srgb(&mut color).changed() {
                     data.material.inner = (color != [255; 3]).then_some(color);
                 }
-                widgets::muted(ui, "Warna bagian dalam pakaian");
+                widgets::muted(ui, "Dalam badan dan lengan (kerah, bisban ikut desain)");
                 if data.material.inner.is_some() && ui.button("Putih").clicked() {
                     data.material.inner = None;
                 }

@@ -125,7 +125,8 @@ fn soft(p: vec2<f32>) -> f32 {
             thread = true;
         }
     }
-    if inside && !thread {
+    // Bit 17: kerah dan bisban, sisi dalamnya tetap mengikuti desain.
+    if inside && !thread && ((in.tag >> 17u) & 1u) == 0u {
         color = frame.inner.rgb;
     }
     var panel = vec4<f32>(-1.0, 1.0, 0.0, 0.0);
@@ -1173,10 +1174,16 @@ impl ModelView {
                     vertices.extend(v.to_le_bytes());
                 }
                 // Byte bawah: panel; byte berikutnya: kelompok jahitan.
-                // Bit 16: lapisan sisi dalam.
+                // Bit 16: lapisan sisi dalam. Bit 17: sisi dalamnya ikut desain.
+                let printed = loaded
+                    .panels
+                    .names
+                    .get(usize::from(loaded.panels.vertex[i]))
+                    .is_some_and(|n| panels::printed_inside(n));
                 let tag = u32::from(loaded.panels.vertex[i])
                     | u32::from(loaded.stitches.vertex[i]) << 8
-                    | u32::from(loaded.inner[i]) << 16;
+                    | u32::from(loaded.inner[i]) << 16
+                    | u32::from(printed) << 17;
                 vertices.extend(tag.to_le_bytes());
             }
             let indices: Vec<u8> = model.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
