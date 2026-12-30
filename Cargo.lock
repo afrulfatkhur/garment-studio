@@ -1147,6 +1147,7 @@ dependencies = [
 name = "garment-app"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "directories",
  "eframe",

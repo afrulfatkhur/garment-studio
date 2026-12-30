@@ -5,9 +5,9 @@ use eframe::{egui, egui_wgpu::RenderState, wgpu};
 use garment_core::studio::{Artwork, Material};
 use garment_mesh::{
     cache, fbx,
+    guide::{self, Guide},
     inspect::{self, Report},
 };
-use rfd::FileDialog;
 use std::{
     path::{Path, PathBuf},
     sync::{mpsc, Arc},
@@ -15,7 +15,8 @@ use std::{
 };
 
 const MAX_SIDE: u32 = 4096;
-const GUIDE_SIDE: u32 = 4096;
+/// Sisi terbesar tekstur yang dipakai untuk tampilan 2D.
+const PREVIEW_SIDE: u32 = 2048;
 const MAX_FILE_BYTES: u64 = 400 << 20;
 
 const SHADER: &str = "
@@ -87,6 +88,7 @@ struct Loaded {
     bounds: ([f32; 3], [f32; 3]),
     from_cache: bool,
     millis: u128,
+    guide: Guide,
 }
 
 /// Isi tekstur desain: gambar (lewat hash) dan warna dasar.
@@ -121,6 +123,7 @@ pub struct ModelView {
     mesh: Option<Mesh>,
     pipeline: Option<wgpu::RenderPipeline>,
     texture: Option<wgpu::BindGroup>,
+    preview: Option<egui::TextureHandle>,
     built: Option<TextureKey>,
     building: Option<mpsc::Receiver<Textured>>,
     message: Option<String>,
@@ -190,6 +193,7 @@ fn load(path: PathBuf, normal: Option<PathBuf>, cached: Option<PathBuf>) -> Resu
             hi[k] = hi[k].max(p[k]);
         }
     }
+    let guide = guide::guide(&model);
     let millis = start.elapsed().as_millis();
     log::info!(
         "Model dimuat: mesh {mesh_millis} ms ({}), total {millis} ms, {} titik, {} segitiga",
@@ -205,6 +209,7 @@ fn load(path: PathBuf, normal: Option<PathBuf>, cached: Option<PathBuf>) -> Resu
         bounds: (lo, hi),
         from_cache,
         millis,
+        guide,
     })
 }
 
@@ -307,7 +312,7 @@ pub fn compose(design: Option<&image::RgbaImage>, base: [u8; 3]) -> image::RgbaI
 }
 
 /// Gambar panduan: garis tepi pulau UV di atas putih, seukuran tekstur.
-pub fn guide(outline: &[[[f32; 2]; 2]], side: u32) -> image::RgbaImage {
+pub fn guide_image(outline: &[[[f32; 2]; 2]], side: u32) -> image::RgbaImage {
     let mut out = image::RgbaImage::from_pixel(side, side, image::Rgba([255; 4]));
     let ink = image::Rgba([20, 20, 20, 255]);
     let max = (side - 1) as f32;
@@ -361,6 +366,13 @@ impl ModelView {
         self.clear();
         self.loading = Some(receive);
         self.started = Some(Instant::now());
+    }
+
+    /// Dipakai ulang oleh project lain: pesan dihapus dan kamera dipaskan lagi.
+    pub fn reuse(&mut self) {
+        self.message = None;
+        self.refit = true;
+        self.revision += 1;
     }
 
     /// Lepaskan model dan tekstur; pipeline dipakai lagi.
@@ -427,19 +439,14 @@ impl ModelView {
         }
     }
 
-    pub fn save_guide(&mut self) {
-        let Some(loaded) = &self.loaded else { return };
-        let Some(path) = FileDialog::new()
-            .add_filter("PNG", &["png"])
-            .set_file_name("panduan-uv.png")
-            .save_file()
-        else {
-            return;
-        };
-        self.message = Some(match guide(&loaded.model.outline, GUIDE_SIDE).save(&path) {
-            Ok(()) => format!("Panduan UV disimpan: {}", path.display()),
-            Err(error) => format!("Panduan tidak bisa disimpan: {error}"),
-        });
+    /// Garis tepi layout UV.
+    pub fn guide(&self) -> Option<&Guide> {
+        Some(&self.loaded.as_ref()?.guide)
+    }
+
+    /// Tekstur desain untuk tampilan 2D.
+    pub fn preview(&self) -> Option<&egui::TextureHandle> {
+        self.preview.as_ref()
     }
 
     pub fn poll(&mut self) {
@@ -524,6 +531,15 @@ impl ModelView {
                         view3d::COLOR_FORMAT,
                     ));
                     log::info!("Unggah tekstur desain: {} ms", start.elapsed().as_millis());
+                    if let Some(level) = done
+                        .levels
+                        .iter()
+                        .find(|l| l.width() <= PREVIEW_SIDE && l.height() <= PREVIEW_SIDE)
+                    {
+                        let size = [level.width() as usize, level.height() as usize];
+                        let pixels = egui::ColorImage::from_rgba_unmultiplied(size, level.as_raw());
+                        self.preview = Some(ctx.load_texture("uv", pixels, Default::default()));
+                    }
                     self.decoded = done.decoded;
                     self.built = Some(done.key);
                     if done.error.is_some() {
@@ -698,7 +714,7 @@ mod tests {
 
     #[test]
     fn guide_draws_outline_in_image_coordinates() {
-        let out = guide(&[[[0.0, 0.25], [1.0, 0.25]]], 101);
+        let out = guide_image(&[[[0.0, 0.25], [1.0, 0.25]]], 101);
         assert_eq!(out.get_pixel(50, 25).0, [20, 20, 20, 255]);
         assert_eq!(out.get_pixel(50, 75).0, [255; 4]);
     }

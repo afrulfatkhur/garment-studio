@@ -64,8 +64,9 @@ Pemisahan yang sungguh aman membutuhkan server yang memegang Library dan autenti
 
 ## Pola dan UV
 
-UV **bukan** pola potong. Saat ini Library hanya menghasilkan *panduan desain UV* (PNG tanpa skala
-fisik). Data pola pendamping (Mode B) bisa dilampirkan admin dan disimpan apa adanya; aplikasi
+UV **bukan** pola potong. Library menghasilkan *panduan desain UV*: PDF vektor (garis tepi layout
+UV; ukuran halaman diperkirakan dari luas permukaan model 3D, 1000 mm bila tidak bisa diperkirakan)
+atau PNG 4096 px. Keduanya bukan pola produksi. Data pola pendamping (Mode B) bisa dilampirkan admin dan disimpan apa adanya; aplikasi
 belum membacanya, dan tidak membuat PDF produksi 1:1 darinya.
 
 ## Migrasi project lama

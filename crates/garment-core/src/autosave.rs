@@ -12,14 +12,30 @@ type Notify = Box<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct State {
-    /// Isi yang belum disimpan pengguna. `None` bila tidak ada perubahan.
+    /// Isi project aktif yang belum disimpan. `None` bila tidak ada perubahan.
     latest: Option<Snapshot>,
-    written: Option<Snapshot>,
+    /// Perubahan belum disimpan pada tab yang sedang tidak aktif.
+    parked: Vec<Snapshot>,
+    written: Vec<Snapshot>,
     due: Option<Instant>,
     error: Option<String>,
     /// Kapan recovery terakhir berhasil ditulis, selama masih ada perubahan.
     saved_at: Option<Instant>,
     stop: bool,
+}
+
+impl State {
+    fn unsaved(&self) -> impl Iterator<Item = &Snapshot> {
+        self.latest.iter().chain(&self.parked)
+    }
+
+    /// Yang belum ada salinan recovery-nya.
+    fn pending(&self) -> Vec<Snapshot> {
+        self.unsaved()
+            .filter(|s| !self.written.contains(s))
+            .cloned()
+            .collect()
+    }
 }
 
 struct Shared {
@@ -44,30 +60,50 @@ impl Shared {
 
     fn write(&self) {
         let _io = self.io();
-        let Some(snapshot) = self.lock().latest.clone() else {
+        let pending = self.lock().pending();
+        if pending.is_empty() {
             self.lock().due = None;
             return;
-        };
-        let (project, origin) = &snapshot;
-        let result = self.recovery.write(project, origin.as_ref());
-        let mut state = self.lock();
-        match result {
-            Ok(path) => {
-                log::info!("Autosave berhasil: {}", path.display());
-                state.due = (state.latest.as_ref() != Some(&snapshot))
-                    .then(|| Instant::now() + self.interval);
-                state.written = Some(snapshot);
-                state.saved_at = Some(Instant::now());
-                state.error = None;
-            }
-            Err(e) => {
-                log::error!("Autosave gagal (dicoba lagi): {e:#}");
-                state.due = Some(Instant::now() + self.interval);
-                state.error = Some(format!("Autosave gagal: {e:#}"));
+        }
+        let mut failed = None;
+        for snapshot in pending {
+            let (project, origin) = &snapshot;
+            match self.recovery.write(project, origin.as_ref()) {
+                Ok(path) => {
+                    log::info!("Autosave berhasil: {}", path.display());
+                    let mut state = self.lock();
+                    state.written.retain(|w| w.0.id != project.id);
+                    state.written.push(snapshot);
+                    state.saved_at = Some(Instant::now());
+                }
+                Err(e) => {
+                    log::error!("Autosave gagal (dicoba lagi): {e:#}");
+                    failed = Some(format!("Autosave gagal: {e:#}"));
+                }
             }
         }
+        let mut state = self.lock();
+        state.due = (failed.is_some() || !state.pending().is_empty())
+            .then(|| Instant::now() + self.interval);
+        state.error = failed;
         drop(state);
         (self.notify)();
+    }
+
+    /// Sesuaikan jadwal setelah daftar perubahan berubah.
+    fn plan(&self, state: &mut State) {
+        let ids: Vec<String> = state.unsaved().map(|s| s.0.id.clone()).collect();
+        state.written.retain(|w| ids.contains(&w.0.id));
+        if ids.is_empty() {
+            state.due = None;
+            state.error = None;
+            state.saved_at = None;
+        } else if state.pending().is_empty() {
+            state.due = None;
+        } else if state.due.is_none() {
+            state.due = Some(Instant::now() + self.interval);
+            self.wake.notify_all();
+        }
     }
 
     fn run(&self) {
@@ -154,20 +190,18 @@ impl Autosaver {
         self.schedule(session);
     }
 
+    /// Daftarkan tab yang tidak aktif; isinya tidak berubah sampai dibuka lagi.
+    pub fn park<'a>(&self, sessions: impl IntoIterator<Item = &'a Session>) {
+        let parked = sessions.into_iter().filter_map(Session::unsaved).collect();
+        let mut state = self.shared.lock();
+        state.parked = parked;
+        self.shared.plan(&mut state);
+    }
+
     fn schedule(&self, session: &Option<Session>) {
         let mut state = self.shared.lock();
         state.latest = session.as_ref().and_then(Session::unsaved);
-        if state.latest.is_none() {
-            state.written = None;
-            state.due = None;
-            state.error = None;
-            state.saved_at = None;
-        } else if state.latest == state.written {
-            state.due = None;
-        } else if state.due.is_none() {
-            state.due = Some(Instant::now() + self.shared.interval);
-            self.shared.wake.notify_all();
-        }
+        self.shared.plan(&mut state);
     }
 
     /// Detik sejak recovery terakhir ditulis; `None` bila belum ada untuk perubahan sekarang.

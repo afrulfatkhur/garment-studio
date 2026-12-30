@@ -148,3 +148,22 @@ fn killed_process_is_recoverable() {
     let restored = Session::restore(&me, &pending[0]).unwrap();
     assert_eq!(restored.project().name, "Sebelum crash");
 }
+
+#[test]
+fn parked_tabs_stay_recoverable_while_another_is_edited() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = saver(dir.path());
+    let first = edited("tab satu");
+    let mut active = edited("tab dua");
+    a.park(first.iter());
+    a.sync(&mut active);
+    wait_for(|| on_disk(dir.path()).len() == 2);
+
+    // Tab pertama diaktifkan lalu dibuang: hanya yang tersisa yang punya recovery.
+    let mut reopened = first;
+    a.park(active.iter());
+    a.sync(&mut reopened);
+    a.with(&mut reopened, |s, r| s.take().unwrap().discard(r))
+        .unwrap();
+    wait_for(|| on_disk(dir.path()) == ["tab dua"]);
+}

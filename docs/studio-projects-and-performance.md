@@ -42,12 +42,23 @@ nama, versi, dan ID-nya; isi project tidak diubah.
 ## Autosave dan recovery
 
 - Setiap 30 detik bila ada perubahan. Penulisan atomik di thread latar; UI tidak menunggu.
+- Semua tab yang belum disimpan punya salinan recovery, bukan hanya tab aktif.
 - Autosave menulis ke folder recovery, **tidak** ke file project. Menimpa file utama tetap
   keputusan pengguna (Simpan).
 - Setelah keluar tidak wajar, Beranda menawarkan Pulihkan, Abaikan, atau Hapus Recovery.
 - File project yang rusak: aplikasi menawarkan membuka `.bak`; file rusak tidak ditimpa.
 
 `--admin` tetap hanya pemisah alur, bukan sistem keamanan multi-pengguna.
+
+## Tab project dan Ekspor Gambar
+
+- Satu tab per project. Dua tab tidak boleh memakai ID project yang sama (recovery disimpan per ID).
+- Ekspor Gambar merender tiap tampak di luar layar (3072 px, latar tembus), lalu menyusunnya di
+  kanvas seukuran latar (maksimal sisi 6000 px; tanpa latar 2000×1900).
+- Ukuran pakaian mengikuti tinggi model dalam cm; atasan berjajar, celana di tengah bawah.
+- Latar terakhir disalin ke `<data>/Export/latar`. Susunan dan catatan tidak disimpan ke file
+  project; hilang saat aplikasi ditutup.
+- Hasil render tidak punya lipatan kain dan tekstur foto seperti mockup Photoshop.
 
 ## Audit performa
 

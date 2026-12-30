@@ -16,8 +16,13 @@ Pattern Designer: `cargo run -p garment-app -- --admin` (tutup dulu jendela yang
 1. Admin: `cargo run --release -p garment-app -- --admin`, lalu **Impor FBX** (FBX biner).
 2. Ikuti wizard sampai **Terbitkan**.
 3. Pengguna: `cargo run --release -p garment-app`, buka **Library Template**, **Project baru dari
-   template ini**, ekspor panduan UV, hias di CorelDRAW, **Impor desain**, lalu **Simpan**.
+   template ini**, ekspor panduan UV (PDF vektor atau PNG), hias di CorelDRAW, **Impor desain**,
+   lalu **Simpan**. Mode **2D**, **2D + 3D**, **3D** ada di toolbar.
 4. Project tersimpan ada di tab **Project Saya**. Lihat `docs/studio-projects-and-performance.md`.
+
+Setiap project terbuka punya tab sendiri. Tab **Ekspor Gambar** menyusun tampak depan, belakang,
+atau samping dari beberapa project di atas latar unggahan, dengan catatan opsional, lalu
+mengekspor JPEG atau PNG.
 
 `--admin` memisahkan alur, bukan pengamanan. Lihat `docs/fbx-library-architecture.md`.
 
@@ -51,4 +56,7 @@ muncul Pulihkan, Abaikan, Hapus Recovery. Abaikan hanya menyembunyikan sampai ap
 - [ ] Buat recovery, ubah file asli, Pulihkan: Simpan meminta lokasi.
 - [ ] Rusakkan `recent.db`: aplikasi terbuka dengan peringatan.
 - [ ] Build release menulis file log; tidak muncul jendela konsol.
+- [ ] Dua atau lebih tab project: pindah tab, tutup tab berubah, Keluar menanyakan tiap tab.
+- [ ] Buka panduan UV PDF di CorelDRAW: garis berupa kurva, ukuran halaman sesuai.
+- [ ] Ekspor Gambar: unggah latar, ambil depan dan belakang, catatan, Ekspor JPEG dan PNG.
 - [ ] Skala layar 100% dan 150%, dan folder dengan nama non-ASCII.

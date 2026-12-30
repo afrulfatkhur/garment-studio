@@ -38,8 +38,34 @@ pub const COLORS: [[u8; 3]; 32] = [
     [240, 225, 200],
 ];
 
-/// Baris tab ruang kerja di atas kanvas. Mengembalikan tab yang diklik.
-pub fn tabs<T: Copy>(ctx: &egui::Context, items: &[(T, String, bool)]) -> Option<T> {
+#[derive(Clone, Copy)]
+pub enum Tab<T> {
+    Screen(T),
+    Document(u64),
+    CloseDocument(u64),
+    NewDocument,
+}
+
+fn tab_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let p = theme::of(ui.visuals().dark_mode);
+    let button = egui::Button::new(label)
+        .fill(if active { p.surface } else { p.hover })
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(egui::CornerRadius {
+            nw: 3,
+            ne: 3,
+            sw: 0,
+            se: 0,
+        });
+    ui.add(button)
+}
+
+/// Baris tab di atas kanvas: ruang kerja, lalu satu tab per project terbuka.
+pub fn tabs<T: Copy>(
+    ctx: &egui::Context,
+    screens: &[(T, String, bool)],
+    documents: &[(u64, String, bool)],
+) -> Option<Tab<T>> {
     let mut chosen = None;
     let p = theme::of(ctx.style().visuals.dark_mode);
     egui::TopBottomPanel::top("tabs")
@@ -54,23 +80,33 @@ pub fn tabs<T: Copy>(ctx: &egui::Context, items: &[(T, String, bool)]) -> Option
                 }),
         )
         .show(ctx, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.horizontal(|ui| {
-                for (value, label, active) in items {
-                    let fill = if *active { p.surface } else { p.hover };
-                    let button = egui::Button::new(label.as_str())
-                        .fill(fill)
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(egui::CornerRadius {
-                            nw: 3,
-                            ne: 3,
-                            sw: 0,
-                            se: 0,
-                        });
-                    if ui.add(button).clicked() {
-                        chosen = Some(*value);
+            egui::ScrollArea::horizontal().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.horizontal(|ui| {
+                    for (value, label, active) in screens {
+                        if tab_button(ui, label, *active).clicked() {
+                            chosen = Some(Tab::Screen(*value));
+                        }
                     }
-                }
+                    ui.add_space(10.0);
+                    for (key, label, active) in documents {
+                        let tab = tab_button(ui, label, *active);
+                        if tab.clicked() {
+                            chosen = Some(Tab::Document(*key));
+                        }
+                        let close = tab_button(ui, "×", *active).on_hover_text("Tutup tab");
+                        if close.clicked() || tab.middle_clicked() {
+                            chosen = Some(Tab::CloseDocument(*key));
+                        }
+                        ui.add_space(4.0);
+                    }
+                    if tab_button(ui, "+", false)
+                        .on_hover_text("Project 3D baru")
+                        .clicked()
+                    {
+                        chosen = Some(Tab::NewDocument);
+                    }
+                });
             });
         });
     chosen

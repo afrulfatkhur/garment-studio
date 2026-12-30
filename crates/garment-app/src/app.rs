@@ -1,6 +1,7 @@
 //! Tampilan dan interaksi. Aturan penyimpanan ada di `garment_core::Session`.
 use crate::{
     admin::Admin,
+    export::Export,
     icons::Icon,
     projects,
     shell::{self, Command},
@@ -37,6 +38,7 @@ enum Next {
     Studio,
     Import,
     Projects,
+    Export,
     /// Tutup project aktif.
     Close,
     NewStudio(Box<StudioData>),
@@ -60,8 +62,17 @@ enum Ask {
     Backup(PathBuf, String),
 }
 
+/// Tab project yang tidak aktif, berikut riwayat urungkan tampilannya.
+struct Parked {
+    key: u64,
+    session: Session,
+    viewer: Viewer,
+}
+
 enum Action {
     Switch(Next),
+    Tab(u64),
+    CloseTab(u64),
     ImportPdf,
     Browse,
     Save,
@@ -73,7 +84,7 @@ enum Action {
     Forget(PathBuf),
     DuplicateFile(PathBuf),
     ImportDesign,
-    ExportGuide,
+    ExportGuide(bool),
     Undo(bool),
 }
 
@@ -86,6 +97,7 @@ enum Screen {
     Projects,
     Templates,
     Designer,
+    Export,
 }
 
 pub struct App {
@@ -93,6 +105,7 @@ pub struct App {
     rows: projects::Rows,
     library: Library,
     studio: Studio,
+    export: Export,
     /// Alat Geser aktif pada kanvas 3D.
     pan_3d: bool,
     screen: Screen,
@@ -106,7 +119,12 @@ pub struct App {
     /// Recovery yang diabaikan selama jendela ini terbuka. Filenya tidak disentuh.
     ignored: HashSet<PathBuf>,
     pending: Vec<Pending>,
+    /// Project pada tab aktif.
     session: Option<Session>,
+    parked: Vec<Parked>,
+    /// Urutan tab, termasuk yang aktif.
+    order: Vec<u64>,
+    active: u64,
     ask: Option<Ask>,
     message: String,
     quitting: bool,
@@ -172,6 +190,7 @@ impl App {
             rows: projects::Rows::default(),
             library,
             studio: Studio::new(data, if admin { Role::Admin } else { Role::User }),
+            export: Export::new(data),
             pan_3d: false,
             screen: Screen::Home,
             viewer: Viewer::default(),
@@ -182,6 +201,9 @@ impl App {
             autosave,
             ignored: HashSet::new(),
             session: None,
+            parked: Vec::new(),
+            order: Vec::new(),
+            active: 0,
             ask: None,
             message,
             quitting: false,
@@ -234,7 +256,7 @@ impl App {
             } else {
                 let mut session = Session::create();
                 session.rename(name);
-                self.session = Some(session);
+                self.open_tab(session);
                 self.new_project_open = false;
                 self.new_project_name.clear();
                 self.new_project_error = None;
@@ -331,9 +353,9 @@ impl App {
             .is_some_and(|s| s.project().studio.is_some())
     }
 
-    /// Project pola mengambil alih layar; project 3D hanya tampil di tab Studio.
+    /// Kanvas pola tampil hanya saat tab dokumennya dibuka.
     fn pattern_open(&self) -> bool {
-        self.session.is_some() && !self.studio_open()
+        self.screen == Screen::Studio && self.session.is_some() && !self.studio_open()
     }
 
     /// `save` yang juga mencatat kegagalan untuk indikator status.
@@ -353,96 +375,208 @@ impl App {
         })
     }
 
-    /// Tutup project aktif (sudah tersimpan atau dibuang), lalu lanjut.
+    /// Lanjut ke tujuan. Untuk `Close` dan `Quit`, tab aktif sudah disimpan atau boleh dibuang.
     fn go(&mut self, ctx: &egui::Context, next: Next) -> Result<()> {
-        self.discard()?;
-        self.save_failed = false;
         self.message.clear();
         self.preview = None;
-        self.viewer = Viewer::default();
-        self.studio.detach();
         if let Some(admin) = &mut self.admin {
             admin.discard();
         }
-        if matches!(next, Next::Import) {
-            self.studio.start_import();
-        }
-        self.screen = match next {
-            Next::Library => Screen::Library,
-            Next::Wizard | Next::Import => Screen::Wizard,
-            Next::Studio | Next::NewStudio(_) => Screen::Studio,
-            Next::Projects => Screen::Projects,
-            Next::Templates => Screen::Templates,
-            Next::Designer => Screen::Designer,
-            _ => Screen::Home,
-        };
         match next {
-            Next::Home
-            | Next::Library
-            | Next::Wizard
-            | Next::Studio
-            | Next::Import
-            | Next::Projects
-            | Next::Close
-            | Next::Templates
-            | Next::Designer => {}
+            Next::Home => self.screen = Screen::Home,
+            Next::Library => self.screen = Screen::Library,
+            Next::Wizard => self.screen = Screen::Wizard,
+            Next::Studio => {
+                let key = if self.order.contains(&self.active) {
+                    Some(self.active)
+                } else {
+                    self.order.last().copied()
+                };
+                if let Some(key) = key {
+                    self.activate(key);
+                }
+                self.screen = Screen::Studio;
+            }
+            Next::Projects => self.screen = Screen::Projects,
+            Next::Export => {
+                // Model studio dilepas agar render ekspor tidak memakai memori ganda.
+                self.studio.detach();
+                self.export.restore_background(ctx);
+                self.screen = Screen::Export;
+            }
+            Next::Import => {
+                self.studio.start_import();
+                self.screen = Screen::Wizard;
+            }
+            // Layar lama memakai kanvasnya sendiri, jadi tab aktif dilepas dulu.
+            Next::Templates => {
+                self.park();
+                self.screen = Screen::Templates;
+            }
+            Next::Designer => {
+                self.park();
+                self.screen = Screen::Designer;
+            }
+            Next::Close => self.close_active()?,
+            Next::Quit => {
+                // Tab yang ditanyakan sudah dijawab.
+                self.close_active()?;
+                if self.quit()? {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
             Next::NewStudio(data) => {
                 let name = data.template_name.clone();
-                self.session = Some(Session::studio(&name, *data));
+                self.open_tab(Session::studio(&name, *data));
             }
             Next::Backup(path) => {
-                self.session = Some(Session::open_backup(&path)?);
-                self.screen_for_session();
+                let session = Session::open_backup(&path)?;
+                self.add(session)?;
                 self.message = "Cadangan dibuka. Simpan ke file baru untuk mempertahankan.".into();
             }
             Next::New => {
                 self.new_project_open = true;
                 self.new_project_error = None;
             }
-            Next::FromTemplate(t) => self.session = Some(Session::from_template(*t)),
+            Next::FromTemplate(t) => self.open_tab(Session::from_template(*t)),
             Next::Open(path) => {
-                let s = Session::open(&path)?;
-                self.remember(&path, &s.project().name.clone());
-                self.session = Some(s);
-                self.screen_for_session();
+                if let Some(key) = self.tab_of(|s| s.path() == Some(path.as_path())) {
+                    self.activate(key);
+                    self.screen = Screen::Studio;
+                    return Ok(());
+                }
+                let session = Session::open(&path)?;
+                self.remember(&path, &session.project().name.clone());
+                self.add(session)?;
                 self.check_pattern();
-            }
-            Next::Quit => {
-                self.quitting = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
         Ok(())
     }
 
+    /// Tab baru untuk project dari disk. Dua tab tidak boleh berbagi ID, karena recovery
+    /// disimpan per ID.
+    fn add(&mut self, session: Session) -> Result<()> {
+        let id = session.project().id.clone();
+        if let Some(key) = self.tab_of(|s| s.project().id == id) {
+            self.activate(key);
+            self.screen = Screen::Studio;
+            anyhow::bail!(
+                "File ini salinan dari project yang sedang terbuka. Tutup tab itu dulu, \
+                 atau buat salinan lewat tombol Duplikat."
+            );
+        }
+        self.open_tab(session);
+        Ok(())
+    }
+
     fn screen_for_session(&mut self) {
-        if self.studio_open() {
+        if self.session.is_some() {
             self.screen = Screen::Studio;
         }
+    }
+
+    /// Pindahkan tab aktif ke belakang.
+    fn park(&mut self) {
+        if let Some(session) = self.session.take() {
+            self.parked.push(Parked {
+                key: self.active,
+                session,
+                viewer: std::mem::take(&mut self.viewer),
+            });
+        }
+        self.autosave.park(self.parked.iter().map(|p| &p.session));
+    }
+
+    fn activate(&mut self, key: u64) {
+        if self.session.is_some() && self.active == key {
+            return;
+        }
+        let Some(index) = self.parked.iter().position(|p| p.key == key) else {
+            return;
+        };
+        self.park();
+        let tab = self.parked.remove(index);
+        (self.session, self.viewer, self.active) = (Some(tab.session), tab.viewer, tab.key);
+        self.autosave.park(self.parked.iter().map(|p| &p.session));
+        self.autosave.sync(&mut self.session);
+        self.save_failed = false;
+    }
+
+    fn open_tab(&mut self, session: Session) {
+        self.park();
+        self.active = self.order.iter().max().map_or(1, |k| k + 1);
+        self.order.push(self.active);
+        self.session = Some(session);
+        self.viewer = Viewer::default();
+        self.screen = Screen::Studio;
+        self.save_failed = false;
+    }
+
+    /// Hapus tab aktif yang sesinya sudah ditutup, lalu aktifkan tetangganya.
+    fn drop_tab(&mut self) {
+        let Some(index) = self.order.iter().position(|&k| k == self.active) else {
+            return;
+        };
+        self.order.remove(index);
+        self.viewer = Viewer::default();
+        self.studio.detach();
+        let next = self.order.get(index.saturating_sub(1)).copied();
+        match next {
+            Some(key) => self.activate(key),
+            None => self.screen = Screen::Home,
+        }
+    }
+
+    fn close_active(&mut self) -> Result<()> {
+        if self.session.is_some() {
+            self.discard()?;
+            self.drop_tab();
+        }
+        Ok(())
+    }
+
+    /// Key tab pertama yang belum disimpan.
+    fn dirty_tab(&self) -> Option<u64> {
+        if self.session.as_ref().is_some_and(Session::is_dirty) {
+            return Some(self.active);
+        }
+        self.parked
+            .iter()
+            .find(|p| p.session.is_dirty())
+            .map(|p| p.key)
+    }
+
+    /// Keluar; `false` bila masih ada tab yang harus ditanyakan dulu.
+    fn quit(&mut self) -> Result<bool> {
+        if let Some(key) = self.dirty_tab() {
+            self.activate(key);
+            self.screen = Screen::Studio;
+            self.ask = Some(Ask::Close(Next::Quit));
+            return Ok(false);
+        }
+        while self.session.is_some() {
+            self.close_active()?;
+        }
+        Ok(true)
+    }
+
+    /// Tab yang sudah memuat file ini.
+    fn tab_of(&self, matches: impl Fn(&Session) -> bool) -> Option<u64> {
+        if self.session.as_ref().is_some_and(&matches) {
+            return Some(self.active);
+        }
+        self.parked
+            .iter()
+            .find(|p| matches(&p.session))
+            .map(|p| p.key)
     }
 
     fn act(&mut self, ctx: &egui::Context, action: Action) -> Result<()> {
         match action {
             Action::Switch(next) => {
-                // Berpindah tab tidak menutup project 3D.
-                if self.studio_open() {
-                    let screen = match next {
-                        Next::Home => Some(Screen::Home),
-                        Next::Library => Some(Screen::Library),
-                        Next::Projects => Some(Screen::Projects),
-                        Next::Studio => Some(Screen::Studio),
-                        Next::Wizard | Next::Import => Some(Screen::Wizard),
-                        _ => None,
-                    };
-                    if let Some(screen) = screen {
-                        if matches!(next, Next::Import) {
-                            self.studio.start_import();
-                        }
-                        self.screen = screen;
-                        return Ok(());
-                    }
-                }
-                // Validasi dulu agar file rusak tidak menutup project aktif.
+                // Validasi dulu agar file rusak langsung ditawari cadangannya.
                 if let Next::Open(path) = &next {
                     if let Err(e) = load(path) {
                         if load(&path.with_extension("gstudio.bak")).is_err() {
@@ -454,10 +588,32 @@ impl App {
                 }
                 if self.admin.as_ref().is_some_and(Admin::is_dirty) {
                     self.ask = Some(Ask::LeaveDesigner(next));
-                } else if self.session.as_ref().is_some_and(Session::is_dirty) {
+                } else if matches!(next, Next::Close)
+                    && self.session.as_ref().is_some_and(Session::is_dirty)
+                {
                     self.ask = Some(Ask::Close(next));
+                } else if matches!(next, Next::Quit) {
+                    if self.quit()? {
+                        self.quitting = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 } else {
                     self.go(ctx, next)?;
+                }
+            }
+            Action::Tab(key) => {
+                if self.admin.as_ref().is_some_and(Admin::is_dirty) {
+                    self.ask = Some(Ask::LeaveDesigner(Next::Studio));
+                    return Ok(());
+                }
+                self.preview = None;
+                self.activate(key);
+                self.screen = Screen::Studio;
+            }
+            Action::CloseTab(key) => {
+                self.act(ctx, Action::Tab(key))?;
+                if self.ask.is_none() {
+                    self.act(ctx, Action::Switch(Next::Close))?;
                 }
             }
             Action::ImportPdf => {
@@ -493,11 +649,19 @@ impl App {
             }
             Action::Ask(ask) => self.ask = Some(ask),
             Action::Restore(p) => {
+                let id = p.project.as_ref().map(|p| p.id.clone()).unwrap_or_default();
+                anyhow::ensure!(
+                    self.tab_of(|s| s.project().id == id).is_none(),
+                    "Project ini sudah terbuka. Tutup tabnya dulu untuk memulihkan."
+                );
+                self.park();
+                self.active = self.order.iter().max().map_or(1, |k| k + 1);
                 self.autosave
                     .with(&mut self.session, |s, r| -> Result<()> {
                         *s = Some(Session::restore(r, &p)?);
                         Ok(())
                     })?;
+                self.order.push(self.active);
                 self.studio.detach();
                 self.refresh_pending();
                 self.message = if p.from_backup {
@@ -533,7 +697,7 @@ impl App {
                     self.studio.pick_design(data);
                 }
             }
-            Action::ExportGuide => self.studio.save_guide(),
+            Action::ExportGuide(pdf) => self.studio.export_guide(pdf),
             Action::Undo(back) => {
                 if let Some(pattern) = self
                     .session
@@ -610,6 +774,7 @@ impl App {
                 Screen::Projects => "Project Saya".into(),
                 Screen::Templates => "Pattern Library".into(),
                 Screen::Designer => "Pattern Designer".into(),
+                Screen::Export => "Ekspor Gambar".into(),
             },
         }
     }
@@ -680,7 +845,24 @@ impl App {
                             entry(ui, designer, "Impor PDF pola…", Action::ImportPdf);
                         }
                         entry(ui, studio, "Impor desain…", Action::ImportDesign);
-                        entry(ui, studio, "Ekspor panduan UV…", Action::ExportGuide);
+                        entry(
+                            ui,
+                            studio,
+                            "Ekspor panduan UV (PDF)…",
+                            Action::ExportGuide(true),
+                        );
+                        entry(
+                            ui,
+                            studio,
+                            "Ekspor panduan UV (PNG)…",
+                            Action::ExportGuide(false),
+                        );
+                        entry(
+                            ui,
+                            true,
+                            "Ekspor gambar (JPEG/PNG)…",
+                            Action::Switch(Next::Export),
+                        );
                         ui.separator();
                         entry(ui, true, "Keluar", Action::Switch(Next::Quit));
                     });
@@ -759,40 +941,45 @@ impl App {
     }
 
     fn tabs(&self, ctx: &egui::Context) -> Option<Action> {
-        #[derive(Clone, Copy)]
-        enum To {
-            Screen(Screen),
-            Project,
-        }
-        let free = !self.pattern_open();
-        let at = |screen| free && self.screen == screen;
-        let tab = |screen, label: &str| (To::Screen(screen), label.to_owned(), at(screen));
-        let mut items = vec![
+        let tab = |screen, label: &str| (screen, label.to_owned(), self.screen == screen);
+        let mut screens = vec![
             tab(Screen::Home, "Beranda"),
             tab(Screen::Library, "Library Template"),
             tab(Screen::Projects, "Project Saya"),
         ];
         if self.studio.wizard_open() {
-            items.push(tab(Screen::Wizard, "Impor FBX"));
+            screens.push(tab(Screen::Wizard, "Impor FBX"));
         }
-        let studio = match &self.session {
-            Some(s) if self.studio_open() => {
-                let mark = if s.is_dirty() { " *" } else { "" };
-                format!("Studio 3D: {}{mark}", s.project().name)
-            }
-            _ => "Studio 3D".into(),
-        };
-        items.push((To::Screen(Screen::Studio), studio, at(Screen::Studio)));
-        items.push(tab(Screen::Templates, "Pattern Library"));
+        screens.push(tab(Screen::Templates, "Pattern Library"));
+        screens.push(tab(Screen::Export, "Ekspor Gambar"));
         if self.admin.is_some() {
-            items.push(tab(Screen::Designer, "Pattern Designer"));
+            screens.push(tab(Screen::Designer, "Pattern Designer"));
         }
-        if !free {
-            items.push((To::Project, self.page_title(), true));
-        }
-        match shell::tabs(ctx, &items)? {
-            To::Project => None,
-            To::Screen(screen) => Some(Action::Switch(match screen {
+        let documents: Vec<_> = self
+            .order
+            .iter()
+            .filter_map(|&key| {
+                let active = self.session.is_some() && key == self.active;
+                let session = match &self.session {
+                    Some(s) if active => s,
+                    _ => &self.parked.iter().find(|p| p.key == key)?.session,
+                };
+                let name = session.project().name.trim();
+                let name = if name.is_empty() {
+                    "(tanpa nama)"
+                } else {
+                    name
+                };
+                let mark = if session.is_dirty() { "*" } else { "" };
+                let shown = active && self.screen == Screen::Studio;
+                Some((key, format!("{name}{mark}"), shown))
+            })
+            .collect();
+        Some(match shell::tabs(ctx, &screens, &documents)? {
+            shell::Tab::Document(key) => Action::Tab(key),
+            shell::Tab::CloseDocument(key) => Action::CloseTab(key),
+            shell::Tab::NewDocument => Action::Switch(Next::Library),
+            shell::Tab::Screen(screen) => Action::Switch(match screen {
                 Screen::Home => Next::Home,
                 Screen::Library => Next::Library,
                 Screen::Wizard => Next::Wizard,
@@ -800,8 +987,9 @@ impl App {
                 Screen::Projects => Next::Projects,
                 Screen::Templates => Next::Templates,
                 Screen::Designer => Next::Designer,
-            })),
-        }
+                Screen::Export => Next::Export,
+            }),
+        })
     }
 
     /// Toolbar properti untuk layar selain Pattern Designer.
@@ -817,6 +1005,7 @@ impl App {
             if let Some(pattern) = self
                 .session
                 .as_ref()
+                .filter(|_| self.pattern_open())
                 .and_then(|s| s.project().pattern.as_ref())
             {
                 ui.separator();
@@ -857,7 +1046,7 @@ impl App {
         if studio {
             tools.push(vec![
                 item(Icon::ImportImage, "Impor desain", Pick::Design),
-                item(Icon::Save, "Ekspor panduan UV", Pick::Guide),
+                item(Icon::Save, "Ekspor panduan UV (PDF)", Pick::Guide),
             ]);
         }
         let picked = toolbar::rail(ctx, &tools)?;
@@ -868,7 +1057,7 @@ impl App {
                 None
             }
             Pick::Design => Some(Action::ImportDesign),
-            Pick::Guide => Some(Action::ExportGuide),
+            Pick::Guide => Some(Action::ExportGuide(true)),
         }
     }
 
@@ -977,12 +1166,12 @@ impl App {
 
     /// Pola yang sedang tampil di kanvas viewer.
     fn shown_pattern(&self) -> Option<&Template> {
-        match &self.session {
-            Some(s) => s.project().pattern.as_ref(),
-            None => self
-                .preview
+        if self.pattern_open() {
+            self.session.as_ref()?.project().pattern.as_ref()
+        } else {
+            self.preview
                 .as_ref()
-                .filter(|_| self.screen == Screen::Templates),
+                .filter(|_| self.screen == Screen::Templates)
         }
     }
 
@@ -991,6 +1180,18 @@ impl App {
         // Kotak alat, palet, lalu dok harus dibuat sebelum panel tengah.
         if let Some(at) = self.three_d() {
             return self.central_3d(ctx, at);
+        }
+        if self.screen == Screen::Export {
+            let mut open: Vec<(u64, &Session)> =
+                self.parked.iter().map(|p| (p.key, &p.session)).collect();
+            open.extend(self.session.as_ref().map(|s| (self.active, s)));
+            open.sort_by_key(|(key, _)| self.order.iter().position(|k| k == key));
+            let projects: Vec<_> = open
+                .iter()
+                .filter_map(|(_, s)| Some((s.project().name.clone(), s.project().studio.as_ref()?)))
+                .collect();
+            self.export.show(ctx, &self.studio, &projects);
+            return None;
         }
         let mut go = None;
         let pattern_open = self.pattern_open();
@@ -1395,7 +1596,12 @@ impl App {
                 &["Buang", "Batal"],
             ),
             Ask::Close(_) => (
-                "Simpan perubahan sebelum menutup?".into(),
+                format!(
+                    "Simpan perubahan “{}” sebelum menutup?",
+                    self.session
+                        .as_ref()
+                        .map_or("", |s| s.project().name.as_str())
+                ),
                 &["Simpan", "Jangan Simpan", "Batal"],
             ),
             Ask::Delete => (
@@ -1495,7 +1701,9 @@ impl App {
                     *s = None;
                     anyhow::Ok(Some(path))
                 })?;
-                self.studio.detach();
+                if deleted.is_some() {
+                    self.drop_tab();
+                }
                 if let Some(path) = deleted {
                     self.recent.remove(&path)?;
                     self.message = "Dipindahkan ke Recycle Bin".into();
@@ -1517,12 +1725,12 @@ impl eframe::App for App {
             if self.admin.as_ref().is_some_and(Admin::is_dirty) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.ask = Some(Ask::LeaveDesigner(Next::Quit));
-            } else if self.session.as_ref().is_some_and(Session::is_dirty) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.ask = Some(Ask::Close(Next::Quit));
             } else {
-                let r = self.discard();
-                self.report(r);
+                match self.quit() {
+                    Ok(true) => {}
+                    Ok(false) => ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose),
+                    Err(e) => self.report(Err(e)),
+                }
             }
         }
         let menu = self.menu(ctx);

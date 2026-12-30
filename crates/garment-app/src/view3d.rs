@@ -249,6 +249,9 @@ pub struct View3d {
     last_view: Option<SavedView>,
     /// Kamera tersimpan yang menunggu model selesai dimuat.
     restore: Option<CameraState>,
+    /// Zoom (0 = paskan) dan geser tampilan 2D.
+    flat_zoom: f32,
+    flat_pan: egui::Vec2,
     /// Rakitan dalam pose lengan terpilih, untuk revisi tertentu.
     posed: Option<(u64, f32, Garment)>,
     service: Option<GarmentService>,
@@ -269,6 +272,37 @@ impl Drop for View3d {
             }
         }
     }
+}
+
+/// Tepi hasil MSAA di atas latar tembus tersimpan sudah dikali alfa (dalam ruang linear).
+fn unpremultiply(image: &mut image::RgbaImage) {
+    for pixel in image.pixels_mut() {
+        let a = pixel.0[3];
+        if a == 0 || a == 255 {
+            continue;
+        }
+        let k = 255.0 / f32::from(a);
+        for channel in &mut pixel.0[..3] {
+            let linear = egui::ecolor::linear_f32_from_gamma_u8(*channel);
+            *channel = egui::ecolor::gamma_u8_from_linear_f32((linear * k).min(1.0));
+        }
+    }
+}
+
+/// Potong ke kotak yang berisi piksel tidak tembus.
+fn crop(image: &image::RgbaImage) -> Option<image::RgbaImage> {
+    let mut lo = [u32::MAX; 2];
+    let mut hi = [0; 2];
+    for (x, y, p) in image.enumerate_pixels() {
+        if p.0[3] > 8 {
+            lo = [lo[0].min(x), lo[1].min(y)];
+            hi = [hi[0].max(x), hi[1].max(y)];
+        }
+    }
+    (lo[0] <= hi[0]).then(|| {
+        image::imageops::crop_imm(image, lo[0], lo[1], hi[0] - lo[0] + 1, hi[1] - lo[1] + 1)
+            .to_image()
+    })
 }
 
 fn saved_view(view: View) -> Option<SavedView> {
@@ -570,6 +604,52 @@ impl Gpu {
         }
     }
 
+    /// Salin hasil render terakhir dari GPU.
+    fn read(&self) -> Option<image::RgbaImage> {
+        let target = self.target.as_ref()?;
+        let [w, h] = target.size;
+        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buffer = self.state.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("snapshot"),
+            size: u64::from(row) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .state
+            .device
+            .create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.resolve_texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            target.resolve_texture.size(),
+        );
+        self.state.queue.submit([encoder.finish()]);
+        let (send, receive) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = send.send(result.is_ok());
+            });
+        self.state.device.poll(wgpu::Maintain::Wait);
+        if !receive.recv().unwrap_or(false) {
+            return None;
+        }
+        let data = buffer.slice(..).get_mapped_range();
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for line in data.chunks(row as usize) {
+            pixels.extend_from_slice(&line[..(w * 4) as usize]);
+        }
+        image::RgbaImage::from_raw(w, h, pixels)
+    }
+
     fn resize(&mut self, size: [u32; 2]) {
         if self.target.as_ref().is_some_and(|t| t.size == size) {
             return;
@@ -632,6 +712,8 @@ impl Gpu {
         thickness: f32,
         model: Option<&ModelView>,
     ) {
+        // Latar tembus dipakai untuk ekspor gambar.
+        let alpha = f64::from(background.a()) / 255.0;
         let Some(target) = &self.target else { return };
         let aspect = target.size[0] as f32 / target.size[1] as f32;
         let eye = camera.eye();
@@ -673,7 +755,7 @@ impl Gpu {
                             r: clear[0],
                             g: clear[1],
                             b: clear[2],
-                            a: 1.0,
+                            a: alpha,
                         }),
                         store: wgpu::StoreOp::Discard,
                     },
@@ -875,51 +957,18 @@ impl View3d {
         self.touched = true;
     }
 
+    /// Apakah gambar di layar berasal dari isi model revisi ini.
+    pub fn shows(&self, revision: u64) -> bool {
+        self.drawn.starts_with(&format!("model{revision}Camera"))
+    }
+
     /// Gambar kecil (PNG) dari tampilan 3D terakhir, tanpa merender ulang.
     pub fn snapshot(&self, width: u32) -> Option<Vec<u8>> {
-        let gpu = self.gpu.as_ref()?;
-        let target = gpu.target.as_ref()?;
         if self.drawn.is_empty() {
             return None;
         }
-        let [w, h] = target.size;
-        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = gpu.state.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("snapshot"),
-            size: u64::from(row) * u64::from(h),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = gpu.state.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            target.resolve_texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row),
-                    rows_per_image: None,
-                },
-            },
-            target.resolve_texture.size(),
-        );
-        gpu.state.queue.submit([encoder.finish()]);
-        let (send, receive) = std::sync::mpsc::channel();
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |result| {
-                let _ = send.send(result.is_ok());
-            });
-        gpu.state.device.poll(wgpu::Maintain::Wait);
-        if !receive.recv().unwrap_or(false) {
-            return None;
-        }
-        let data = buffer.slice(..).get_mapped_range();
-        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-        for line in data.chunks(row as usize) {
-            pixels.extend_from_slice(&line[..(w * 4) as usize]);
-        }
-        let image = image::RgbaImage::from_raw(w, h, pixels)?;
+        let image = self.gpu.as_ref()?.read()?;
+        let (w, h) = image.dimensions();
         let height = (u64::from(h) * u64::from(width) / u64::from(w.max(1))).max(1) as u32;
         let small = image::imageops::thumbnail(&image, width, height);
         let mut png = std::io::Cursor::new(Vec::new());
@@ -927,7 +976,141 @@ impl View3d {
         Some(png.into_inner())
     }
 
-    /// Kanvas untuk model jadi.
+    /// Render satu tampak dengan latar tembus, dipotong pas pada pakaiannya.
+    /// `None` selama model atau teksturnya belum siap.
+    pub fn render_image(
+        &mut self,
+        ctx: &egui::Context,
+        model: &mut ModelView,
+        view: View,
+        side: u32,
+    ) -> Option<Result<image::RgbaImage, String>> {
+        if self.gpu.is_none() {
+            let state: Option<RenderState> = ctx.data(|d| d.get_temp(egui::Id::new("gpu")));
+            let Some(state) = state else {
+                return Some(Err("GPU tidak tersedia".into()));
+            };
+            self.gpu = Some(Gpu::new(state));
+        }
+        let gpu = self.gpu.as_mut()?;
+        let ready = model.prepare(
+            ctx,
+            &gpu.state,
+            &gpu.frame_layout,
+            &gpu.texture_layout,
+            &gpu.sampler,
+        );
+        if !ready || !model.settled() {
+            if !model.loading() && model.empty() {
+                return Some(Err(model
+                    .message()
+                    .unwrap_or("Model tidak bisa dimuat")
+                    .to_owned()));
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return None;
+        }
+        let side = side.clamp(
+            256,
+            gpu.state.device.limits().max_texture_dimension_2d.min(4096),
+        );
+        let mut camera = Camera::default();
+        camera.view(view);
+        if let Some((lo, hi)) = model.bounds() {
+            camera.fit(lo, hi, 1.0);
+        }
+        gpu.resize([side, side]);
+        gpu.render(&camera, Color32::TRANSPARENT, 0.0, Some(model));
+        // Tampilan layar harus digambar ulang setelah target dipakai untuk ekspor.
+        self.drawn.clear();
+        let Some(mut image) = gpu.read() else {
+            return Some(Err("Hasil render tidak bisa dibaca dari GPU".into()));
+        };
+        unpremultiply(&mut image);
+        Some(crop(&image).ok_or_else(|| "Hasil render kosong".into()))
+    }
+
+    /// Tampilan 2D: tekstur desain menurut layout UV, dengan garis tepi polanya.
+    pub fn flat(&mut self, ui: &mut egui::Ui, model: &mut ModelView) {
+        if !self.ready(ui) {
+            return;
+        }
+        let available = ui.available_size().max(egui::vec2(32.0, 32.0));
+        let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
+        let muted = Color32::from_rgb(120, 124, 132);
+        if let Some(gpu) = &mut self.gpu {
+            model.prepare(
+                ui.ctx(),
+                &gpu.state,
+                &gpu.frame_layout,
+                &gpu.texture_layout,
+                &gpu.sampler,
+            );
+        }
+        if response.double_clicked() {
+            (self.flat_zoom, self.flat_pan) = (0.0, egui::Vec2::ZERO);
+        }
+        let zoom = if self.flat_zoom > 0.0 {
+            self.flat_zoom
+        } else {
+            1.0
+        };
+        self.flat_pan += response.drag_delta();
+        let mut zoom_now = zoom;
+        if let Some(pointer) = response.hover_pos() {
+            let factor = ui.input(|i| i.zoom_delta() * (i.smooth_scroll_delta.y * 0.0015).exp());
+            if factor != 1.0 {
+                zoom_now = (zoom * factor).clamp(0.3, 20.0);
+                // Titik di bawah kursor tetap di tempatnya.
+                let from = pointer - rect.center() - self.flat_pan;
+                self.flat_pan -= from * (zoom_now / zoom - 1.0);
+                self.flat_zoom = zoom_now;
+            }
+        }
+        let side = rect.width().min(rect.height()) * 0.94 * zoom_now;
+        let square =
+            egui::Rect::from_center_size(rect.center() + self.flat_pan, egui::vec2(side, side));
+        let painter = ui.painter_at(rect);
+        let full = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        if let Some(texture) = model.preview() {
+            painter.image(texture.id(), square, full, Color32::WHITE);
+        }
+        if let Some(guide) = model.guide() {
+            let at = |p: &[f32; 2]| square.min + egui::vec2(p[0], p[1]) * side;
+            for path in &guide.paths {
+                let points: Vec<_> = path.iter().map(at).collect();
+                painter.add(egui::Shape::line(
+                    points.clone(),
+                    egui::Stroke::new(2.5_f32, Color32::from_white_alpha(170)),
+                ));
+                painter.add(egui::Shape::line(
+                    points,
+                    egui::Stroke::new(1.0_f32, Color32::from_rgb(30, 30, 30)),
+                ));
+            }
+        }
+        if model.empty() {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Belum ada model yang dibuka",
+                egui::FontId::proportional(13.0),
+                muted,
+            );
+        }
+        let mut notes = model.notes();
+        notes.push("Seret: geser · gulir: perbesar · klik dua kali: paskan".into());
+        for (i, text) in notes.iter().enumerate() {
+            painter.text(
+                rect.left_bottom() + egui::vec2(10.0, -10.0 - 16.0 * (notes.len() - 1 - i) as f32),
+                egui::Align2::LEFT_BOTTOM,
+                text,
+                egui::FontId::proportional(12.0),
+                muted,
+            );
+        }
+    }
+
     pub fn studio(&mut self, ui: &mut egui::Ui, model: &mut ModelView) {
         if !self.ready(ui) {
             return;

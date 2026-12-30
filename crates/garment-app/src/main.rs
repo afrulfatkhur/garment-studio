@@ -3,8 +3,10 @@
 mod admin;
 mod app;
 mod canvas;
+mod compose;
 mod design;
 mod draw;
+mod export;
 mod icons;
 mod logging;
 mod model;
@@ -17,6 +19,7 @@ mod texture;
 mod theme;
 mod toolbar;
 mod transform;
+mod uvexport;
 mod view3d;
 mod viewer;
 mod widgets;

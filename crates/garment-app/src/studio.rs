@@ -2,8 +2,8 @@
 use crate::{
     icons::Icon,
     model::{self, ModelView},
-    theme,
-    view3d::View3d,
+    theme, uvexport,
+    view3d::{self, View3d},
     viewer, widgets,
 };
 use eframe::egui::{self, Color32, RichText};
@@ -185,6 +185,8 @@ pub struct Studio {
     cache: PathBuf,
     view: View3d,
     model: ModelView,
+    /// Tampilan Studio: 2D (UV), keduanya, atau 3D.
+    mode: view3d::Mode,
     message: Option<String>,
 }
 
@@ -208,6 +210,7 @@ impl Studio {
             cache: data.join("Cache").join("mesh"),
             view: View3d::default(),
             model: ModelView::default(),
+            mode: view3d::Mode::Model,
             message: None,
         }
     }
@@ -385,10 +388,19 @@ impl Studio {
                     None
                 }
             });
+        // Tab lain dengan template yang sama memakai model yang sudah ada di memori.
+        let loaded =
+            self.attached.as_ref().is_some_and(|a| {
+                a.missing.is_none() && a.template.0 == id && a.template.1 == version
+            }) && !(self.model.empty() && !self.model.loading());
         let missing = match found {
             Ok((model, normal)) => {
-                let cached = self.cache_file(id, version);
-                self.model.load(ctx, model, normal, Some(cached));
+                if loaded {
+                    self.model.reuse();
+                } else {
+                    let cached = self.cache_file(id, version);
+                    self.model.load(ctx, model, normal, Some(cached));
+                }
                 self.view.open_camera(data.camera);
                 None
             }
@@ -421,7 +433,9 @@ impl Studio {
         let ready = self
             .attached
             .as_ref()
-            .is_some_and(|a| a.project == project && a.missing.is_none());
+            .is_some_and(|a| a.project == project && a.missing.is_none())
+            && self.mode != view3d::Mode::Pattern
+            && self.view.shows(self.model.revision);
         (ready && self.model.settled())
             .then(|| self.view.snapshot(320))
             .flatten()
@@ -754,6 +768,14 @@ impl Studio {
 
     /// Toolbar properti: sudut pandang dan zoom.
     pub fn property_bar(&mut self, ui: &mut egui::Ui, at: Go) {
+        if at == Go::Studio {
+            view3d::mode_switch(ui, &mut self.mode);
+            ui.separator();
+            if self.mode == view3d::Mode::Pattern {
+                ui.label("Layout UV model");
+                return;
+            }
+        }
         let view = match (at, &mut self.wizard) {
             (Go::Wizard, Some(wizard)) => &mut wizard.view,
             _ => &mut self.view,
@@ -818,8 +840,55 @@ impl Studio {
         }
     }
 
-    pub fn save_guide(&mut self) {
-        self.model.save_guide();
+    /// Ekspor garis UV sebagai PDF vektor atau PNG.
+    pub fn export_guide(&mut self, pdf: bool) {
+        let Some(guide) = self.model.guide() else {
+            return;
+        };
+        let (kind, extension) = if pdf { ("PDF", "pdf") } else { ("PNG", "png") };
+        let Some(path) = FileDialog::new()
+            .add_filter(kind, &[extension])
+            .set_file_name(format!("panduan-uv.{extension}"))
+            .save_file()
+        else {
+            return;
+        };
+        let result = if pdf {
+            uvexport::save_pdf(guide, &path)
+        } else {
+            uvexport::save_png(guide, &path)
+        };
+        self.message = Some(match result {
+            Ok(()) if pdf => {
+                let side = uvexport::page_mm(guide) / 10.0;
+                format!(
+                    "PDF vektor {side:.0} × {side:.0} cm disimpan: {}",
+                    path.display()
+                )
+            }
+            Ok(()) => format!("Panduan UV disimpan: {}", path.display()),
+            Err(e) => format!("Panduan tidak bisa disimpan: {e:#}"),
+        });
+    }
+
+    /// File model, peta normal, dan cache mesh untuk versi template sebuah project.
+    pub fn source(&self, data: &StudioData) -> anyhow::Result<(PathBuf, Option<PathBuf>, PathBuf)> {
+        let Ok(store) = &self.store else {
+            anyhow::bail!("Library tidak tersedia");
+        };
+        let (id, version) = (data.template_id.as_str(), data.template_version);
+        let model = store
+            .asset(id, version, Asset::Model)
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Template “{}” versi {version} tidak ada di Library",
+                    data.template_name
+                )
+            })?;
+        let normal = store.asset(id, version, Asset::Normal)?;
+        Ok((model, normal, self.cache_file(id, version)))
     }
 
     /// Dok kanan Studio 3D. `name` adalah nama project yang sedang disunting.
@@ -880,14 +949,19 @@ impl Studio {
         let ready = self.model.model().is_some();
         widgets::section(ui, "Desain", true, |ui| {
             ui.add_enabled_ui(ready, |ui| {
-                if widgets::button(ui, Icon::Save, "1 · Ekspor panduan UV (PNG)").clicked() {
-                    self.model.save_guide();
-                }
+                ui.horizontal(|ui| {
+                    if widgets::button(ui, Icon::Save, "1 · Panduan UV (PDF)").clicked() {
+                        self.export_guide(true);
+                    }
+                    if ui.button("PNG").clicked() {
+                        self.export_guide(false);
+                    }
+                });
             });
             widgets::muted(
                 ui,
-                "Buka PNG di CorelDRAW, taruh motif dan logo mengikuti garisnya, lalu ekspor \
-                 seukuran panduan.",
+                "Buka PDF di CorelDRAW, taruh motif dan logo mengikuti garisnya, sembunyikan \
+                 garisnya, lalu ekspor seukuran halaman penuh (PNG atau JPG).",
             );
             if widgets::primary(ui, Icon::ImportImage, "2 · Impor desain", true).clicked() {
                 self.pick_design(data);
@@ -909,7 +983,7 @@ impl Studio {
             }
             widgets::muted(
                 ui,
-                "Panduan UV bukan pola potong skala 1:1. PDF produksi belum tersedia.",
+                "Ukuran halaman PDF adalah perkiraan dari model 3D, bukan pola potong produksi.",
             );
         });
         widgets::section(ui, "Warna dasar kain", true, |ui| {
@@ -933,7 +1007,19 @@ impl Studio {
     }
 
     pub fn canvas(&mut self, ui: &mut egui::Ui, data: Option<&mut StudioData>) {
-        self.view.studio(ui, &mut self.model);
+        match self.mode {
+            view3d::Mode::Pattern => self.view.flat(ui, &mut self.model),
+            view3d::Mode::Model => self.view.studio(ui, &mut self.model),
+            view3d::Mode::Split => {
+                egui::SidePanel::left("uv_split")
+                    .resizable(true)
+                    .default_width(ui.available_width() * 0.5)
+                    .width_range(220.0..=(ui.available_width() - 220.0).max(221.0))
+                    .frame(egui::Frame::new())
+                    .show_inside(ui, |ui| self.view.flat(ui, &mut self.model));
+                self.view.studio(ui, &mut self.model);
+            }
+        }
         let Some(data) = data else { return };
         // Tanpa model tidak ada kamera yang perlu dicatat.
         if self.model.empty() && !self.model.loading() {

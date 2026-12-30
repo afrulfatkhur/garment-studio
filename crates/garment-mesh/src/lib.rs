@@ -6,6 +6,7 @@ pub mod camera;
 pub mod cloth;
 pub mod fbx;
 pub mod garment;
+pub mod guide;
 pub mod inspect;
 pub mod pose;
 pub mod service;
