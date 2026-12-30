@@ -52,6 +52,9 @@ pub struct Material {
     pub inner: Option<[u8; 3]>,
 }
 
+const BOTH_SLEEVES: &str = "Lengan";
+const SLEEVES: [&str; 2] = ["Lengan kiri", "Lengan kanan"];
+
 /// Bahan stiker; menentukan tekstur dan kilapnya.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -192,11 +195,38 @@ impl Material {
     }
 
     pub fn panel(&self, panel: &str) -> Option<&PanelFabric> {
-        self.panels.iter().find(|p| p.panel == panel)
+        let find = |name: &str| self.panels.iter().find(|p| p.panel == name);
+        // Project lama menyimpan satu entri "Lengan" untuk kedua lengan.
+        find(panel).or_else(|| {
+            SLEEVES
+                .contains(&panel)
+                .then(|| find(BOTH_SLEEVES))
+                .flatten()
+        })
+    }
+
+    /// Ubah entri lama "Lengan" menjadi dua entri sebelum salah satu lengan diubah.
+    fn split_sleeves(&mut self, panel: &str) {
+        if !SLEEVES.contains(&panel) {
+            return;
+        }
+        let Some(at) = self.panels.iter().position(|p| p.panel == BOTH_SLEEVES) else {
+            return;
+        };
+        let both = self.panels.remove(at);
+        for side in SLEEVES {
+            if !self.panels.iter().any(|p| p.panel == side) {
+                self.panels.push(PanelFabric {
+                    panel: side.to_owned(),
+                    layer: both.layer.clone(),
+                });
+            }
+        }
     }
 
     /// `None`: ikut kain semua panel. `Some(None)`: tanpa kain.
     pub fn set_panel(&mut self, panel: &str, layer: Option<Option<FabricLayer>>) {
+        self.split_sleeves(panel);
         self.panels.retain(|p| p.panel != panel);
         if let Some(layer) = layer {
             self.panels.push(PanelFabric {
@@ -208,6 +238,10 @@ impl Material {
 
     /// Ganti pengaturan kain panel tanpa mengubah urutan daftar.
     pub fn set_panel_layer(&mut self, panel: &str, layer: FabricLayer) {
+        if self.panel(panel).and_then(|p| p.layer.as_ref()) == Some(&layer) {
+            return;
+        }
+        self.split_sleeves(panel);
         if let Some(own) = self.panels.iter_mut().find(|p| p.panel == panel) {
             own.layer = Some(layer);
         }

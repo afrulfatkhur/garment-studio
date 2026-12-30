@@ -59,14 +59,15 @@ fn rank(name: &str) -> usize {
     [
         "Depan",
         "Belakang",
-        "Lengan",
+        "Lengan kiri",
+        "Lengan kanan",
         "Kerah",
         "Manset lengan",
         "Lis leher dalam",
     ]
     .iter()
     .position(|&n| n == name)
-    .unwrap_or(6)
+    .unwrap_or(7)
 }
 
 pub fn panels(model: &Model, stitches: &Stitches) -> Panels {
@@ -91,7 +92,9 @@ pub fn panels(model: &Model, stitches: &Stitches) -> Panels {
                 .filter(|_| material(i) != main);
             Some(match other {
                 Some(name) => trim_name(name, sleeve),
-                None if sleeve => "Lengan".into(),
+                // Model menghadap +Z, jadi +X adalah sisi kiri pemakai.
+                None if sleeve && model.positions[i][0] >= 0.0 => "Lengan kiri".into(),
+                None if sleeve => "Lengan kanan".into(),
                 None if regions[i] == region::BACK => "Belakang".into(),
                 None => "Depan".into(),
             })
@@ -147,6 +150,7 @@ mod tests {
         add(1, [0.0, 0.0, 80.0], 5);
         add(1, [0.0, 0.0, -80.0], 5);
         add(1, [250.0, 100.0, 0.0], 5);
+        add(1, [-250.0, 100.0, 0.0], 5);
         add(0, [0.0, 340.0, 20.0], 1);
         add(0, [-250.0, 60.0, 0.0], 1);
         add(2, [0.0, 330.0, -20.0], 1);
@@ -163,13 +167,15 @@ mod tests {
             [
                 "Depan",
                 "Belakang",
-                "Lengan",
+                "Lengan kiri",
+                "Lengan kanan",
                 "Kerah",
                 "Manset lengan",
                 "Lis leher dalam"
             ]
         );
         assert_eq!(found.vertex[last], NONE);
+        assert_eq!(found.vertex[30], 2);
         assert_eq!(found.vertex[45], 3);
     }
 

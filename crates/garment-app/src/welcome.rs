@@ -1,6 +1,6 @@
 //! Kerangka Welcome Screen: header, navigasi kiri, dan tombol utama.
 use crate::{icons, icons::Icon, theme};
-use eframe::egui::{self, vec2, Color32, Rect, RichText, Sense, Stroke, StrokeKind};
+use eframe::egui::{self, vec2, Color32, Rect, RichText, Sense};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Item {
@@ -103,33 +103,30 @@ pub fn nav(ctx: &egui::Context, current: Item) -> Option<Item> {
     chosen
 }
 
-/// Tombol besar bergambar ikon di area utama.
-pub fn big_button(ui: &mut egui::Ui, icon: Icon, label: &str, primary: bool) -> egui::Response {
+/// Perintah utama Welcome Screen: baris ringkas, bukan kartu besar.
+pub fn start_link(ui: &mut egui::Ui, icon: Icon, label: &str, hint: &str) -> bool {
     let p = theme::palette(ui);
-    let (rect, response) = ui.allocate_exact_size(vec2(172.0, 112.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(260.0, 44.0), Sense::click());
     let hovered = response.hovered() || response.has_focus();
-    let (mut fill, text) = if primary {
-        (p.primary, p.on_primary)
-    } else {
-        (p.toolbar, p.text)
-    };
-    if hovered && !primary {
-        fill = p.hover;
-    }
-    ui.painter().rect_filled(rect, 3, fill);
     if hovered {
-        let ring = Stroke::new(2.0_f32, p.accent);
-        ui.painter().rect_stroke(rect, 3, ring, StrokeKind::Outside);
+        ui.painter().rect_filled(rect, 2, p.hover);
     }
-    let icon_rect = Rect::from_center_size(rect.center() - vec2(0.0, 14.0), vec2(40.0, 40.0));
-    icons::paint(ui.painter(), icon_rect, icon, text);
+    let icon_rect = Rect::from_center_size(rect.left_center() + vec2(20.0, 0.0), vec2(24.0, 24.0));
+    icons::paint(ui.painter(), icon_rect, icon, p.accent);
     ui.painter().text(
-        rect.center() + vec2(0.0, 32.0),
-        egui::Align2::CENTER_CENTER,
+        rect.left_center() + vec2(44.0, -8.0),
+        egui::Align2::LEFT_CENTER,
         label,
         egui::FontId::new(14.0, theme::semibold()),
-        text,
+        p.text,
+    );
+    ui.painter().text(
+        rect.left_center() + vec2(44.0, 10.0),
+        egui::Align2::LEFT_CENTER,
+        hint,
+        egui::FontId::proportional(11.5),
+        p.muted,
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    response
+    response.clicked()
 }

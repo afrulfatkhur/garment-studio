@@ -17,8 +17,8 @@ use crate::{
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, RichText};
 use garment_core::{
-    duplicate_file, file_name_for, load, rename_file, studio::Preview, studio::StudioData,
-    templates::Role, AdminLock, Autosaver, Pending, Recent, Recovery, Session,
+    duplicate_file, file_name_for, history::History, load, rename_file, studio::Preview,
+    studio::StudioData, templates::Role, AdminLock, Autosaver, Pending, Recent, Recovery, Session,
 };
 use garment_mesh::camera::View;
 use garment_pattern::{Library, Template};
@@ -134,6 +134,8 @@ pub struct App {
     /// Urutan tab, termasuk yang aktif.
     order: Vec<u64>,
     active: u64,
+    /// Riwayat urungkan per project 3D yang terbuka (kunci: id project).
+    history: std::collections::HashMap<String, History>,
     ask: Option<Ask>,
     message: String,
     quitting: bool,
@@ -216,6 +218,7 @@ impl App {
             parked: Vec::new(),
             order: Vec::new(),
             active: 0,
+            history: Default::default(),
             ask: None,
             message,
             quitting: false,
@@ -543,8 +546,10 @@ impl App {
     }
 
     fn close_active(&mut self) -> Result<()> {
-        if self.session.is_some() {
+        if let Some(s) = &self.session {
+            let id = s.project().id.clone();
             self.discard()?;
+            self.history.remove(&id);
             self.drop_tab();
         }
         Ok(())
@@ -711,6 +716,17 @@ impl App {
                 }
             }
             Action::ExportGuide(pdf) => self.studio.export_guide(pdf),
+            Action::Undo(back) if self.screen == Screen::Studio && self.studio_open() => {
+                let Some(project) = self.session.as_mut().map(Session::project_mut) else {
+                    return Ok(());
+                };
+                if let Some(data) = &mut project.studio {
+                    let history = self.history.entry(project.id.clone()).or_default();
+                    if history.step(data, back) {
+                        self.message = if back { "Diurungkan" } else { "Diulangi" }.into();
+                    }
+                }
+            }
             Action::Undo(back) => {
                 if let Some(pattern) = self
                     .session
@@ -855,16 +871,62 @@ impl App {
         self.gate = None;
     }
 
+    /// (bisa urungkan, bisa ulangi) untuk kanvas yang sedang tampil.
+    fn can_undo(&self) -> (bool, bool) {
+        if self.pattern_open() {
+            return self.viewer.can_undo();
+        }
+        self.session
+            .as_ref()
+            .filter(|_| self.screen == Screen::Studio)
+            .and_then(|s| self.history.get(&s.project().id))
+            .map_or((false, false), |h| (h.can_undo(), h.can_redo()))
+    }
+
+    /// Catat perubahan project 3D setelah satu tindakan selesai: tidak di tengah seretan
+    /// atau saat teks sedang diketik.
+    fn record_history(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.pointer.any_down()) || ctx.wants_keyboard_input() {
+            return;
+        }
+        let Some(project) = self.session.as_ref().map(Session::project) else {
+            return;
+        };
+        if let Some(data) = &project.studio {
+            self.history
+                .entry(project.id.clone())
+                .or_default()
+                .observe(data);
+        }
+    }
+
+    /// Ctrl+Z, Ctrl+Y, dan Ctrl+Shift+Z pada project 3D (Pattern Designer punya sendiri).
+    fn undo_shortcut(&self, ctx: &egui::Context) -> Option<Action> {
+        if ctx.wants_keyboard_input() || self.screen != Screen::Studio || !self.studio_open() {
+            return None;
+        }
+        // Pengubah dibaca dari kejadian tombolnya, jadi ketukan cepat tetap terbaca.
+        // Shift diperiksa dulu karena `consume_key` mengabaikan shift tambahan.
+        ctx.input_mut(|i| {
+            use egui::{Key, Modifiers};
+            if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                || i.consume_key(Modifiers::COMMAND, Key::Y)
+            {
+                Some(Action::Undo(false))
+            } else if i.consume_key(Modifiers::COMMAND, Key::Z) {
+                Some(Action::Undo(true))
+            } else {
+                None
+            }
+        })
+    }
+
     fn menu(&mut self, ctx: &egui::Context) -> Option<Action> {
         let mut action = None;
         let open = self.session.is_some();
         let admin = self.admin.is_some();
         let studio = self.three_d() == Some(Go::Studio) && self.studio.can_fill(Go::Studio);
-        let (undo, redo) = if self.pattern_open() {
-            self.viewer.can_undo()
-        } else {
-            (false, false)
-        };
+        let (undo, redo) = self.can_undo();
         let (can_delete, _) = self.delete_tip();
         let designer = self.session.is_none() && self.screen == Screen::Designer && admin;
         let busy = self.admin_busy();
@@ -920,8 +982,8 @@ impl App {
                         entry(ui, true, "Keluar", Action::Switch(Next::Quit));
                     });
                     ui.menu_button("Edit", |ui| {
-                        entry(ui, undo, "Urungkan warna/artwork", Action::Undo(true));
-                        entry(ui, redo, "Ulangi warna/artwork", Action::Undo(false));
+                        entry(ui, undo, "Urungkan (Ctrl+Z)", Action::Undo(true));
+                        entry(ui, redo, "Ulangi (Ctrl+Y)", Action::Undo(false));
                     });
                     ui.menu_button("Template", |ui| {
                         entry(ui, true, "Library Template", Action::Switch(Next::Library));
@@ -1558,54 +1620,75 @@ impl App {
 
     fn dashboard(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let mut action = None;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            if welcome::big_button(ui, Icon::New, "Project Baru", true).clicked() {
+        widgets::title(ui, "Mulai");
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if welcome::start_link(ui, Icon::New, "Project Baru", "Pilih template jersey") {
                 action = Some(Action::Switch(Next::Library));
             }
-            if welcome::big_button(ui, Icon::Open, "Open Project", false).clicked() {
+            if welcome::start_link(ui, Icon::Open, "Open Project…", "Buka file .gstudio") {
                 action = Some(Action::Browse);
             }
-            if welcome::big_button(ui, Icon::Library, "Library Template", false).clicked() {
+            if welcome::start_link(
+                ui,
+                Icon::Library,
+                "Library Template",
+                "Lihat semua template",
+            ) {
                 action = Some(Action::Switch(Next::Library));
             }
         });
-        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(8.0);
         if !self.pending.is_empty() {
             widgets::title(ui, "Pemulihan");
             widgets::muted(ui, "Pekerjaan yang belum disimpan dari sesi sebelumnya.");
-            for pending in &self.pending {
-                widgets::card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let name = pending
-                            .project
-                            .as_ref()
-                            .map_or("Recovery tidak terbaca", |p| {
-                                if p.name.trim().is_empty() {
-                                    "(tanpa nama)"
-                                } else {
-                                    &p.name
-                                }
-                            });
-                        let color = theme::palette(ui).muted;
-                        widgets::glyph(ui, Icon::History, 16.0, color);
-                        ui.label(name);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if widgets::danger(ui, Icon::Trash, "Hapus Recovery").clicked() {
-                                action = Some(Action::Ask(Ask::Discard(Box::new(pending.clone()))));
-                            }
-                            if ui.button("Abaikan").clicked() {
-                                action = Some(Action::Ignore(pending.clone()));
-                            }
-                            if pending.project.is_some()
-                                && widgets::primary(ui, Icon::History, "Pulihkan", true).clicked()
-                            {
-                                action = Some(Action::Restore(pending.clone()));
-                            }
+            // Dibatasi tingginya agar project terbaru tetap terlihat.
+            let list = egui::ScrollArea::vertical()
+                .id_salt("recovery")
+                .max_height(150.0);
+            list.show(ui, |ui| {
+                for pending in &self.pending {
+                    widgets::card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let name =
+                                pending
+                                    .project
+                                    .as_ref()
+                                    .map_or("Recovery tidak terbaca", |p| {
+                                        if p.name.trim().is_empty() {
+                                            "(tanpa nama)"
+                                        } else {
+                                            &p.name
+                                        }
+                                    });
+                            let color = theme::palette(ui).muted;
+                            widgets::glyph(ui, Icon::History, 16.0, color);
+                            ui.label(name);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if widgets::danger(ui, Icon::Trash, "Hapus Recovery").clicked()
+                                    {
+                                        action = Some(Action::Ask(Ask::Discard(Box::new(
+                                            pending.clone(),
+                                        ))));
+                                    }
+                                    if ui.button("Abaikan").clicked() {
+                                        action = Some(Action::Ignore(pending.clone()));
+                                    }
+                                    if pending.project.is_some()
+                                        && widgets::primary(ui, Icon::History, "Pulihkan", true)
+                                            .clicked()
+                                    {
+                                        action = Some(Action::Restore(pending.clone()));
+                                    }
+                                },
+                            );
                         });
                     });
-                });
-            }
+                }
+            });
             ui.add_space(10.0);
         }
         ui.horizontal(|ui| {
@@ -1830,6 +1913,7 @@ impl eframe::App for App {
         } else {
             open_shortcut
                 .then_some(Action::Browse)
+                .or_else(|| self.undo_shortcut(ctx))
                 .or(menu)
                 .or(standard)
         };
@@ -1853,6 +1937,7 @@ impl eframe::App for App {
             let r = self.act(ctx, a);
             self.report(r);
         }
+        self.record_history(ctx);
         let r = self.modal(ctx);
         self.report(r);
         self.studio.modals(ctx);

@@ -12,7 +12,7 @@ use garment_mesh::{
     guide::{self, Guide},
     inner,
     inspect::{self, Report},
-    panels, stitch,
+    occlusion, panels, stitch,
 };
 use std::{
     collections::HashMap,
@@ -93,10 +93,13 @@ struct Out {
     @location(1) uv: vec2<f32>,
     @location(2) world: vec3<f32>,
     @location(3) @interpolate(flat) tag: u32,
+    // 1 terbuka penuh, 0 tertutup (bayangan celah).
+    @location(4) open: f32,
 }
 @vertex fn vs(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>,
               @location(2) uv: vec2<f32>, @location(3) tag: u32) -> Out {
-    return Out(frame.view * vec4<f32>(position, 1.0), normal, uv, position, tag);
+    let open = 1.0 - f32(tag >> 24u) / 255.0;
+    return Out(frame.view * vec4<f32>(position, 1.0), normal, uv, position, tag, open);
 }
 fn noise(p: vec2<f32>) -> f32 {
     return fract(sin(dot(floor(p), vec2<f32>(12.9898, 78.233))) * 43758.5453);
@@ -261,7 +264,8 @@ fn soft(p: vec2<f32>) -> f32 {
     let sky = mix(0.30, 0.52, n.y * 0.5 + 0.5);
     let key = max(dot(n, key_dir), 0.0);
     let fill = max(dot(n, fill_dir), 0.0);
-    let shade = sky + 0.46 * key + 0.16 * fill * fill;
+    // Lipatan dan celah menerima lebih sedikit cahaya.
+    let shade = (sky + 0.46 * key + 0.16 * fill * fill) * mix(0.55, 1.0, in.open);
     let half = normalize(key_dir + view);
     // Kekasaran 0.5 sama dengan tampilan bawaan.
     let sharp = pow(8.0, 0.5 - roughness);
@@ -281,6 +285,10 @@ struct Loaded {
     stitches: stitch::Stitches,
     /// Titik di lapisan sisi dalam.
     inner: Vec<bool>,
+    /// Keterbukaan tiap titik; lihat `garment_mesh::occlusion`.
+    occlusion: Vec<u8>,
+    /// Hanya ada bila FBX dibaca langsung, bukan dari cache.
+    facts: Option<fbx::Facts>,
     has_normal: bool,
     /// Peta normal dibuat dari gambar abu-abu.
     converted: bool,
@@ -432,11 +440,13 @@ fn load(path: PathBuf, maps: Maps, cached: Option<PathBuf>, fit: Fit) -> Result<
     let stamp = cache::Stamp::of(&path).map_err(|e| e.to_string())?;
     let hit = cached.as_deref().and_then(|c| cache::load(c, stamp));
     let from_cache = hit.is_some();
+    let mut facts = None;
     let (mut model, report) = match hit {
         Some(found) => found,
         None => {
             let data = std::fs::read(&path).map_err(|e| e.to_string())?;
             let model = fbx::parse(&data)?;
+            facts = fbx::facts(&data).ok();
             drop(data);
             let report = inspect::inspect(&model);
             if let Some(c) = &cached {
@@ -469,6 +479,12 @@ fn load(path: PathBuf, maps: Maps, cached: Option<PathBuf>, fit: Fit) -> Result<
     let stitches = stitch::detect(&model);
     let panels = panels::panels(&model, &stitches);
     let inner = inner::inner(&model, &stitches);
+    let shadow_start = std::time::Instant::now();
+    let occlusion = occlusion::occlusion(&model);
+    log::info!(
+        "Bayangan celah dihitung: {} ms",
+        shadow_start.elapsed().as_millis()
+    );
     let mut lo = [f32::MAX; 3];
     let mut hi = [f32::MIN; 3];
     for p in &model.positions {
@@ -492,6 +508,8 @@ fn load(path: PathBuf, maps: Maps, cached: Option<PathBuf>, fit: Fit) -> Result<
         panels,
         stitches,
         inner,
+        occlusion,
+        facts,
         has_normal,
         converted,
         bounds: (lo, hi),
@@ -862,6 +880,13 @@ impl ModelView {
         Some(&self.loaded.as_ref()?.report)
     }
 
+    /// Laporan validasi model yang sedang dimuat.
+    pub fn checklist(&self) -> Vec<inspect::Check> {
+        self.loaded.as_ref().map_or_else(Vec::new, |l| {
+            inspect::checklist(&l.model, &l.report, l.facts.as_ref())
+        })
+    }
+
     pub fn model(&self) -> Option<&fbx::Model> {
         Some(&self.loaded.as_ref()?.model)
     }
@@ -1183,7 +1208,8 @@ impl ModelView {
                 let tag = u32::from(loaded.panels.vertex[i])
                     | u32::from(loaded.stitches.vertex[i]) << 8
                     | u32::from(loaded.inner[i]) << 16
-                    | u32::from(printed) << 17;
+                    | u32::from(printed) << 17
+                    | u32::from(255 - loaded.occlusion[i]) << 24;
                 vertices.extend(tag.to_le_bytes());
             }
             let indices: Vec<u8> = model.indices.iter().flat_map(|i| i.to_le_bytes()).collect();

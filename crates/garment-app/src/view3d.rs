@@ -982,25 +982,6 @@ impl View3d {
         self.touched = true;
     }
 
-    /// Apakah gambar di layar berasal dari isi model revisi ini.
-    pub fn shows(&self, revision: u64) -> bool {
-        self.drawn.starts_with(&format!("model{revision}Camera"))
-    }
-
-    /// Gambar kecil (PNG) dari tampilan 3D terakhir, tanpa merender ulang.
-    pub fn snapshot(&self, width: u32) -> Option<Vec<u8>> {
-        if self.drawn.is_empty() {
-            return None;
-        }
-        let image = self.gpu.as_ref()?.read()?;
-        let (w, h) = image.dimensions();
-        let height = (u64::from(h) * u64::from(width) / u64::from(w.max(1))).max(1) as u32;
-        let small = image::imageops::thumbnail(&image, width, height);
-        let mut png = std::io::Cursor::new(Vec::new());
-        small.write_to(&mut png, image::ImageFormat::Png).ok()?;
-        Some(png.into_inner())
-    }
-
     /// Render satu tampak dengan latar tembus, dipotong pas pada pakaiannya.
     /// `None` selama model atau teksturnya belum siap.
     pub fn render_image(

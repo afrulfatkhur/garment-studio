@@ -22,6 +22,12 @@ use std::{
 };
 
 const RENDER_SIDE: u32 = 3072;
+/// Ukuran hasil bila tanpa latar gambar. Perbandingannya sama, jadi susunan tidak bergeser.
+const SIZES: [(&str, [u32; 2]); 3] = [
+    ("Standar", compose::DEFAULT_CANVAS),
+    ("Besar", [3000, 2850]),
+    ("Sangat besar", [4000, 3800]),
+];
 /// Sisi latar terpanjang; lebih besar dari ini diperkecil.
 const CANVAS_LIMIT: u32 = 6000;
 const PREVIEW_LIMIT: u32 = 2048;
@@ -72,6 +78,8 @@ pub struct Export {
     background: Option<Picture>,
     color: [u8; 3],
     transparent_png: bool,
+    /// Indeks `SIZES`.
+    size: usize,
     shadow: bool,
     note: Note,
     /// Gambar catatan terakhir, dibuat ulang hanya bila isinya berubah.
@@ -213,6 +221,7 @@ impl Export {
             background: None,
             color: [232, 234, 238],
             transparent_png: false,
+            size: 0,
             shadow: true,
             note: Note::default(),
             note_texture: None,
@@ -273,9 +282,7 @@ impl Export {
     fn canvas(&self) -> [u32; 2] {
         self.background
             .as_ref()
-            .map_or(compose::DEFAULT_CANVAS, |b| {
-                [b.image.width(), b.image.height()]
-            })
+            .map_or(SIZES[self.size].1, |b| [b.image.width(), b.image.height()])
     }
 
     fn push(&mut self, ctx: &egui::Context, layer: Layer) {
@@ -606,7 +613,14 @@ impl Export {
                     ui.color_edit_button_srgb(&mut self.color);
                     ui.label("Warna polos");
                 });
-                widgets::muted(ui, format!("Ukuran hasil {w}×{h}"));
+                egui::ComboBox::from_label("Resolusi")
+                    .selected_text(format!("{} · {w}×{h}", SIZES[self.size].0))
+                    .show_ui(ui, |ui| {
+                        for (i, (name, [w, h])) in SIZES.iter().enumerate() {
+                            let label = format!("{name} · {w}×{h}");
+                            ui.selectable_value(&mut self.size, i, label);
+                        }
+                    });
             }
             ui.checkbox(&mut self.shadow, "Bayangan lembut");
         });

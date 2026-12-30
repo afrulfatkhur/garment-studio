@@ -19,6 +19,7 @@ use garment_core::{
         Status, TemplateStore, Version,
     },
 };
+use garment_mesh::inspect::Level;
 use garment_mesh::{camera::View, inspect, stitch, variant::Fit};
 use rfd::FileDialog;
 use std::{
@@ -265,6 +266,28 @@ pub struct Studio {
     /// Tampilan Studio: 2D (UV), keduanya, atau 3D.
     mode: view3d::Mode,
     message: Option<String>,
+    /// Disimpan dari `sync` untuk render gambar kecil saat menyimpan.
+    ctx: Option<egui::Context>,
+    swatches: Swatches,
+}
+
+/// Gambar kecil tiap kain untuk pratinjau; `None` bila gambarnya tidak terbaca.
+type Swatches = HashMap<String, Option<egui::TextureHandle>>;
+
+/// Muat satu gambar kain per bingkai agar panel tidak tersendat.
+fn load_swatch(ctx: &egui::Context, catalog: &Catalog, swatches: &mut Swatches) {
+    let next = catalog
+        .iter()
+        .find(|(id, f)| !f.fabric.archived && !swatches.contains_key(*id));
+    let Some((id, files)) = next else { return };
+    let texture = files.normal.as_ref().and_then(|path| {
+        let image = image::open(path).ok()?.thumbnail(96, 96).to_rgba8();
+        let size = [image.width() as usize, image.height() as usize];
+        let pixels = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+        Some(ctx.load_texture(format!("kain-{id}"), pixels, Default::default()))
+    });
+    swatches.insert(id.clone(), texture);
+    ctx.request_repaint();
 }
 
 impl Studio {
@@ -301,6 +324,8 @@ impl Studio {
             model: ModelView::default(),
             mode: view3d::Mode::Model,
             message: None,
+            ctx: None,
+            swatches: Swatches::new(),
         }
     }
 
@@ -331,7 +356,10 @@ impl Studio {
     /// Dipanggil setelah library kain berubah.
     pub fn reload_fabrics(&mut self) {
         match model::catalog(&self.fabrics) {
-            Ok(catalog) => self.catalog = catalog,
+            Ok(catalog) => {
+                self.catalog = catalog;
+                self.swatches.clear();
+            }
             Err(e) => self.message = Some(format!("{e:#}")),
         }
     }
@@ -478,6 +506,9 @@ impl Studio {
 
     /// Samakan tampilan dengan data project; muat model bila project atau templatenya lain.
     pub fn sync(&mut self, ctx: &egui::Context, project: &str, data: &StudioData) {
+        if self.ctx.is_none() {
+            self.ctx = Some(ctx.clone());
+        }
         let template = (data.template_id.clone(), data.template_version);
         let current = self
             .attached
@@ -691,16 +722,25 @@ impl Studio {
     }
 
     /// Gambar kecil project dari tampilan 3D saat ini, bila sudah sesuai pilihan terakhir.
-    pub fn preview(&self, project: &str) -> Option<Vec<u8>> {
+    /// Gambar kecil project: tampak depan yang dipaskan, bukan sudut layar saat ini, agar
+    /// pakaian tidak terpotong walau tampilan sedang diperbesar.
+    pub fn preview(&mut self, project: &str) -> Option<Vec<u8>> {
         let ready = self
             .attached
             .as_ref()
-            .is_some_and(|a| a.project == project && a.missing.is_none())
-            && self.mode != view3d::Mode::Pattern
-            && self.view.shows(self.model.revision);
-        (ready && self.model.settled())
-            .then(|| self.view.snapshot(320))
-            .flatten()
+            .is_some_and(|a| a.project == project && a.missing.is_none());
+        if !ready || self.model.empty() || !self.model.settled() {
+            return None;
+        }
+        let ctx = self.ctx.clone()?;
+        let image = self
+            .view
+            .render_image(&ctx, &mut self.model, View::Front, 640)?
+            .ok()?;
+        let small = image::DynamicImage::ImageRgba8(image).thumbnail(320, 320);
+        let mut png = std::io::Cursor::new(Vec::new());
+        small.write_to(&mut png, image::ImageFormat::Png).ok()?;
+        Some(png.into_inner())
     }
 
     // ---- Library ----------------------------------------------------------
@@ -1340,7 +1380,14 @@ impl Studio {
         let has_normal = self.model.has_normal();
         let panels = self.model.panels().to_vec();
         widgets::section(ui, "Kain", true, |ui| {
-            fabric_controls(ui, &mut data.material, &self.catalog, &panels, has_normal);
+            load_swatch(ui.ctx(), &self.catalog, &mut self.swatches);
+            fabric_controls(
+                ui,
+                &mut data.material,
+                (&self.catalog, &self.swatches),
+                &panels,
+                has_normal,
+            );
         });
         let mode = self.mode;
         widgets::section(ui, "Stiker sablon", true, |ui| {
@@ -1730,25 +1777,18 @@ fn step(ui: &mut egui::Ui, wizard: &mut Wizard) {
                 widgets::muted(ui, "Muat model pada langkah 1.");
                 return;
             };
-            let [w, h, d] = model.size_cm;
-            egui::Grid::new("report").num_columns(2).show(ui, |ui| {
-                for (label, value) in [
-                    ("Ukuran L×T×D", format!("{w:.1} × {h:.1} × {d:.1} cm")),
-                    ("Segitiga", report.triangles.to_string()),
-                    ("Titik", report.vertices.to_string()),
-                    ("Mesh", model.parts.len().to_string()),
-                    ("Pulau UV", report.islands.len().to_string()),
-                    (
-                        "UV tumpang tindih",
-                        format!("{:.2}%", report.overlap * 100.0),
-                    ),
-                    ("Segitiga rusak", report.degenerate.to_string()),
-                ] {
-                    ui.label(label);
-                    ui.label(value);
-                    ui.end_row();
-                }
-            });
+            widgets::title(ui, "Laporan validasi");
+            for check in wizard.model.checklist() {
+                let p = theme::palette(ui);
+                let (icon, color) = match check.level {
+                    Level::Ok => (Icon::Check, p.success),
+                    Level::Manual => (Icon::Info, p.muted),
+                    Level::Warn => (Icon::Warning, p.warning),
+                };
+                let text = format!("{}: {}", check.label, check.detail);
+                widgets::note(ui, icon, &text, color);
+            }
+            widgets::muted(ui, format!("Titik: {}", report.vertices));
             widgets::section(ui, "Mesh dan material", false, |ui| {
                 for part in &model.parts {
                     ui.label(format!("{} · {} segitiga", part.name, part.triangles));
@@ -1868,6 +1908,7 @@ fn fabric_box(
     catalog: &Catalog,
     current: &Choice,
     shared: bool,
+    swatches: &Swatches,
 ) -> Option<Choice> {
     let name = |id: &str| {
         catalog.get(id).map_or_else(
@@ -1898,10 +1939,23 @@ fn fabric_box(
             option(ui, Choice::None, "Tanpa kain");
             for files in &list {
                 let value = Choice::Fabric(files.fabric.id.clone());
-                option(ui, value, &files.fabric.name);
+                ui.horizontal(|ui| {
+                    swatch(ui, swatches, &files.fabric.id, 20.0);
+                    option(ui, value, &files.fabric.name);
+                });
             }
         });
     chosen.filter(|c| c != current)
+}
+
+fn swatch(ui: &mut egui::Ui, swatches: &Swatches, id: &str, side: f32) {
+    let size = egui::vec2(side, side);
+    match swatches.get(id).and_then(Option::as_ref) {
+        Some(texture) => {
+            ui.add(egui::Image::new((texture.id(), size)));
+        }
+        None => ui.add_space(side),
+    }
 }
 
 fn glossy(catalog: &Catalog, layer: &FabricLayer) -> bool {
@@ -1913,7 +1967,7 @@ fn glossy(catalog: &Catalog, layer: &FabricLayer) -> bool {
 fn fabric_controls(
     ui: &mut egui::Ui,
     material: &mut Material,
-    catalog: &Catalog,
+    (catalog, swatches): (&Catalog, &Swatches),
     panels: &[String],
     has_normal: bool,
 ) {
@@ -1929,15 +1983,22 @@ fn fabric_controls(
         None => Choice::None,
     };
     ui.push_id("all", |ui| {
-        if let Some(choice) = fabric_box(ui, catalog, &current, false) {
+        if let Some(choice) = fabric_box(ui, catalog, &current, false, swatches) {
             material.fabric = match choice {
                 Choice::Fabric(id) => catalog.get(&id).map(|f| f.fabric.layer()),
                 _ => None,
             };
         }
         if let Some(layer) = &mut material.fabric {
+            swatch(ui, swatches, &layer.fabric, 96.0);
             let glossy = glossy(catalog, layer);
             layer_controls(ui, layer, glossy);
+            if !glossy {
+                widgets::muted(
+                    ui,
+                    "Kilap (gloss) tersedia untuk kain yang punya peta roughness.",
+                );
+            }
         }
     });
     ui.add_space(6.0);
@@ -1959,7 +2020,7 @@ fn fabric_controls(
                         ui.add(egui::Label::new(panel).truncate());
                     },
                 );
-                if let Some(choice) = fabric_box(ui, catalog, &current, true) {
+                if let Some(choice) = fabric_box(ui, catalog, &current, true, swatches) {
                     let layer = match choice {
                         Choice::Shared => None,
                         Choice::None => Some(None),

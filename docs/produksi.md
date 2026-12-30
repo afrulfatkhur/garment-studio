@@ -1,0 +1,46 @@
+# Workflow produksi: ringkasan dan batasan
+
+## Material engine
+Satu sistem (`garment_core::fabrics` + shader di `app/model.rs`):
+- Library kain: peta normal (atau gambar abu-abu sebagai peta tinggi) dan roughness opsional.
+  Sepuluh kain bawaan di `assets/fabrics` masih pola sementara.
+- Per project: kain untuk semua panel, atau per panel (Depan, Belakang, Lengan kiri, Lengan kanan,
+  Kerah, Manset, Lis leher dalam). "Ukuran motif" dan "Ketebalan" per kain; "Kilap" hanya bila kain
+  punya peta roughness; "Kekasaran dasar" dan "Detail jahitan" per model.
+- Pratinjau gambar kain tampil di daftar pilihan; perubahan langsung terlihat tanpa memuat ulang model.
+- Project lama dengan satu entri "Lengan" tetap berlaku untuk kedua lengan.
+
+## Bayangan
+`garment_mesh::occlusion` menghitung bayangan celah per titik dari 32 arah saat model dimuat
+(CPU; sekitar 1,5–1,8 detik untuk 1,4 juta segitiga di mesin uji, belum di-cache). Tidak bergantung
+pada kamera sehingga tidak berkedip. Bukan shadow map: tidak ada bayangan jatuh dari satu lampu.
+
+## Alur FBX
+Admin: Template → Impor model FBX. Langkah "Periksa mesh & UV" menampilkan laporan: mesh, UV,
+normal, material, skala, kotak batas, arah depan (diperiksa admin), nama mesh, tangen, referensi
+tekstur (tidak dimuat). Dua baris terakhir hanya ada saat FBX dibaca langsung, bukan dari cache.
+FBX tanpa normal atau UV ditolak saat impor.
+
+## Pose dan jahitan
+Pose: lihat `arm-pose.md`. Rig/skeleton dibaca tetapi **tidak** dipakai untuk menggerakkan model.
+Warna jahitan: lihat `beranda-dan-jahitan.md`; hanya untuk jahitan yang berupa mesh/material terpisah.
+
+## Penyimpanan dan Urungkan
+`.gstudio` menyimpan warna, kain, desain, stiker, pose, dan kamera; template tidak diubah.
+Autosave tiap 30 detik, cadangan `.bak`, pemulihan setelah aplikasi mati.
+Ctrl+Z / Ctrl+Y (atau menu Edit) untuk warna, kain, desain, stiker, dan pemetaan, 100 langkah per
+project, hilang saat tab ditutup. Kamera, pose, dan nama project tidak ikut.
+
+## Ekspor
+JPEG/PNG: tampak depan, belakang, samping, 3/4; beberapa pakaian dan project; latar warna, gambar,
+atau tembus (PNG); catatan; resolusi 2000×1900, 3000×2850, 4000×3800 (bila memakai latar gambar,
+ukurannya mengikuti gambar). Video MP4: lihat `kain-dan-mockup.md`.
+
+## Build Windows
+Rust stable MSVC + Visual Studio Build Tools (C++), lalu `cargo build --release -p garment-app`.
+Hasil: `target\release\garment-app.exe`. **Belum pernah diuji di Windows** dari sesi pengembangan ini.
+
+## Belum ada / batasan
+- Impor model FBX oleh pengguna biasa, paket ekspor/impor template, installer, pembaruan online.
+- Panel celana: pembagian depan/belakang/lengan dibuat untuk atasan; belum diuji dengan model celana.
+- Sisi dalam manset memakai warna sisi dalam.

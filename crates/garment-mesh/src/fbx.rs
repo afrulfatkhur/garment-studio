@@ -486,6 +486,35 @@ pub(crate) fn nodes(data: &[u8]) -> Result<Vec<Node>, String> {
 }
 
 /// Baca model dari isi file FBX biner.
+/// Keterangan file yang tidak disimpan di `Model`, untuk laporan validasi.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Facts {
+    pub tangents: bool,
+    /// Nama file tekstur yang dirujuk FBX. Aplikasi tidak memuatnya.
+    pub textures: Vec<String>,
+}
+
+pub fn facts(data: &[u8]) -> Result<Facts, String> {
+    fn walk(node: &Node, found: &mut Facts) {
+        if node.name == b"LayerElementTangent" {
+            found.tangents = true;
+        }
+        if node.name == b"RelativeFilename" || node.name == b"FileName" {
+            if let Some(Prop::Text(text)) = node.props.first() {
+                let path = String::from_utf8_lossy(text).replace('\\', "/");
+                let name = path.rsplit('/').next().unwrap_or_default().to_owned();
+                if !name.is_empty() && !found.textures.contains(&name) {
+                    found.textures.push(name);
+                }
+            }
+        }
+        node.children.iter().for_each(|c| walk(c, found));
+    }
+    let mut found = Facts::default();
+    nodes(data)?.iter().for_each(|n| walk(n, &mut found));
+    Ok(found)
+}
+
 pub fn parse(data: &[u8]) -> Result<Model, String> {
     let top = nodes(data)?;
     let section = |name: &str| top.iter().find(|n| n.name == name.as_bytes());

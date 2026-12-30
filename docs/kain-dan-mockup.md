@@ -15,7 +15,7 @@
 
 ## Panel
 
-Depan, Belakang, dan Lengan dibaca dari letak pulau mesh (model menghadap +Z, lengan di
+Depan, Belakang, Lengan kiri, dan Lengan kanan dibaca dari letak pulau mesh (model menghadap +Z, lengan di
 kiri-kanan). Material CLO lain menjadi panel sendiri: Kerah, Manset lengan, Lis leher dalam.
 Jenis pakaian lain (celana) belum diuji.
 

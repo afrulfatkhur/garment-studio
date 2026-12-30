@@ -2,6 +2,8 @@
 
 Pemakaian pola dan Pattern Designer: `docs/pattern-system.md`.
 
+Ringkasan alur produksi dan batasan: `docs/produksi.md`.
+
 Arsitektur: `docs/architecture.md`. Lisensi: `docs/licenses.md`.
 
 ## Windows: setup, build, test
@@ -19,10 +21,10 @@ Satu aplikasi untuk pengguna dan admin: selalu mulai sebagai pengguna. Admin mas
 3. Pengguna: `cargo run --release -p garment-app`, buka **Library Template**, **Project baru dari
    template ini**, ekspor panduan UV (PDF vektor atau PNG), hias di CorelDRAW, **Impor desain**,
    lalu **Simpan**. Mode **2D**, **2D + 3D**, **3D** ada di toolbar.
-4. Project tersimpan ada di tab **Project Saya**. Lihat `docs/studio-projects-and-performance.md`.
+4. Project tersimpan ada di Beranda → **Semua Project**. Lihat `docs/studio-projects-and-performance.md`.
 
-Setiap project terbuka punya tab sendiri. Tab **Ekspor Gambar** menyusun tampak depan, belakang,
-atau samping dari beberapa project di atas latar unggahan, dengan catatan opsional, lalu
+Setiap project terbuka punya tab sendiri. Layar **Ekspor gambar** (tombol toolbar atau menu Berkas)
+menyusun tampak depan, belakang, atau samping dari beberapa project di atas latar unggahan, dengan catatan opsional, lalu
 mengekspor JPEG atau PNG.
 
 Kata sandi admin memisahkan alur, bukan pengamanan. Lihat `docs/fbx-library-architecture.md`.

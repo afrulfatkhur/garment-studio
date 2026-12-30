@@ -2,6 +2,7 @@
 mod autosave;
 pub mod fabrics;
 mod file;
+pub mod history;
 mod lock;
 mod recent;
 mod recovery;

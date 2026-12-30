@@ -1,5 +1,5 @@
 //! Pemeriksaan model sebelum disimpan sebagai template, dan gambar kecil untuk Library.
-use crate::fbx::Model;
+use crate::fbx::{Facts, Model};
 use std::collections::HashMap;
 
 /// Sisi grid untuk memperkirakan tumpang-tindih UV.
@@ -198,6 +198,119 @@ pub fn inspect(model: &Model) -> Report {
         degenerate,
         warnings,
     }
+}
+
+/// Tingkat satu baris laporan validasi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Ok,
+    /// Tidak bisa dipastikan otomatis; admin perlu melihat sendiri.
+    Manual,
+    Warn,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub label: &'static str,
+    pub level: Level,
+    pub detail: String,
+}
+
+/// Laporan validasi dalam bahasa sehari-hari. `facts` kosong bila mesh dibaca dari cache.
+pub fn checklist(model: &Model, report: &Report, facts: Option<&Facts>) -> Vec<Check> {
+    let check = |label, level, detail: String| Check {
+        label,
+        level,
+        detail,
+    };
+    let warn_if = |bad: bool| if bad { Level::Warn } else { Level::Ok };
+    let [w, h, d] = model.size_cm;
+    let mut names: Vec<&str> = model.parts.iter().map(|p| p.name.trim()).collect();
+    names.sort_unstable();
+    let empty = names.iter().filter(|n| n.is_empty()).count();
+    let repeated = names.windows(2).filter(|w| w[0] == w[1]).count();
+    let mut list = vec![
+        check(
+            "Mesh",
+            warn_if(report.degenerate > 0),
+            format!(
+                "{} mesh, {} segitiga, {} tanpa luas",
+                model.parts.len(),
+                report.triangles,
+                report.degenerate
+            ),
+        ),
+        check(
+            "UV",
+            warn_if(report.overlap > 0.02 || report.outside > 0),
+            format!(
+                "{} pulau, {:.1}% bertumpuk, {} titik di luar 0–1",
+                report.islands.len(),
+                report.overlap * 100.0,
+                report.outside
+            ),
+        ),
+        check(
+            "Normal",
+            warn_if(model.normals.len() != model.positions.len()),
+            "Terbaca dari file".into(),
+        ),
+        check(
+            "Material",
+            warn_if(model.materials.is_empty()),
+            if model.materials.is_empty() {
+                "Tidak ada; semua bagian jadi satu kain".into()
+            } else {
+                model.materials.join(", ")
+            },
+        ),
+        check(
+            "Skala",
+            warn_if(!(20.0..=250.0).contains(&h)),
+            format!("Tinggi {h:.1} cm menurut satuan file"),
+        ),
+        check(
+            "Kotak batas",
+            Level::Ok,
+            format!("{w:.1} × {h:.1} × {d:.1} cm"),
+        ),
+        check(
+            "Arah depan",
+            Level::Manual,
+            "Aplikasi menganggap depan menghadap +Z. Pastikan pratinjau menampilkan sisi depan."
+                .into(),
+        ),
+        check(
+            "Nama mesh",
+            warn_if(empty + repeated > 0),
+            if empty + repeated > 0 {
+                format!("{empty} tanpa nama, {repeated} nama kembar")
+            } else {
+                "Semua bernama dan tidak kembar".into()
+            },
+        ),
+    ];
+    if let Some(facts) = facts {
+        list.push(check(
+            "Tangen",
+            Level::Ok,
+            if facts.tangents {
+                "Ada di file, tidak dipakai (dihitung saat render)".into()
+            } else {
+                "Tidak ada di file; dihitung saat render".into()
+            },
+        ));
+        list.push(check(
+            "Referensi tekstur",
+            Level::Ok,
+            if facts.textures.is_empty() {
+                "Tidak ada".into()
+            } else {
+                format!("{} (tidak dimuat)", facts.textures.join(", "))
+            },
+        ));
+    }
+    list
 }
 
 /// Tampak depan ortografis (RGBA, latar transparan), untuk kartu Library.

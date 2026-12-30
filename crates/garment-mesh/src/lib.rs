@@ -9,6 +9,7 @@ pub mod garment;
 pub mod guide;
 pub mod inner;
 pub mod inspect;
+pub mod occlusion;
 pub mod panels;
 pub mod pose;
 pub mod region;
