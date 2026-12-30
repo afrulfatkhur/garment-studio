@@ -26,6 +26,12 @@ mengekspor JPEG atau PNG.
 
 `--admin` memisahkan alur, bukan pengamanan. Lihat `docs/fbx-library-architecture.md`.
 
+## Pose lengan
+
+Ekspor tiap pose dari CLO3D sebagai FBX dengan pola dan UV yang sama. Mode admin: Library Template,
+pilih template, "Kelola pose lengan…", pilih FBX per pose, lalu "Simpan versi baru". Pengguna
+memilih pose di panel kanan "Pose lengan". Rincian dan batasannya ada di `docs/arm-pose.md`.
+
 ## Troubleshooting
 - `link.exe not found`: pasang Build Tools C++. Rust minimal 1.89.
 - Log: `%APPDATA%\GarmentStudio\data\garment-studio.log`.

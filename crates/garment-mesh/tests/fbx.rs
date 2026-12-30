@@ -1,6 +1,7 @@
 use garment_mesh::{
     fbx::{parse, HEIGHT_MM},
     inspect::{inspect, thumbnail},
+    rig,
 };
 
 fn array(kind: u8, raw: &[u8], size: usize) -> Vec<u8> {
@@ -288,4 +289,104 @@ fn cache_returns_the_same_mesh_and_rejects_stale_or_damaged_files() {
     assert!(cache::load(&path, stamp).is_none());
     std::fs::write(&path, &good[..good.len() / 2]).unwrap();
     assert!(cache::load(&path, stamp).is_none());
+}
+
+fn object(kind: &'static str, id: i64, name: &str, class: &str, children: Vec<N>) -> N {
+    N::Node(kind, vec![long(id), text(name), text(class)], children)
+}
+
+fn cluster(id: i64, indexes: &[i32], weights: &[f64], link: [f64; 3]) -> N {
+    let mut matrix = [0.0; 16];
+    for k in 0..4 {
+        matrix[k * 5] = 1.0;
+    }
+    matrix[12..15].copy_from_slice(&link);
+    object(
+        "Deformer",
+        id,
+        "c",
+        "Cluster",
+        vec![
+            N::Node("Indexes", vec![ints(indexes)], vec![]),
+            N::Node("Weights", vec![doubles(weights)], vec![]),
+            N::Node("TransformLink", vec![doubles(&matrix)], vec![]),
+        ],
+    )
+}
+
+/// Persegi 10×20: tepi bawah ikut tulang "bahu" di (0,0,0), tepi atas tulang "lengan" di (0,10,0),
+/// dan titik kanan atas dibagi dua sama rata.
+fn skinned(weighted: &[i32]) -> Vec<u8> {
+    file(
+        &[0, 1, 2, -4],
+        vec![
+            object("Model", 10, "bahu", "LimbNode", vec![]),
+            object("Model", 11, "lengan", "LimbNode", vec![]),
+            object("Deformer", 20, "s", "Skin", vec![]),
+            cluster(21, &[0, 1, 2], &[1.0, 1.0, 2.0], [0.0, 0.0, 0.0]),
+            cluster(22, weighted, &vec![2.0; weighted.len()], [0.0, 10.0, 0.0]),
+        ],
+        vec![
+            connect(11, 10),
+            connect(20, 1),
+            connect(21, 20),
+            connect(22, 20),
+            connect(10, 21),
+            connect(11, 22),
+        ],
+    )
+}
+
+/// Rotasi 90° pada sumbu Z.
+const QUARTER: [[f64; 4]; 4] = [
+    [0.0, -1.0, 0.0, 0.0],
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+fn near(a: [f32; 3], b: [f32; 3]) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1.0e-4)
+}
+
+#[test]
+fn model_without_skin_has_no_rig() {
+    assert!(rig::read(&quad(&[0, 1, 2, -4])).unwrap().is_none());
+}
+
+#[test]
+fn reads_bones_hierarchy_bind_pose_and_normalized_weights() {
+    let rig = rig::read(&skinned(&[2, 3])).unwrap().unwrap();
+    let names: Vec<&str> = rig.bones.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["bahu", "lengan"]);
+    assert_eq!(rig.bones[0].parent, None);
+    assert_eq!(rig.bones[1].parent, Some(0));
+    assert_eq!(rig.bones[1].bind[1][3], 10.0);
+    let mesh = &rig.meshes[0];
+    assert_eq!(mesh.influences[0][0], (0, 1.0));
+    assert_eq!(mesh.influences[3][0], (1, 1.0));
+    assert_eq!(mesh.influences[2][0].1, 0.5);
+    assert_eq!(mesh.influences[2][1].1, 0.5);
+}
+
+#[test]
+fn skinning_moves_only_the_weighted_points() {
+    let rig = rig::read(&skinned(&[2, 3])).unwrap().unwrap();
+    let mesh = &rig.meshes[0];
+    let rest = rig.skin(mesh, &rig.pose(&[]));
+    assert!(rest.iter().zip(&mesh.points).all(|(a, b)| near(*a, *b)));
+    // Tulang anak berputar di sendinya (0,10,0): (0,20) pindah ke (-10,10).
+    let bent = rig.skin(mesh, &rig.pose(&[(1, QUARTER)]));
+    assert!(near(bent[0], [0.0, 0.0, 0.0]) && near(bent[1], [10.0, 0.0, 0.0]));
+    assert!(near(bent[3], [-10.0, 10.0, 0.0]), "{:?}", bent[3]);
+    // Titik berbobot separuh berada di tengah posisi diam (10,20) dan posisi putar (-10,20).
+    assert!(near(bent[2], [0.0, 20.0, 0.0]), "{:?}", bent[2]);
+    // Induk berputar: anak ikut terbawa.
+    let turned = rig.skin(mesh, &rig.pose(&[(0, QUARTER)]));
+    assert!(near(turned[3], [-20.0, 0.0, 0.0]), "{:?}", turned[3]);
+}
+
+#[test]
+fn weight_for_a_missing_point_is_rejected() {
+    assert!(rig::read(&skinned(&[2, 9])).is_err());
 }

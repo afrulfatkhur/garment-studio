@@ -134,7 +134,13 @@ pub fn arrange(layers: &mut [Layer], canvas: [u32; 2]) {
             bottoms
         };
         let [_, _, w, _] = layer.rect(canvas);
-        let room = canvas[0] as f32 * 0.96 / count.max(2) as f32;
+        // Dua pakaian berpusat di 0,27 dan 0,73: lebar 0,45 menyisakan celah di antaranya.
+        let share = if count <= 2 {
+            0.45
+        } else {
+            0.96 / count as f32
+        };
+        let room = canvas[0] as f32 * share;
         if w > room {
             layer.height *= room / w;
         }

@@ -15,6 +15,15 @@ const MANIFEST: &str = "template.json";
 const STAGING: &str = ".staging-";
 const MAX_MANIFEST: u64 = 1024 * 1024;
 const SCHEMA: u32 = 1;
+/// ID pose bawaan, yaitu model utama versi itu.
+pub const DEFAULT_POSE: &str = "default";
+/// Preset pose lengan selain bawaan: (ID, label).
+pub const POSE_PRESETS: [(&str, &str); 4] = [
+    ("down", "Down"),
+    ("half-down", "Half Down"),
+    ("slight-outward", "Slight Outward"),
+    ("side", "Side"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -143,6 +152,66 @@ pub struct Version {
     pub warnings: Vec<String>,
     /// Nama file relatif terhadap folder versi.
     pub assets: BTreeMap<Asset, String>,
+    /// Pose selain bawaan. Kosong pada template lama.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub poses: Vec<Pose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_pose_name: Option<String>,
+}
+
+impl Version {
+    pub fn pose(&self, id: &str) -> Option<&Pose> {
+        self.poses.iter().find(|p| p.id == id)
+    }
+
+    pub fn default_pose_label(&self) -> &str {
+        self.default_pose_name.as_deref().unwrap_or("Default")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Pose {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub source: PoseSource,
+    /// Peringatan pemeriksaan UV saat pose diterbitkan.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Cara pose dibuat. Pose dari rig belum didukung.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum PoseSource {
+    /// Model FBX tersendiri dengan layout UV yang sama. `scale` dan `offset` menempatkannya
+    /// di ruang model bawaan.
+    Variant {
+        model: String,
+        #[serde(default)]
+        thumbnail: Option<String>,
+        scale: f32,
+        offset: [f32; 3],
+    },
+}
+
+pub enum PoseModel {
+    /// File FBX baru.
+    New(PathBuf),
+    /// Pakai file pose ber-ID sama dari versi sebelumnya.
+    Keep,
+}
+
+/// Pose yang akan diterbitkan.
+pub struct PoseInput {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub model: PoseModel,
+    pub thumbnail: Option<Source>,
+    pub scale: f32,
+    pub offset: [f32; 3],
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -186,6 +255,27 @@ impl GarmentTemplate {
             for name in version.assets.values() {
                 check_file_name(name)?;
             }
+            let mut seen = Vec::new();
+            for pose in &version.poses {
+                check_pose(&pose.id, &pose.name)?;
+                if seen.contains(&&pose.id) {
+                    bail!("ID pose ganda: {}", pose.id);
+                }
+                seen.push(&pose.id);
+                let PoseSource::Variant {
+                    model,
+                    thumbnail,
+                    scale,
+                    offset,
+                } = &pose.source;
+                check_file_name(model)?;
+                if let Some(name) = thumbnail {
+                    check_file_name(name)?;
+                }
+                if !(scale.is_finite() && *scale > 0.0 && offset.iter().all(|v| v.is_finite())) {
+                    bail!("Penempatan pose {} tidak valid", pose.name);
+                }
+            }
         }
         Ok(())
     }
@@ -225,6 +315,46 @@ fn check_file_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn check_pose(id: &str, name: &str) -> Result<()> {
+    check_file_name(id)?;
+    if id == DEFAULT_POSE || id.len() > 40 {
+        bail!("ID pose tidak valid: {id}");
+    }
+    if name.trim().is_empty() || name.chars().count() > 40 {
+        bail!("Nama pose wajib diisi (maksimum 40 karakter)");
+    }
+    Ok(())
+}
+
+/// Salin satu file ke folder versi dengan nama yang ditentukan aplikasi.
+fn put(folder: &Path, stem: &str, source: Source, allowed: &[&str]) -> Result<String> {
+    let extension = match &source {
+        Source::File(path) => path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase(),
+        Source::Bytes(extension, _) => (*extension).to_owned(),
+    };
+    if !allowed.contains(&extension.as_str()) {
+        bail!("Format {stem} harus {}", allowed.join(" / "));
+    }
+    let name = format!("{stem}.{extension}");
+    let target = folder.join(&name);
+    match source {
+        Source::File(path) => {
+            fs::copy(&path, &target)
+                .with_context(|| format!("{} tidak bisa disalin", path.display()))?;
+        }
+        Source::Bytes(_, bytes) => fs::write(&target, bytes)?,
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&target)?
+        .sync_all()?;
+    Ok(name)
+}
+
 fn write_manifest(folder: &Path, template: &GarmentTemplate) -> Result<()> {
     template.validate()?;
     let data = serde_json::to_vec_pretty(template)?;
@@ -242,34 +372,7 @@ fn write_assets(folder: &Path, assets: Vec<(Asset, Source)>) -> Result<BTreeMap<
     fs::create_dir_all(folder)?;
     let mut names = BTreeMap::new();
     for (asset, source) in assets {
-        let extension = match &source {
-            Source::File(path) => path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase(),
-            Source::Bytes(extension, _) => (*extension).to_owned(),
-        };
-        if !asset.extensions().contains(&extension.as_str()) {
-            bail!(
-                "Format {} harus {}",
-                asset.stem(),
-                asset.extensions().join(" / ")
-            );
-        }
-        let name = format!("{}.{extension}", asset.stem());
-        let target = folder.join(&name);
-        match source {
-            Source::File(path) => {
-                fs::copy(&path, &target)
-                    .with_context(|| format!("{} tidak bisa disalin", path.display()))?;
-            }
-            Source::Bytes(_, bytes) => fs::write(&target, bytes)?,
-        }
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&target)?
-            .sync_all()?;
+        let name = put(folder, asset.stem(), source, asset.extensions())?;
         names.insert(asset, name);
     }
     Ok(names)
@@ -408,6 +511,8 @@ impl TemplateStore {
                 vertices: content.vertices,
                 warnings: content.warnings,
                 assets,
+                poses: Vec::new(),
+                default_pose_name: None,
             }],
         };
         write_manifest(staging.path(), &template)?;
@@ -443,6 +548,129 @@ impl TemplateStore {
             vertices: content.vertices,
             warnings: content.warnings,
             assets,
+            poses: Vec::new(),
+            default_pose_name: None,
+        });
+        write_manifest(&folder, &template)?;
+        Ok(template)
+    }
+
+    /// File model sebuah pose selain bawaan.
+    pub fn pose_model(&self, id: &str, version: u32, pose: &str) -> Result<PathBuf> {
+        let template = self.read(&self.folder(id)?)?;
+        let found = template
+            .version(version)
+            .with_context(|| format!("Versi {version} tidak ada"))?
+            .pose(pose)
+            .with_context(|| format!("Pose {pose} tidak ada di versi {version}"))?;
+        let PoseSource::Variant { model, .. } = &found.source;
+        let path = self
+            .folder(id)?
+            .join("versions")
+            .join(version.to_string())
+            .join(model);
+        if !path.is_file() {
+            bail!("File pose hilang: {model}");
+        }
+        Ok(path)
+    }
+
+    /// Versi baru dengan model dan aset yang sama seperti `from`, berikut daftar pose ini.
+    /// Versi lama tidak disentuh, sehingga project yang memakainya tidak berubah.
+    pub fn publish_poses(
+        &self,
+        id: &str,
+        from: u32,
+        default_name: &str,
+        poses: Vec<PoseInput>,
+    ) -> Result<GarmentTemplate> {
+        self.require(Permission::ManageTemplates)?;
+        let folder = self.folder(id)?;
+        let mut template = self.read(&folder)?;
+        let base = template
+            .version(from)
+            .with_context(|| format!("Versi {from} tidak ada"))?
+            .clone();
+        let number = template.latest().map_or(1, |v| v.number + 1);
+        let source = folder.join("versions").join(from.to_string());
+        let staging = tempfile::Builder::new()
+            .prefix(STAGING)
+            .tempdir_in(&self.root)?;
+        let copy = |name: &str| -> Result<()> {
+            fs::copy(source.join(name), staging.path().join(name))
+                .with_context(|| format!("{name} tidak bisa disalin"))?;
+            Ok(())
+        };
+        for name in base.assets.values() {
+            copy(name)?;
+        }
+        let mut done = Vec::new();
+        for pose in poses {
+            check_pose(&pose.id, &pose.name)?;
+            let old = base.pose(&pose.id).map(|p| &p.source);
+            let (model, old_thumbnail) = match (pose.model, old) {
+                (PoseModel::New(path), _) => (
+                    put(
+                        staging.path(),
+                        &format!("pose-{}", pose.id),
+                        Source::File(path),
+                        Asset::Model.extensions(),
+                    )?,
+                    None,
+                ),
+                (
+                    PoseModel::Keep,
+                    Some(PoseSource::Variant {
+                        model, thumbnail, ..
+                    }),
+                ) => {
+                    copy(model)?;
+                    (model.clone(), thumbnail.clone())
+                }
+                (PoseModel::Keep, None) => bail!("Pose {} belum punya file FBX", pose.name),
+            };
+            let thumbnail = match pose.thumbnail {
+                Some(image) => Some(put(
+                    staging.path(),
+                    &format!("thumb-{}", pose.id),
+                    image,
+                    Asset::Thumbnail.extensions(),
+                )?),
+                None => match old_thumbnail {
+                    Some(name) => {
+                        copy(&name)?;
+                        Some(name)
+                    }
+                    None => None,
+                },
+            };
+            done.push(Pose {
+                id: pose.id,
+                name: pose.name.trim().to_owned(),
+                enabled: pose.enabled,
+                source: PoseSource::Variant {
+                    model,
+                    thumbnail,
+                    scale: pose.scale,
+                    offset: pose.offset,
+                },
+                warnings: pose.warnings,
+            });
+        }
+        let target = folder.join("versions").join(number.to_string());
+        if target.exists() {
+            fs::remove_dir_all(&target)?;
+        }
+        fs::rename(staging.path(), &target)?;
+        let at = now();
+        let name = default_name.trim();
+        template.updated_at = at;
+        template.versions.push(Version {
+            number,
+            created_at: at,
+            poses: done,
+            default_pose_name: (!name.is_empty() && name != "Default").then(|| name.to_owned()),
+            ..base
         });
         write_manifest(&folder, &template)?;
         Ok(template)
@@ -519,6 +747,64 @@ mod tests {
             (again.name.as_str(), again.versions.len()),
             ("Kaos baru", 2)
         );
+    }
+
+    fn pose(id: &str, model: PoseModel) -> PoseInput {
+        PoseInput {
+            id: id.into(),
+            name: "Down".into(),
+            enabled: true,
+            model,
+            thumbnail: None,
+            scale: 1.0,
+            offset: [0.0; 3],
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn publishing_poses_makes_a_new_version_and_keeps_old_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TemplateStore::open(&dir.path().join("lib"), Role::Admin).unwrap();
+        let fbx = dir.path().join("down.fbx");
+        fs::write(&fbx, b"pose turun").unwrap();
+        let t = store
+            .create(draft("Kaos"), content(b"dasar"), Status::Published)
+            .unwrap();
+        let t = store
+            .publish_poses(&t.id, 1, "Default", vec![pose("down", PoseModel::New(fbx))])
+            .unwrap();
+        assert!(t.version(1).unwrap().poses.is_empty());
+        let read = |p: PathBuf| fs::read(p).unwrap();
+        assert_eq!(
+            read(store.pose_model(&t.id, 2, "down").unwrap()),
+            b"pose turun"
+        );
+        assert_eq!(
+            read(store.asset(&t.id, 2, Asset::Model).unwrap().unwrap()),
+            b"dasar"
+        );
+        assert!(store.pose_model(&t.id, 1, "down").is_err());
+        // Menyimpan ulang tanpa file baru menyalin file versi sebelumnya.
+        let t = store
+            .publish_poses(&t.id, 2, "Pose CLO", vec![pose("down", PoseModel::Keep)])
+            .unwrap();
+        assert_eq!(
+            read(store.pose_model(&t.id, 3, "down").unwrap()),
+            b"pose turun"
+        );
+        assert_eq!(t.version(3).unwrap().default_pose_label(), "Pose CLO");
+        for bad in ["default", "../x", ""] {
+            assert!(store
+                .publish_poses(&t.id, 3, "", vec![pose(bad, PoseModel::Keep)])
+                .is_err());
+        }
+        assert!(store
+            .publish_poses(&t.id, 3, "", vec![pose("side", PoseModel::Keep)])
+            .is_err());
+        assert_eq!(store.get(&t.id).unwrap().versions.len(), 3);
+        let user = TemplateStore::open(&dir.path().join("lib"), Role::User).unwrap();
+        assert!(user.publish_poses(&t.id, 3, "", Vec::new()).is_err());
     }
 
     #[test]

@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-pub const STUDIO_SCHEMA: u32 = 1;
+/// Skema 2 dipakai hanya bila project memilih pose, agar aplikasi lama menolak membukanya
+/// daripada diam-diam membuang pilihan pose saat menyimpan.
+pub const STUDIO_SCHEMA: u32 = 2;
 pub const MAX_ARTWORK: usize = 200 << 20;
 pub(crate) const MAX_PREVIEW: usize = 2 << 20;
 /// Sisi gambar terbesar yang diterima.
@@ -132,6 +134,21 @@ impl PartialEq for Preview {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PoseKind {
+    Variant,
+}
+
+/// Pose yang dipakai project. Model tetap dibaca dari versi template yang tercatat.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PoseRef {
+    pub id: String,
+    /// Disimpan agar pose yang hilang tetap bisa disebutkan.
+    pub name: String,
+    pub kind: PoseKind,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StudioData {
     pub schema: u32,
@@ -149,6 +166,9 @@ pub struct StudioData {
     pub camera: Option<CameraState>,
     #[serde(default)]
     pub artwork: Option<Artwork>,
+    /// `None` berarti pose bawaan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pose: Option<PoseRef>,
     #[serde(skip)]
     pub preview: Preview,
 }
@@ -162,7 +182,7 @@ impl StudioData {
         color: [u8; 3],
     ) -> Self {
         Self {
-            schema: STUDIO_SCHEMA,
+            schema: 1,
             template_id: template_id.to_owned(),
             template_version,
             template_name: template_name.to_owned(),
@@ -172,11 +192,23 @@ impl StudioData {
             mapping: Mapping::default(),
             camera: None,
             artwork: None,
+            pose: None,
             preview: Preview::default(),
         }
     }
 
+    pub fn set_pose(&mut self, pose: Option<PoseRef>) {
+        self.schema = if pose.is_some() { STUDIO_SCHEMA } else { 1 };
+        self.pose = pose;
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
+        if let Some(pose) = &self.pose {
+            let safe = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+            if pose.id.is_empty() || !pose.id.chars().all(safe) || pose.name.len() > 160 {
+                bail!("Pose di project tidak valid");
+            }
+        }
         if self.schema > STUDIO_SCHEMA {
             bail!("Project dibuat dengan versi aplikasi yang lebih baru");
         }

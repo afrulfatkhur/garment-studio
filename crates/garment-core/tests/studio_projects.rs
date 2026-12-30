@@ -2,7 +2,7 @@
 
 use garment_core::{
     duplicate_file, load, rename_file,
-    studio::{Artwork, CameraState, Material, Preview, SavedView, StudioData},
+    studio::{Artwork, CameraState, Material, PoseKind, PoseRef, Preview, SavedView, StudioData},
     summary,
     templates::Category,
     Autosaver, Recovery, Session,
@@ -210,4 +210,30 @@ fn autosave_writes_only_changes_and_the_next_start_can_restore_them() {
         session.as_ref().unwrap().project().studio
     );
     assert!(restored.is_dirty() && restored.path().is_none());
+}
+
+#[test]
+fn active_pose_survives_save_reopen_and_marks_the_project_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let recovery = Recovery::start(&dir.path().join("recovery")).unwrap();
+    let path = dir.path().join("pose.gstudio");
+    let mut session = Session::studio("Pose", data());
+    session.save(Some(&path), &recovery).unwrap();
+    assert!(!session.is_dirty());
+
+    let pose = PoseRef {
+        id: "half-down".into(),
+        name: "Half Down".into(),
+        kind: PoseKind::Variant,
+    };
+    let studio = session.project_mut().studio.as_mut().unwrap();
+    assert_eq!(studio.schema, 1);
+    studio.set_pose(Some(pose.clone()));
+    assert!(session.is_dirty());
+    session.save(Some(&path), &recovery).unwrap();
+
+    let reopened = Session::open(&path).unwrap();
+    let studio = reopened.project().studio.as_ref().unwrap();
+    assert_eq!(studio.pose, Some(pose));
+    assert_eq!(studio.schema, 2);
 }

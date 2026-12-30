@@ -3,6 +3,7 @@
 use crate::{view3d, viewer};
 use eframe::{egui, egui_wgpu::RenderState, wgpu};
 use garment_core::studio::{Artwork, Material};
+use garment_mesh::variant::Fit;
 use garment_mesh::{
     cache, fbx,
     guide::{self, Guide},
@@ -17,7 +18,7 @@ use std::{
 const MAX_SIDE: u32 = 4096;
 /// Sisi terbesar tekstur yang dipakai untuk tampilan 2D.
 const PREVIEW_SIDE: u32 = 2048;
-const MAX_FILE_BYTES: u64 = 400 << 20;
+pub const MAX_FILE_BYTES: u64 = 400 << 20;
 
 const SHADER: &str = "
 struct Frame { view: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> }
@@ -131,6 +132,8 @@ pub struct ModelView {
     pub revision: u64,
     /// Kamera perlu dipaskan ke model baru.
     pub refit: bool,
+    /// Model yang sedang dimuat adalah pose lain dari pakaian yang sama.
+    swapping: bool,
 }
 
 /// Peta yang diekspor di folder yang sama dengan model: nama model + akhiran, mis. `_normal`.
@@ -149,7 +152,12 @@ pub fn map_beside(path: &Path, suffix: &str) -> Option<PathBuf> {
         })
 }
 
-fn load(path: PathBuf, normal: Option<PathBuf>, cached: Option<PathBuf>) -> Result<Loaded, String> {
+fn load(
+    path: PathBuf,
+    normal: Option<PathBuf>,
+    cached: Option<PathBuf>,
+    fit: Fit,
+) -> Result<Loaded, String> {
     let start = Instant::now();
     let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
     if size > MAX_FILE_BYTES {
@@ -158,7 +166,7 @@ fn load(path: PathBuf, normal: Option<PathBuf>, cached: Option<PathBuf>) -> Resu
     let stamp = cache::Stamp::of(&path).map_err(|e| e.to_string())?;
     let hit = cached.as_deref().and_then(|c| cache::load(c, stamp));
     let from_cache = hit.is_some();
-    let (model, report) = match hit {
+    let (mut model, report) = match hit {
         Some(found) => found,
         None => {
             let data = std::fs::read(&path).map_err(|e| e.to_string())?;
@@ -174,6 +182,8 @@ fn load(path: PathBuf, normal: Option<PathBuf>, cached: Option<PathBuf>) -> Resu
             (model, report)
         }
     };
+    // Cache menyimpan hasil parser; penempatan pose diterapkan sesudahnya.
+    fit.apply(&mut model);
     let mesh_millis = start.elapsed().as_millis();
     let has_normal = normal.is_some();
     let bump = match normal {
@@ -349,21 +359,48 @@ impl ModelView {
     }
 
     /// Muat model di thread latar; hasilnya diambil lewat `poll`.
-    /// `cached` adalah lokasi cache mesh untuk versi template ini.
+    /// `cached` adalah lokasi cache mesh untuk file ini; `fit` menempatkan pose variant.
     pub fn load(
         &mut self,
         ctx: &egui::Context,
         path: PathBuf,
         normal: Option<PathBuf>,
         cached: Option<PathBuf>,
+        fit: Fit,
+    ) {
+        self.clear();
+        self.start(ctx, path, normal, cached, fit);
+    }
+
+    /// Ganti pose: model lama tetap tampil sampai yang baru siap. Desain, warna, material, dan
+    /// kamera dipertahankan.
+    pub fn swap(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        normal: Option<PathBuf>,
+        cached: Option<PathBuf>,
+        fit: Fit,
+    ) {
+        self.swapping = self.loaded.is_some();
+        self.message = None;
+        self.start(ctx, path, normal, cached, fit);
+    }
+
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        normal: Option<PathBuf>,
+        cached: Option<PathBuf>,
+        fit: Fit,
     ) {
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = send.send(load(path, normal, cached));
+            let _ = send.send(load(path, normal, cached, fit));
             ctx.request_repaint();
         });
-        self.clear();
         self.loading = Some(receive);
         self.started = Some(Instant::now());
     }
@@ -454,7 +491,9 @@ impl ModelView {
         match receive.try_recv() {
             Ok(Ok(loaded)) => {
                 self.loaded = Some(loaded);
-                self.refit = true;
+                // Mesh GPU dibuat ulang dari model baru.
+                self.mesh = None;
+                self.refit = !std::mem::take(&mut self.swapping);
                 self.revision += 1;
             }
             Ok(Err(error)) => self.message = Some(format!("Model tidak bisa dibuka: {error}")),

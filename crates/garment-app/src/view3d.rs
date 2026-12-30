@@ -1000,7 +1000,7 @@ impl View3d {
             &gpu.texture_layout,
             &gpu.sampler,
         );
-        if !ready || !model.settled() {
+        if !ready || !model.settled() || model.loading() {
             if !model.loading() && model.empty() {
                 return Some(Err(model
                     .message()

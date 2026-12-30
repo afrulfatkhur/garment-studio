@@ -948,7 +948,7 @@ impl App {
             tab(Screen::Projects, "Project Saya"),
         ];
         if self.studio.wizard_open() {
-            screens.push(tab(Screen::Wizard, "Impor FBX"));
+            screens.push(tab(Screen::Wizard, self.studio.wizard_title()));
         }
         screens.push(tab(Screen::Templates, "Pattern Library"));
         screens.push(tab(Screen::Export, "Ekspor Gambar"));

@@ -10,6 +10,7 @@ mod export;
 mod icons;
 mod logging;
 mod model;
+mod poses;
 mod projects;
 mod shell;
 mod status_bar;

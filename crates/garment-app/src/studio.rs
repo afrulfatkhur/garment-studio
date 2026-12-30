@@ -2,19 +2,20 @@
 use crate::{
     icons::Icon,
     model::{self, ModelView},
+    poses::{self, PoseManager},
     theme, uvexport,
     view3d::{self, View3d},
     viewer, widgets,
 };
 use eframe::egui::{self, Color32, RichText};
 use garment_core::{
-    studio::{Artwork, Material, StudioData, MAX_ARTWORK, MAX_ARTWORK_SIDE},
+    studio::{Artwork, Material, PoseKind, PoseRef, StudioData, MAX_ARTWORK, MAX_ARTWORK_SIDE},
     templates::{
-        Asset, Category, Draft, GarmentTemplate, NewVersion, Permission, Role, Source, Status,
-        TemplateStore,
+        Asset, Category, Draft, GarmentTemplate, NewVersion, Permission, PoseSource, Role, Source,
+        Status, TemplateStore, Version,
     },
 };
-use garment_mesh::{camera::View, inspect};
+use garment_mesh::{camera::View, inspect, variant::Fit};
 use rfd::FileDialog;
 use std::{
     collections::HashMap,
@@ -90,7 +91,8 @@ impl Wizard {
     fn load(&mut self, ctx: &egui::Context) {
         if let Some(path) = self.model_file.clone() {
             self.accepted = false;
-            self.model.load(ctx, path, self.normal.clone(), None);
+            self.model
+                .load(ctx, path, self.normal.clone(), None, Fit::default());
             self.model.set_color(self.color);
         }
     }
@@ -157,6 +159,56 @@ struct Attached {
     missing: Option<String>,
     /// Keterangan tentang rujukan template, mis. ada versi lebih baru.
     note: Option<String>,
+    /// Pose yang sedang dimuat (`None` = bawaan).
+    pose: Option<String>,
+    /// Pose project tidak bisa dimuat; yang tampil pose bawaan.
+    pose_warning: Option<String>,
+    /// Pose yang bisa dipilih pada versi ini, termasuk bawaan.
+    options: Vec<PoseOption>,
+    /// Versi terbaru yang menambah pose, bila project memakai versi lebih lama.
+    upgrade: Option<u32>,
+}
+
+struct PoseOption {
+    pose: Option<PoseRef>,
+    label: String,
+    thumbnail: Option<PathBuf>,
+}
+
+/// File yang dibutuhkan untuk menampilkan sebuah project.
+pub struct ModelSource {
+    pub model: PathBuf,
+    pub normal: Option<PathBuf>,
+    pub cache: PathBuf,
+    pub fit: Fit,
+}
+
+fn pose_options(store: &TemplateStore, id: &str, version: &Version) -> Vec<PoseOption> {
+    let mut options = vec![PoseOption {
+        pose: None,
+        label: version.default_pose_label().to_owned(),
+        thumbnail: store
+            .asset(id, version.number, Asset::Thumbnail)
+            .ok()
+            .flatten(),
+    }];
+    for pose in version.poses.iter().filter(|p| p.enabled) {
+        let PoseSource::Variant { thumbnail, .. } = &pose.source;
+        let thumbnail = thumbnail.as_ref().and_then(|name| {
+            let model = store.pose_model(id, version.number, &pose.id).ok()?;
+            Some(model.with_file_name(name))
+        });
+        options.push(PoseOption {
+            pose: Some(PoseRef {
+                id: pose.id.clone(),
+                name: pose.name.clone(),
+                kind: PoseKind::Variant,
+            }),
+            label: pose.name.clone(),
+            thumbnail,
+        });
+    }
+    options
 }
 
 /// Isian admin pada dok detail Library.
@@ -179,6 +231,7 @@ pub struct Studio {
     confirm_delete: Option<String>,
     thumbnails: HashMap<PathBuf, Option<egui::TextureHandle>>,
     wizard: Option<Wizard>,
+    poses: Option<PoseManager>,
     attached: Option<Attached>,
     /// Project baru yang diminta dari Library; diambil oleh aplikasi.
     request: Option<StudioData>,
@@ -205,6 +258,7 @@ impl Studio {
             confirm_delete: None,
             thumbnails: HashMap::new(),
             wizard: None,
+            poses: None,
             attached: None,
             request: None,
             cache: data.join("Cache").join("mesh"),
@@ -225,12 +279,21 @@ impl Studio {
         self.message.take()
     }
 
+    /// Layar admin (impor FBX atau kelola pose) sedang terbuka.
     pub fn wizard_open(&self) -> bool {
-        self.wizard.is_some()
+        self.wizard.is_some() || self.poses.is_some()
+    }
+
+    pub fn wizard_title(&self) -> &'static str {
+        if self.poses.is_some() {
+            "Kelola Pose"
+        } else {
+            "Impor FBX"
+        }
     }
 
     pub fn start_import(&mut self) {
-        if self.admin() && self.wizard.is_none() {
+        if self.admin() && !self.wizard_open() {
             self.wizard = Some(Wizard::new(None));
         }
     }
@@ -265,10 +328,11 @@ impl Studio {
     pub fn status(&self, at: Go) -> String {
         match at {
             Go::Library => format!("{} template", self.entries.len()),
-            Go::Wizard => self
-                .wizard
-                .as_ref()
-                .map_or_else(String::new, |w| STEPS[w.step].to_owned()),
+            Go::Wizard => match (&self.poses, &self.wizard) {
+                (Some(p), _) => format!("Pose · {}", p.name()),
+                (None, Some(w)) => STEPS[w.step].to_owned(),
+                _ => String::new(),
+            },
             Go::Studio => match (self.model.report(), self.model.load_time()) {
                 (Some(r), Some((millis, cached))) => format!(
                     "{} segitiga · {} titik · dimuat {:.1} dtk{}",
@@ -349,27 +413,101 @@ impl Studio {
             .attached
             .as_ref()
             .is_some_and(|a| a.project == project && a.template == template);
+        let pose = data.pose.as_ref().map(|p| p.id.as_str());
         if !current {
             self.attach(ctx, project, data);
+        } else if self
+            .attached
+            .as_ref()
+            .is_some_and(|a| a.missing.is_none() && a.pose.as_deref() != pose)
+        {
+            self.switch_pose(ctx, data);
         }
         self.model.set_color(data.color);
         self.model.set_material(data.material);
         self.model.set_artwork(data.artwork.as_ref());
     }
 
-    fn cache_file(&self, id: &str, version: u32) -> PathBuf {
-        self.cache.join(format!("{id}-v{version}.mesh"))
+    fn cache_file(&self, id: &str, version: u32, pose: Option<&str>) -> PathBuf {
+        let pose = pose.map_or_else(String::new, |p| format!("-{p}"));
+        self.cache.join(format!("{id}-v{version}{pose}.mesh"))
+    }
+
+    fn pose_source(&self, data: &StudioData, pose: Option<&str>) -> anyhow::Result<ModelSource> {
+        let Ok(store) = &self.store else {
+            anyhow::bail!("Library tidak tersedia");
+        };
+        let (id, version) = (data.template_id.as_str(), data.template_version);
+        let normal = store.asset(id, version, Asset::Normal)?;
+        let cache = self.cache_file(id, version, pose);
+        let (model, fit) = match pose {
+            None => {
+                let model = store
+                    .asset(id, version, Asset::Model)?
+                    .ok_or_else(|| anyhow::anyhow!("Versi tidak punya model"))?;
+                (model, Fit::default())
+            }
+            Some(pose) => {
+                let model = store.pose_model(id, version, pose)?;
+                let template = store.get(id)?;
+                let found = template.version(version).and_then(|v| v.pose(pose));
+                let PoseSource::Variant { scale, offset, .. } = found
+                    .ok_or_else(|| anyhow::anyhow!("Pose tidak ada"))?
+                    .source;
+                (model, Fit { scale, offset })
+            }
+        };
+        Ok(ModelSource {
+            model,
+            normal,
+            cache,
+            fit,
+        })
+    }
+
+    /// Sumber model project, atau peringatan dan pose bawaan bila posenya tidak tersedia.
+    fn attach_source(&self, data: &StudioData) -> anyhow::Result<(ModelSource, Option<String>)> {
+        let Some(pose) = &data.pose else {
+            return Ok((self.pose_source(data, None)?, None));
+        };
+        match self.pose_source(data, Some(&pose.id)) {
+            Ok(source) => Ok((source, None)),
+            Err(e) => {
+                let warning = format!(
+                    "Pose “{}” tidak tersedia: {e:#}. Yang tampil pose bawaan; pilihan pose \
+                     di project tidak diubah.",
+                    pose.name
+                );
+                Ok((self.pose_source(data, None)?, Some(warning)))
+            }
+        }
+    }
+
+    fn switch_pose(&mut self, ctx: &egui::Context, data: &StudioData) {
+        let found = self.attach_source(data);
+        let Some(attached) = &mut self.attached else {
+            return;
+        };
+        attached.pose = data.pose.as_ref().map(|p| p.id.clone());
+        match found {
+            Ok((source, warning)) => {
+                attached.pose_warning = warning;
+                self.model.swap(
+                    ctx,
+                    source.model,
+                    source.normal,
+                    Some(source.cache),
+                    source.fit,
+                );
+            }
+            Err(e) => attached.pose_warning = Some(format!("Pose tidak bisa dimuat: {e:#}")),
+        }
     }
 
     fn attach(&mut self, ctx: &egui::Context, project: &str, data: &StudioData) {
         let (id, version) = (data.template_id.as_str(), data.template_version);
-        let found = match &self.store {
-            Ok(store) => store.asset(id, version, Asset::Model).and_then(|model| {
-                let model = model.ok_or_else(|| anyhow::anyhow!("Versi tidak punya model"))?;
-                Ok((model, store.asset(id, version, Asset::Normal)?))
-            }),
-            Err(e) => Err(anyhow::anyhow!("{e}")),
-        };
+        let pose = data.pose.as_ref().map(|p| p.id.clone());
+        let found = self.attach_source(data);
         // Hanya keterangan; template project tidak pernah diganti otomatis.
         let note = self
             .store
@@ -388,19 +526,25 @@ impl Studio {
                     None
                 }
             });
-        // Tab lain dengan template yang sama memakai model yang sudah ada di memori.
-        let loaded =
-            self.attached.as_ref().is_some_and(|a| {
-                a.missing.is_none() && a.template.0 == id && a.template.1 == version
-            }) && !(self.model.empty() && !self.model.loading());
+        // Tab lain dengan template dan pose yang sama memakai model yang sudah ada di memori.
+        let loaded = self.attached.as_ref().is_some_and(|a| {
+            a.missing.is_none() && a.template.0 == id && a.template.1 == version && a.pose == pose
+        }) && !(self.model.empty() && !self.model.loading());
+        let mut pose_warning = None;
         let missing = match found {
-            Ok((model, normal)) => {
+            Ok((source, warning)) => {
                 if loaded {
                     self.model.reuse();
                 } else {
-                    let cached = self.cache_file(id, version);
-                    self.model.load(ctx, model, normal, Some(cached));
+                    self.model.load(
+                        ctx,
+                        source.model,
+                        source.normal,
+                        Some(source.cache),
+                        source.fit,
+                    );
                 }
+                pose_warning = warning;
                 self.view.open_camera(data.camera);
                 None
             }
@@ -420,12 +564,56 @@ impl Studio {
                 ))
             }
         };
+        let (mut options, mut upgrade) = (Vec::new(), None);
+        if let Ok(store) = &self.store {
+            if let Ok(template) = store.get(id) {
+                if let Some(current) = template.version(version) {
+                    options = pose_options(store, id, current);
+                }
+                upgrade = template
+                    .latest()
+                    .filter(|v| v.number > version && !v.poses.is_empty())
+                    .map(|v| v.number);
+            }
+        }
         self.attached = Some(Attached {
             project: project.to_owned(),
             template: (id.to_owned(), version),
             missing,
             note,
+            pose,
+            pose_warning,
+            options,
+            upgrade,
         });
+    }
+
+    /// Pindahkan project ke versi yang punya pose, hanya bila model bawaannya sama persis.
+    fn upgrade(&mut self, data: &mut StudioData, to: u32) {
+        let Ok(store) = &self.store else { return };
+        let read = |version| -> anyhow::Result<Vec<u8>> {
+            let path = store
+                .asset(&data.template_id, version, Asset::Model)?
+                .ok_or_else(|| anyhow::anyhow!("Versi tidak punya model"))?;
+            Ok(std::fs::read(path)?)
+        };
+        match (read(data.template_version), read(to)) {
+            (Ok(a), Ok(b)) if a == b => {
+                data.template_version = to;
+                data.set_pose(None);
+                self.message = Some(format!(
+                    "Project memakai versi {to}. Simpan untuk menyimpan."
+                ));
+            }
+            (Ok(_), Ok(_)) => {
+                self.message = Some(format!(
+                    "Versi {to} memakai model bawaan yang berbeda; project tidak diubah."
+                ));
+            }
+            (Err(e), _) | (_, Err(e)) => {
+                self.message = Some(format!("Versi tidak bisa diperiksa: {e:#}"));
+            }
+        }
     }
 
     /// Gambar kecil project dari tampilan 3D saat ini, bila sudah sesuai pilihan terakhir.
@@ -549,7 +737,7 @@ impl Studio {
             });
             if ui
                 .add_enabled(
-                    self.wizard.is_none(),
+                    self.wizard.is_none() && self.poses.is_none(),
                     egui::Button::new("Versi model baru…"),
                 )
                 .on_disabled_hover_text("Selesaikan atau batalkan impor yang sedang berjalan")
@@ -557,6 +745,30 @@ impl Studio {
             {
                 self.wizard = Some(Wizard::new(Some(entry)));
                 go = Some(Go::Wizard);
+            }
+            if entry.latest().is_some_and(|v| !v.poses.is_empty()) {
+                widgets::muted(
+                    ui,
+                    "Versi model baru tidak membawa pose; impor ulang posenya sesudahnya.",
+                );
+            }
+            if ui
+                .add_enabled(
+                    self.wizard.is_none() && self.poses.is_none(),
+                    egui::Button::new("Kelola pose lengan…"),
+                )
+                .on_disabled_hover_text("Selesaikan atau batalkan impor yang sedang berjalan")
+                .clicked()
+            {
+                if let Ok(store) = &self.store {
+                    match PoseManager::open(store, entry) {
+                        Ok(manager) => {
+                            self.poses = Some(manager);
+                            go = Some(Go::Wizard);
+                        }
+                        Err(e) => self.message = Some(format!("Pose tidak bisa dibuka: {e:#}")),
+                    }
+                }
             }
             if widgets::danger(ui, Icon::Trash, "Hapus template…").clicked() {
                 self.confirm_delete = Some(entry.id.clone());
@@ -740,15 +952,16 @@ impl Studio {
             return;
         }
         if let Ok(store) = &self.store {
-            let versions = self
-                .entries
-                .iter()
-                .find(|t| t.id == id)
-                .map_or_else(Vec::new, |t| t.versions.iter().map(|v| v.number).collect());
             let result = store.delete(&id, |folder| Ok(trash::delete(folder)?));
             if result.is_ok() {
-                for version in versions {
-                    let _ = std::fs::remove_file(self.cache_file(&id, version));
+                for file in std::fs::read_dir(&self.cache)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    if file.file_name().to_string_lossy().starts_with(&id) {
+                        let _ = std::fs::remove_file(file.path());
+                    }
                 }
             }
             self.message = Some(match result {
@@ -776,8 +989,9 @@ impl Studio {
                 return;
             }
         }
-        let view = match (at, &mut self.wizard) {
-            (Go::Wizard, Some(wizard)) => &mut wizard.view,
+        let view = match (at, &mut self.wizard, &mut self.poses) {
+            (Go::Wizard, _, Some(poses)) => &mut poses.view,
+            (Go::Wizard, Some(wizard), None) => &mut wizard.view,
             _ => &mut self.view,
         };
         ui.label("Tampak:");
@@ -808,6 +1022,9 @@ impl Studio {
 
     pub fn set_pan(&mut self, pan: bool) {
         self.view.pan_tool = pan;
+        if let Some(poses) = &mut self.poses {
+            poses.view.pan_tool = pan;
+        }
         if let Some(wizard) = &mut self.wizard {
             wizard.view.pan_tool = pan;
         }
@@ -871,24 +1088,10 @@ impl Studio {
         });
     }
 
-    /// File model, peta normal, dan cache mesh untuk versi template sebuah project.
-    pub fn source(&self, data: &StudioData) -> anyhow::Result<(PathBuf, Option<PathBuf>, PathBuf)> {
-        let Ok(store) = &self.store else {
-            anyhow::bail!("Library tidak tersedia");
-        };
-        let (id, version) = (data.template_id.as_str(), data.template_version);
-        let model = store
-            .asset(id, version, Asset::Model)
-            .ok()
-            .flatten()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Template “{}” versi {version} tidak ada di Library",
-                    data.template_name
-                )
-            })?;
-        let normal = store.asset(id, version, Asset::Normal)?;
-        Ok((model, normal, self.cache_file(id, version)))
+    /// File untuk merender sebuah project persis seperti pose yang dipilihnya.
+    pub fn source(&self, data: &StudioData) -> anyhow::Result<ModelSource> {
+        self.pose_source(data, data.pose.as_ref().map(|p| p.id.as_str()))
+            .map_err(|e| anyhow::anyhow!("Template atau pose tidak tersedia: {e:#}"))
     }
 
     /// Dok kanan Studio 3D. `name` adalah nama project yang sedang disunting.
@@ -921,6 +1124,71 @@ impl Studio {
         go
     }
 
+    fn pose_panel(&mut self, ui: &mut egui::Ui, data: &mut StudioData) {
+        let Some(attached) = &self.attached else {
+            return;
+        };
+        if attached.missing.is_some() {
+            return;
+        }
+        let mut chosen = None;
+        let mut upgrade = None;
+        let active = data.pose.as_ref().map(|p| p.id.as_str());
+        widgets::section(ui, "Pose lengan", true, |ui| {
+            if let Some(warning) = &attached.pose_warning {
+                let color = theme::palette(ui).warning;
+                widgets::note(ui, Icon::Warning, warning, color);
+            }
+            ui.horizontal_wrapped(|ui| {
+                for option in &attached.options {
+                    let selected = option.pose.as_ref().map(|p| p.id.as_str()) == active;
+                    let button = egui::Button::new(&option.label).selected(selected);
+                    let mut response = ui.add(button);
+                    if let Some(path) = &option.thumbnail {
+                        let uri = format!("file://{}", path.display());
+                        response = response.on_hover_ui(|ui| {
+                            let texture =
+                                self.thumbnails.entry(path.clone()).or_insert_with(|| {
+                                    let image = image::open(path).ok()?.thumbnail(256, 256);
+                                    let image = image.to_rgba8();
+                                    let size = [image.width() as usize, image.height() as usize];
+                                    let pixels = egui::ColorImage::from_rgba_unmultiplied(
+                                        size,
+                                        image.as_raw(),
+                                    );
+                                    Some(ui.ctx().load_texture(uri, pixels, Default::default()))
+                                });
+                            if let Some(texture) = texture {
+                                ui.add(
+                                    egui::Image::new(&*texture).max_size(egui::Vec2::splat(160.0)),
+                                );
+                            }
+                        });
+                    }
+                    if response.clicked() && !selected {
+                        chosen = Some(option.pose.clone());
+                    }
+                }
+            });
+            if attached.options.len() < 2 {
+                widgets::muted(ui, "Versi template ini belum punya pose lain.");
+            } else if self.model.loading() {
+                widgets::muted(ui, "Memuat pose…");
+            }
+            if let Some(to) = attached.upgrade {
+                if ui.button(format!("Pakai versi {to} (pose baru)")).clicked() {
+                    upgrade = Some(to);
+                }
+            }
+        });
+        if let Some(pose) = chosen {
+            data.set_pose(pose);
+        }
+        if let Some(to) = upgrade {
+            self.upgrade(data, to);
+        }
+    }
+
     fn project_panel(&mut self, ui: &mut egui::Ui, data: &mut StudioData, name: &mut String) {
         widgets::section(ui, "Project", true, |ui| {
             let label = ui.label("Nama project");
@@ -946,6 +1214,7 @@ impl Studio {
                 }
             }
         });
+        self.pose_panel(ui, data);
         let ready = self.model.model().is_some();
         widgets::section(ui, "Desain", true, |ui| {
             ui.add_enabled_ui(ready, |ui| {
@@ -1038,6 +1307,20 @@ impl Studio {
     // ---- Wizard impor -----------------------------------------------------
 
     pub fn wizard_dock(&mut self, ctx: &egui::Context) -> Option<Go> {
+        if let (Some(poses), Ok(store)) = (&mut self.poses, &self.store) {
+            return match poses.dock(ctx, store) {
+                poses::Outcome::Open => None,
+                outcome => {
+                    if let poses::Outcome::Saved(message) = outcome {
+                        self.message = Some(message);
+                        self.stale = true;
+                        self.edit = None;
+                    }
+                    self.poses = None;
+                    Some(Go::Library)
+                }
+            };
+        }
         let admin = self.admin();
         let Some(wizard) = &mut self.wizard else {
             return None;
@@ -1174,6 +1457,10 @@ impl Studio {
     }
 
     pub fn wizard_canvas(&mut self, ui: &mut egui::Ui) {
+        if let Some(poses) = &mut self.poses {
+            poses.canvas(ui);
+            return;
+        }
         match &mut self.wizard {
             Some(wizard) => wizard.view.studio(ui, &mut wizard.model),
             None => widgets::empty_state(

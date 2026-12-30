@@ -292,8 +292,14 @@ impl Export {
         };
         if job.started.is_none() {
             match studio.source(&job.data) {
-                Ok((model, normal, cache)) => {
-                    self.model.load(ctx, model, normal, Some(cache));
+                Ok(source) => {
+                    self.model.load(
+                        ctx,
+                        source.model,
+                        source.normal,
+                        Some(source.cache),
+                        source.fit,
+                    );
                     job.started = Some(Instant::now());
                 }
                 Err(e) => {
@@ -335,7 +341,9 @@ impl Export {
                 };
                 let height_cm = self.model.model().map_or(70.0, |m| m.size_cm[1]);
                 let height = (height_cm * compose::PER_CM).clamp(0.1, 0.9);
-                let name = format!("{} · {label}", job.name);
+                let pose = job.data.pose.as_ref();
+                let pose = pose.map_or_else(String::new, |p| format!(" — {}", p.name));
+                let name = format!("{} · {label}{pose}", job.name);
                 job.views.pop_front();
                 if job.views.is_empty() {
                     self.jobs.pop_front();

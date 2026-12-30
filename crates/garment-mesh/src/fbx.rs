@@ -41,7 +41,7 @@ pub struct Part {
     pub triangles: usize,
 }
 
-enum Prop {
+pub(crate) enum Prop {
     Text(Vec<u8>),
     Floats(Vec<f64>),
     Ints(Vec<i64>),
@@ -50,23 +50,23 @@ enum Prop {
     Other,
 }
 
-struct Node {
-    name: Vec<u8>,
-    props: Vec<Prop>,
-    children: Vec<Node>,
+pub(crate) struct Node {
+    pub(crate) name: Vec<u8>,
+    pub(crate) props: Vec<Prop>,
+    pub(crate) children: Vec<Node>,
 }
 
 impl Node {
-    fn child(&self, name: &str) -> Option<&Node> {
+    pub(crate) fn child(&self, name: &str) -> Option<&Node> {
         self.children.iter().find(|c| c.name == name.as_bytes())
     }
-    fn floats(&self, name: &str) -> Option<&[f64]> {
+    pub(crate) fn floats(&self, name: &str) -> Option<&[f64]> {
         match self.child(name)?.props.first()? {
             Prop::Floats(v) => Some(v),
             _ => None,
         }
     }
-    fn ints(&self, name: &str) -> Option<&[i64]> {
+    pub(crate) fn ints(&self, name: &str) -> Option<&[i64]> {
         match self.child(name)?.props.first()? {
             Prop::Ints(v) => Some(v),
             _ => None,
@@ -388,7 +388,7 @@ fn geometry(node: &Node, matrix: &Matrix, model: &mut Model) -> Result<bool, Str
 }
 
 /// `Properties70` sebuah objek: nama → nilai angka.
-fn properties(node: &Node) -> HashMap<&[u8], Vec<f64>> {
+pub(crate) fn properties(node: &Node) -> HashMap<&[u8], Vec<f64>> {
     let mut out = HashMap::new();
     let Some(list) = node.child("Properties70") else {
         return out;
@@ -412,7 +412,7 @@ fn properties(node: &Node) -> HashMap<&[u8], Vec<f64>> {
     out
 }
 
-fn id_of(node: &Node) -> Option<i64> {
+pub(crate) fn id_of(node: &Node) -> Option<i64> {
     match node.props.first()? {
         Prop::Int(id) => Some(*id),
         _ => None,
@@ -420,7 +420,7 @@ fn id_of(node: &Node) -> Option<i64> {
 }
 
 /// Nama objek FBX berbentuk `nama\0\x01Kelas`.
-fn name_of(node: &Node) -> String {
+pub(crate) fn name_of(node: &Node) -> String {
     match node.props.get(1) {
         Some(Prop::Text(raw)) => {
             let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
@@ -431,7 +431,7 @@ fn name_of(node: &Node) -> String {
 }
 
 /// Matriks dunia sebuah node `Model`, mengikuti rantai induknya.
-fn world(
+pub(crate) fn world(
     id: i64,
     models: &HashMap<i64, &Node>,
     parent_of: &HashMap<i64, i64>,
@@ -448,8 +448,8 @@ fn world(
     Err("Hierarki node FBX berputar".into())
 }
 
-/// Baca model dari isi file FBX biner.
-pub fn parse(data: &[u8]) -> Result<Model, String> {
+/// Node tingkat atas sebuah file FBX biner.
+pub(crate) fn nodes(data: &[u8]) -> Result<Vec<Node>, String> {
     if !data.starts_with(MAGIC) {
         return Err("Bukan FBX biner. Ekspor ulang sebagai FBX (Binary).".into());
     }
@@ -464,6 +464,12 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
     while let Some(node) = reader.node(0)? {
         top.push(node);
     }
+    Ok(top)
+}
+
+/// Baca model dari isi file FBX biner.
+pub fn parse(data: &[u8]) -> Result<Model, String> {
+    let top = nodes(data)?;
     let section = |name: &str| top.iter().find(|n| n.name == name.as_bytes());
     let objects = section("Objects").ok_or("Tidak ada mesh di dalam file FBX")?;
     let mut models = HashMap::new();
