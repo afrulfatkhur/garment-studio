@@ -2,6 +2,7 @@
 use crate::{
     admin::Admin,
     export::Export,
+    fabrics::FabricScreen,
     icons::Icon,
     projects,
     shell::{self, Command},
@@ -18,6 +19,7 @@ use garment_core::{
     duplicate_file, file_name_for, load, rename_file, studio::Preview, studio::StudioData,
     templates::Role, Autosaver, Pending, Recent, Recovery, Session,
 };
+use garment_mesh::camera::View;
 use garment_pattern::{Library, Template};
 use rfd::FileDialog;
 use std::{
@@ -39,6 +41,7 @@ enum Next {
     Import,
     Projects,
     Export,
+    Fabrics,
     /// Tutup project aktif.
     Close,
     NewStudio(Box<StudioData>),
@@ -98,6 +101,7 @@ enum Screen {
     Templates,
     Designer,
     Export,
+    Fabrics,
 }
 
 pub struct App {
@@ -106,6 +110,7 @@ pub struct App {
     library: Library,
     studio: Studio,
     export: Export,
+    fabric_screen: FabricScreen,
     /// Alat Geser aktif pada kanvas 3D.
     pan_3d: bool,
     screen: Screen,
@@ -191,6 +196,7 @@ impl App {
             library,
             studio: Studio::new(data, if admin { Role::Admin } else { Role::User }),
             export: Export::new(data),
+            fabric_screen: FabricScreen::default(),
             pan_3d: false,
             screen: Screen::Home,
             viewer: Viewer::default(),
@@ -398,6 +404,7 @@ impl App {
                 self.screen = Screen::Studio;
             }
             Next::Projects => self.screen = Screen::Projects,
+            Next::Fabrics => self.screen = Screen::Fabrics,
             Next::Export => {
                 // Model studio dilepas agar render ekspor tidak memakai memori ganda.
                 self.studio.detach();
@@ -775,6 +782,7 @@ impl App {
                 Screen::Templates => "Pattern Library".into(),
                 Screen::Designer => "Pattern Designer".into(),
                 Screen::Export => "Ekspor Gambar".into(),
+                Screen::Fabrics => "Library Kain".into(),
             },
         }
     }
@@ -877,6 +885,7 @@ impl App {
                         entry(ui, true, "Library Template", Action::Switch(Next::Library));
                         entry(ui, true, "Studio 3D", Action::Switch(Next::Studio));
                         if admin {
+                            entry(ui, true, "Library Kain", Action::Switch(Next::Fabrics));
                             entry(ui, true, "Impor model FBX…", Action::Switch(Next::Import));
                         }
                         ui.separator();
@@ -1023,11 +1032,20 @@ impl App {
             Pan,
             Design,
             Guide,
+            Look(View),
         }
         let studio = at == Go::Studio && self.studio.can_fill(Go::Studio);
         let mut tools = vec![vec![
             item(Icon::Orbit, "Putar model (seret)", Pick::Orbit).active(!self.pan_3d),
             item(Icon::Pan, "Geser (seret)", Pick::Pan).active(self.pan_3d),
+            toolbar::menu(
+                Icon::Camera,
+                "Sudut kamera (tekan dan tahan)",
+                crate::studio::LOOKS
+                    .iter()
+                    .map(|&(view, label)| (Pick::Look(view), label))
+                    .collect(),
+            ),
         ]];
         if studio {
             tools.push(vec![
@@ -1040,6 +1058,10 @@ impl App {
             Pick::Orbit | Pick::Pan => {
                 self.pan_3d = matches!(picked, Pick::Pan);
                 self.studio.set_pan(self.pan_3d);
+                None
+            }
+            Pick::Look(view) => {
+                self.studio.look(at, view);
                 None
             }
             Pick::Design => Some(Action::ImportDesign),
@@ -1169,6 +1191,10 @@ impl App {
         }
         if self.welcome_shown() {
             return self.welcome(ctx);
+        }
+        if self.screen == Screen::Fabrics && self.admin.is_some() {
+            self.fabric_screen.show(ctx, &mut self.studio);
+            return None;
         }
         if self.screen == Screen::Export {
             let mut open: Vec<(u64, &Session)> =
@@ -1706,6 +1732,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.export.tick(ctx, &self.studio);
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             if self.admin.as_ref().is_some_and(Admin::is_dirty) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

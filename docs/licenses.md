@@ -11,6 +11,9 @@ lisensi SPDX tiap crate, **bukan** isi file lisensinya. Ini bukan nasihat hukum.
 - SQLite (ikut dikompilasi oleh `libsqlite3-sys`) berstatus public domain.
 - Lisensi MIT, Apache-2.0, BSD, ISC, dan lainnya mewajibkan atribusi.
 
+- Ekspor video memakai `openh264` (kode BSD, dibangun dari sumber). Paten H.264 tidak tercakup lisensi kode; periksa sebelum distribusi komersial.
+- Angka ringkasan di bawah belum menghitung crate yang ditambahkan untuk video (`mp4`, `openh264`, dan turunannya).
+
 ## Belum dilakukan
 - `THIRD_PARTY_NOTICES` berisi teks lisensi lengkap belum dibuat. Wajib sebelum aplikasi didistribusikan.
 - Lisensi Garment Studio sendiri belum ditentukan.
@@ -69,7 +72,9 @@ lisensi SPDX tiap crate, **bukan** isi file lisensinya. Ini bukan nasihat hukum.
 | bumpalo | 3.20.4 | MIT OR Apache-2.0 |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT |
 | bytemuck_derive | 1.12.1 | Zlib OR Apache-2.0 OR MIT |
+| byteorder | 1.5.1 | Unlicense OR MIT |
 | byteorder-lite | 0.1.0 | Unlicense OR MIT |
+| bytes | 1.12.2 | MIT |
 | cc | 1.15.0 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
 | cfg_aliases | 0.2.2 | MIT |
@@ -159,11 +164,18 @@ lisensi SPDX tiap crate, **bukan** isi file lisensinya. Ini bukan nasihat hukum.
 | miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 |
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
 | moxcms | 0.8.2 | BSD-3-Clause OR Apache-2.0 |
+| mp4 | 0.14.0 | MIT |
 | naga | 24.0.0 | MIT OR Apache-2.0 |
+| nasm-rs | 0.3.2 | MIT OR Apache-2.0 |
 | nohash-hasher | 0.2.0 | Apache-2.0 OR MIT |
+| num-bigint | 0.4.8 | MIT OR Apache-2.0 |
+| num-integer | 0.1.47 | MIT OR Apache-2.0 |
+| num-rational | 0.4.2 | MIT OR Apache-2.0 |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
 | once_cell_polyfill | 1.70.2 | MIT OR Apache-2.0 |
+| openh264 | 0.9.10 | BSD-2-Clause |
+| openh264-sys2 | 0.9.10 | BSD-2-Clause |
 | option-ext | 0.2.0 | MPL-2.0 |
 | ordered-float | 4.6.0 | MIT |
 | owned_ttf_parser | 0.25.3 | Apache-2.0 |
@@ -190,6 +202,7 @@ lisensi SPDX tiap crate, **bukan** isi file lisensinya. Ini bukan nasihat hukum.
 | rustc-hash | 1.1.0 | Apache-2.0/MIT |
 | rustc-hash | 2.1.5 | Apache-2.0 OR MIT |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 |
+| same-file | 1.0.6 | Unlicense/MIT |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 |
 | serde * | 1.0.230 | MIT OR Apache-2.0 |
 | serde_core | 1.0.230 | MIT OR Apache-2.0 |
@@ -234,6 +247,7 @@ lisensi SPDX tiap crate, **bukan** isi file lisensinya. Ini bukan nasihat hukum.
 | uuid * | 1.30.0 | Apache-2.0 OR MIT |
 | vcpkg | 0.2.15 | MIT/Apache-2.0 |
 | version_check | 0.9.5 | MIT/Apache-2.0 |
+| walkdir | 2.5.1 | Unlicense/MIT |
 | web-time | 1.1.0 | MIT OR Apache-2.0 |
 | webbrowser | 1.2.8 | MIT OR Apache-2.0 |
 | weezl | 0.1.12 | MIT OR Apache-2.0 |
@@ -241,6 +255,7 @@ lisensi SPDX tiap crate, **bukan** isi file lisensinya. Ini bukan nasihat hukum.
 | wgpu-core | 24.0.5 | MIT OR Apache-2.0 |
 | wgpu-hal | 24.0.4 | MIT OR Apache-2.0 |
 | wgpu-types | 24.0.0 | MIT OR Apache-2.0 |
+| wide | 1.8.0 | Zlib OR Apache-2.0 OR MIT |
 | winapi | 0.3.9 | MIT/Apache-2.0 |
 | winapi-util | 0.1.11 | Unlicense OR MIT |
 | windows | 0.58.0 | MIT OR Apache-2.0 |

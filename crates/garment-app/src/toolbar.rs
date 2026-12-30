@@ -104,6 +104,8 @@ pub struct Item<A> {
     /// `None` = belum tersedia atau tidak berlaku sekarang.
     action: Option<A>,
     active: bool,
+    /// Pilihan yang muncul ke samping bila alat ditekan.
+    flyout: Vec<(A, &'static str)>,
 }
 
 pub fn item<A>(icon: Icon, tip: &'static str, action: A) -> Item<A> {
@@ -112,6 +114,7 @@ pub fn item<A>(icon: Icon, tip: &'static str, action: A) -> Item<A> {
         tip,
         action: Some(action),
         active: false,
+        flyout: Vec::new(),
     }
 }
 
@@ -122,6 +125,7 @@ pub fn unavailable<A>(icon: Icon, tip: &'static str) -> Item<A> {
         tip,
         action: None,
         active: false,
+        flyout: Vec::new(),
     }
 }
 
@@ -130,6 +134,88 @@ impl<A> Item<A> {
         self.active = active;
         self
     }
+}
+
+/// Satu tombol berisi banyak pilihan: tekan (tahan), lalu lepas di atas pilihannya atau klik.
+pub fn menu<A>(icon: Icon, tip: &'static str, flyout: Vec<(A, &'static str)>) -> Item<A> {
+    Item {
+        icon,
+        tip,
+        action: None,
+        active: false,
+        flyout,
+    }
+}
+
+/// Lama tahan sampai daftar pilihan muncul tanpa harus melepas tombol.
+const HOLD: f64 = 0.25;
+
+fn show_flyout<A: Copy>(
+    ui: &mut egui::Ui,
+    button: &egui::Response,
+    entries: &[(A, &'static str)],
+) -> Option<A> {
+    // Tanda segitiga kecil: tombol ini menyimpan pilihan lain.
+    let corner = button.rect.right_bottom() - egui::vec2(3.0, 3.0);
+    let color = ui.visuals().text_color();
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![
+            corner,
+            corner - egui::vec2(6.0, 0.0),
+            corner - egui::vec2(0.0, 6.0),
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
+    let id = button.id.with("flyout");
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    if button.clicked() {
+        open = true;
+    }
+    if button.is_pointer_button_down_on() {
+        let held = ui.input(|i| i.time - i.pointer.press_start_time().unwrap_or(i.time));
+        if held >= HOLD {
+            open = true;
+        } else {
+            ui.ctx().request_repaint();
+        }
+    }
+    let mut chosen = None;
+    if open {
+        let (released, pressed, pointer, escape) = ui.input(|i| {
+            (
+                i.pointer.any_released(),
+                i.pointer.any_pressed(),
+                i.pointer.interact_pos(),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        let area = egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(button.rect.right_top() + egui::vec2(6.0, 0.0))
+            .constrain(true)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(190.0);
+                    for &(action, label) in entries {
+                        let size = egui::vec2(ui.available_width(), 26.0);
+                        let row = ui.add(egui::Button::new(label).min_size(size));
+                        // Lepas di atas baris setelah menahan tombol kamera.
+                        let dropped = released && pointer.is_some_and(|p| row.rect.contains(p));
+                        if row.clicked() || dropped {
+                            chosen = Some(action);
+                        }
+                    }
+                });
+            });
+        let outside = pressed
+            && pointer.is_some_and(|p| !area.response.rect.contains(p) && !button.rect.contains(p));
+        if chosen.is_some() || outside || escape {
+            open = false;
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, open));
+    chosen
 }
 
 /// Bingkai toolbar, menu, dan status bar.
@@ -183,16 +269,19 @@ pub fn rail<A: Copy>(ctx: &egui::Context, groups: &[Vec<Item<A>>]) -> Option<A> 
                     for row in group.chunks(columns) {
                         ui.horizontal(|ui| {
                             for item in row {
-                                let clicked = widgets::tool_button(
+                                let response = widgets::tool_button(
                                     ui,
                                     Size::Tool,
                                     item.icon,
                                     item.tip,
-                                    item.action.is_some(),
+                                    item.action.is_some() || !item.flyout.is_empty(),
                                     item.active,
-                                )
-                                .clicked();
-                                if clicked {
+                                );
+                                if !item.flyout.is_empty() {
+                                    if let Some(action) = show_flyout(ui, &response, &item.flyout) {
+                                        chosen = Some(action);
+                                    }
+                                } else if response.clicked() {
                                     chosen = item.action;
                                 }
                             }

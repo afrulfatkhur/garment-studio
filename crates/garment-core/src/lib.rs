@@ -1,5 +1,6 @@
 //! Domain, format `.gstudio`, sesi project, dan penyimpanan lokal. Tidak bergantung pada UI.
 mod autosave;
+pub mod fabrics;
 mod file;
 mod recent;
 mod recovery;

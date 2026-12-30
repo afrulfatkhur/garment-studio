@@ -5,6 +5,7 @@ use crate::{
     model::ModelView,
     studio::Studio,
     theme,
+    video::{Backdrop, Video},
     view3d::View3d,
     widgets,
 };
@@ -24,11 +25,15 @@ const RENDER_SIDE: u32 = 3072;
 /// Sisi latar terpanjang; lebih besar dari ini diperkecil.
 const CANVAS_LIMIT: u32 = 6000;
 const PREVIEW_LIMIT: u32 = 2048;
-const VIEWS: [(View, &str); 4] = [
+const VIEWS: [(View, &str); 8] = [
     (View::Front, "Depan"),
     (View::Back, "Belakang"),
     (View::Side, "Samping kiri"),
     (View::OtherSide, "Samping kanan"),
+    (View::FrontLeft, "3/4 depan kiri"),
+    (View::FrontRight, "3/4 depan kanan"),
+    (View::BackLeft, "3/4 belakang kiri"),
+    (View::BackRight, "3/4 belakang kanan"),
 ];
 
 struct Job {
@@ -63,7 +68,7 @@ pub struct Export {
     items: Vec<Item>,
     selected: Option<usize>,
     drag: Option<Drag>,
-    views: [bool; 4],
+    views: [bool; 8],
     background: Option<Picture>,
     color: [u8; 3],
     transparent_png: bool,
@@ -72,6 +77,7 @@ pub struct Export {
     /// Gambar catatan terakhir, dibuat ulang hanya bila isinya berubah.
     note_texture: Option<(Note, [u32; 2], [u32; 2], TextureHandle)>,
     quality: u8,
+    video: Video,
     saving: Option<mpsc::Receiver<Result<String, String>>>,
     message: String,
 }
@@ -203,7 +209,7 @@ impl Export {
             items: Vec::new(),
             selected: None,
             drag: None,
-            views: [true, true, false, false],
+            views: [true, true, false, false, false, false, false, false],
             background: None,
             color: [232, 234, 238],
             transparent_png: false,
@@ -211,6 +217,7 @@ impl Export {
             note: Note::default(),
             note_texture: None,
             quality: 92,
+            video: Video::default(),
             saving: None,
             message: String::new(),
         }
@@ -377,6 +384,7 @@ impl Export {
             }
         }
         self.model.set_color(job.data.color);
+        self.model.set_catalog(studio.catalog());
         self.model.set_material(job.data.material.clone());
         self.model.set_artwork(job.data.artwork.as_ref());
         let Some(&index) = job.views.front() else {
@@ -471,6 +479,11 @@ impl Export {
         self.message = "Menyimpan…".into();
     }
 
+    /// Video tetap dikerjakan walau pengguna pindah layar.
+    pub fn tick(&mut self, ctx: &egui::Context, studio: &Studio) {
+        self.video.work(ctx, studio);
+    }
+
     /// `open` adalah project 3D pada tab yang sedang terbuka.
     pub fn show(&mut self, ctx: &egui::Context, studio: &Studio, open: &[(String, &StudioData)]) {
         if let Some(receive) = &self.saving {
@@ -490,7 +503,7 @@ impl Export {
             .default_width(280.0)
             .width_range(250.0..=380.0)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui));
+                egui::ScrollArea::vertical().show(ui, |ui| self.settings(ui, open));
             });
         let fill = theme::of(ctx.style().visuals.dark_mode).canvas;
         egui::CentralPanel::default()
@@ -566,7 +579,16 @@ impl Export {
         });
     }
 
-    fn settings(&mut self, ui: &mut egui::Ui) {
+    fn settings(&mut self, ui: &mut egui::Ui, open: &[(String, &StudioData)]) {
+        widgets::section(ui, "Video animasi (MP4)", true, |ui| {
+            let (picture, color) = (
+                self.background.as_ref().map(|p| p.image.clone()),
+                self.color,
+            );
+            self.video.ui(ui, open, move || {
+                picture.map_or(Backdrop::Color(color), Backdrop::Picture)
+            });
+        });
         widgets::section(ui, "Latar", true, |ui| {
             if widgets::button(ui, Icon::ImportImage, "Unggah latar…").clicked() {
                 self.pick_background(ui.ctx());

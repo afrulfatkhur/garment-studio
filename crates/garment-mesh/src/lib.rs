@@ -8,6 +8,7 @@ pub mod fbx;
 pub mod garment;
 pub mod guide;
 pub mod inspect;
+pub mod panels;
 pub mod pose;
 pub mod region;
 pub mod rig;

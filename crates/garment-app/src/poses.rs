@@ -174,7 +174,6 @@ impl PoseManager {
             material: version.material.clone().unwrap_or_default(),
             maps: Maps {
                 normal: store.asset(id, version.number, Asset::Normal)?,
-                roughness: store.asset(id, version.number, Asset::Roughness)?,
             },
             base_path,
             base: Arc::default(),

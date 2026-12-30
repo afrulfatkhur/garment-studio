@@ -19,6 +19,9 @@ ab_glyph = "0.2"
 resvg = { version = "0.45.1", default-features = false }
 hayro = "0.10"
 lopdf = "0.35.0"
+# H.264 dibangun dari sumber (BSD) dan dibungkus MP4 untuk ekspor video.
+openh264 = "0.9.10"
+mp4 = "0.14.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"

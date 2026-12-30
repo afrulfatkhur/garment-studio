@@ -2,15 +2,19 @@
 //! Yang tersimpan adalah data project; `ModelView` hanya cerminannya di memori dan GPU.
 use crate::{view3d, viewer};
 use eframe::{egui, egui_wgpu::RenderState, wgpu};
-use garment_core::studio::{Artwork, Material};
+use garment_core::{
+    fabrics::{Fabric, Fabrics},
+    studio::{Artwork, FabricLayer, Material},
+};
 use garment_mesh::variant::Fit;
 use garment_mesh::{
     cache, fbx,
     guide::{self, Guide},
     inspect::{self, Report},
-    region, stitch,
+    panels, stitch,
 };
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{mpsc, Arc},
     time::Instant,
@@ -21,12 +25,41 @@ const MAX_SIDE: u32 = 4096;
 const PREVIEW_SIDE: u32 = 2048;
 pub const MAX_FILE_BYTES: u64 = 400 << 20;
 
-/// Peta kain milik template.
+/// Peta milik model itu sendiri (jahitan dan lipatan yang dipanggang pada layout UV).
 #[derive(Clone, Default)]
 pub struct Maps {
     pub normal: Option<PathBuf>,
+}
+
+/// Kain dari library beserta lokasi filenya.
+#[derive(Clone)]
+pub struct FabricFiles {
+    pub fabric: Fabric,
+    pub normal: Option<PathBuf>,
     pub roughness: Option<PathBuf>,
 }
+
+pub type Catalog = Arc<HashMap<String, FabricFiles>>;
+
+pub fn catalog(library: &Fabrics) -> anyhow::Result<Catalog> {
+    let files = library.all()?.into_iter().map(|fabric| {
+        let (normal, roughness) = library.files(&fabric);
+        let entry = FabricFiles {
+            fabric,
+            normal,
+            roughness,
+        };
+        (entry.fabric.id.clone(), entry)
+    });
+    Ok(Arc::new(files.collect()))
+}
+
+/// Sisi tiap lapisan kain di GPU.
+const FABRIC_SIDE: u32 = 1024;
+const MAX_FABRICS: usize = panels::MAX_PANELS;
+
+/// Mipmap satu kain: R,G arah normal; B kekasaran.
+type Weave = Arc<Vec<image::RgbaImage>>;
 
 /// Kekuatan tonjolan saat gambar abu-abu diubah menjadi peta normal.
 const HEIGHT_DEPTH: f32 = 4.0;
@@ -34,10 +67,8 @@ const HEIGHT_DEPTH: f32 = 4.0;
 const SHADER: &str = "
 struct Frame {
     view: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32>,
-    // (ukuran motif, depan, belakang, lengan)
-    normal_place: vec4<f32>, rough_place: vec4<f32>,
-    // x: kekuatan peta roughness
-    extra: vec4<f32>,
+    // Per panel: (lapisan kain atau -1, ukuran motif, ketebalan, kilap)
+    panels: array<vec4<f32>, 8>,
     // Warna benang linear per kelompok; w = 1 bila dipakai.
     stitch: array<vec4<f32>, 4>,
 }
@@ -46,28 +77,23 @@ struct Frame {
 @group(1) @binding(1) var design_sampler: sampler;
 @group(2) @binding(0) var bump: texture_2d<f32>;
 @group(2) @binding(1) var bump_sampler: sampler;
-@group(3) @binding(0) var rough: texture_2d<f32>;
-@group(3) @binding(1) var rough_sampler: sampler;
+@group(3) @binding(0) var weaves: texture_2d_array<f32>;
+@group(3) @binding(1) var weave_sampler: sampler;
 struct Out {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) world: vec3<f32>,
-    @location(3) @interpolate(flat) region: u32,
+    @location(3) @interpolate(flat) tag: u32,
 }
 @vertex fn vs(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>,
               @location(2) uv: vec2<f32>, @location(3) tag: u32) -> Out {
     return Out(frame.view * vec4<f32>(position, 1.0), normal, uv, position, tag);
 }
-fn enabled(place: vec4<f32>, region: u32) -> f32 {
-    if region == 0u { return place.y; }
-    if region == 1u { return place.z; }
-    return place.w;
-}
 @fragment fn fs(in: Out) -> @location(0) vec4<f32> {
     var color = textureSample(design, design_sampler, in.uv).rgb;
-    let region = in.region & 255u;
-    let group = in.region >> 8u;
+    let panel_id = in.tag & 255u;
+    let group = in.tag >> 8u;
     var thread = false;
     if group > 0u {
         let chosen = frame.stitch[group - 1u];
@@ -76,15 +102,18 @@ fn enabled(place: vec4<f32>, region: u32) -> f32 {
             thread = true;
         }
     }
-    let normal_uv = in.uv / frame.normal_place.x;
-    let sampled = textureSample(bump, bump_sampler, normal_uv).xyz * 2.0 - 1.0;
-    let strength = frame.light.w * enabled(frame.normal_place, region);
-    // Benang berwarna sendiri tidak memakai peta kain.
+    var panel = vec4<f32>(-1.0, 1.0, 0.0, 0.0);
+    if panel_id < 8u {
+        panel = frame.panels[panel_id];
+    }
+    let sampled = textureSample(bump, bump_sampler, in.uv).xyz * 2.0 - 1.0;
+    let weave = textureSample(weaves, weave_sampler, in.uv / panel.y, i32(max(panel.x, 0.0)));
+    let cloth = f32(panel.x >= 0.0 && !thread);
+    // Benang berwarna sendiri tidak memakai peta apa pun.
+    let detail = sampled.xy * frame.light.w + (weave.xy * 2.0 - 1.0) * panel.z * cloth;
     let tangent_normal = select(
-        vec3<f32>(sampled.xy * strength, sampled.z), vec3<f32>(0.0, 0.0, 1.0), thread);
-    let mapped = textureSample(rough, rough_sampler, in.uv / frame.rough_place.x).r;
-    let roughness = mix(
-        frame.eye.w, mapped, frame.extra.x * enabled(frame.rough_place, region));
+        vec3<f32>(detail, sampled.z), vec3<f32>(0.0, 0.0, 1.0), thread);
+    let roughness = mix(frame.eye.w, weave.z, panel.w * cloth);
     let view = normalize(frame.eye.xyz - in.world);
     var n = normalize(in.normal);
     if dot(n, view) < 0.0 {
@@ -129,12 +158,10 @@ struct Loaded {
     report: Report,
     /// Mipmap peta normal; dibuang setelah diunggah ke GPU.
     bump: Vec<image::RgbaImage>,
-    rough: Vec<image::RgbaImage>,
-    /// Bagian pakaian tiap titik; lihat `garment_mesh::region`.
-    regions: Vec<u8>,
+    /// Panel tiap titik; lihat `garment_mesh::panels`.
+    panels: panels::Panels,
     stitches: stitch::Stitches,
     has_normal: bool,
-    has_roughness: bool,
     /// Peta normal dibuat dari gambar abu-abu.
     converted: bool,
     bounds: ([f32; 3], [f32; 3]),
@@ -159,7 +186,20 @@ struct Mesh {
     count: u32,
     pipeline: wgpu::RenderPipeline,
     bump: wgpu::BindGroup,
-    rough: wgpu::BindGroup,
+}
+
+/// Kain yang sudah ada di GPU; urutan `ids` adalah urutan lapisan.
+struct Weaves {
+    ids: Vec<String>,
+    /// Kain yang punya peta roughness.
+    glossy: Vec<bool>,
+    bind: wgpu::BindGroup,
+}
+
+struct WeaveJob {
+    ids: Vec<String>,
+    layers: Vec<(Weave, bool)>,
+    error: Option<String>,
 }
 
 #[derive(Default)]
@@ -173,6 +213,11 @@ pub struct ModelView {
     decoded: Option<(String, Arc<image::RgbaImage>)>,
     color: Option<[u8; 3]>,
     material: Material,
+    catalog: Catalog,
+    weaves: Option<Weaves>,
+    weaving: Option<mpsc::Receiver<WeaveJob>>,
+    /// Kain yang sudah dibaca, agar mengganti pilihan tidak membaca ulang file.
+    woven: HashMap<String, (Weave, bool)>,
     mesh: Option<Mesh>,
     pipeline: Option<wgpu::RenderPipeline>,
     texture: Option<wgpu::BindGroup>,
@@ -283,17 +328,8 @@ fn load(path: PathBuf, maps: Maps, cached: Option<PathBuf>, fit: Fit) -> Result<
         None => image::RgbaImage::from_pixel(1, 1, image::Rgba([128, 128, 255, 255])),
     };
     let bump = box_mipmaps(bump);
-    let has_roughness = maps.roughness.is_some();
-    let rough = match &maps.roughness {
-        Some(p) => {
-            let gray = image::imageops::grayscale(&open_map(p, "Peta roughness")?);
-            image::DynamicImage::ImageLuma8(gray).into_rgba8()
-        }
-        None => image::RgbaImage::from_pixel(1, 1, image::Rgba([128, 128, 128, 255])),
-    };
-    let rough = box_mipmaps(rough);
-    let regions = region::regions(&model);
     let stitches = stitch::detect(&model);
+    let panels = panels::panels(&model, &stitches);
     let mut lo = [f32::MAX; 3];
     let mut hi = [f32::MIN; 3];
     for p in &model.positions {
@@ -314,16 +350,139 @@ fn load(path: PathBuf, maps: Maps, cached: Option<PathBuf>, fit: Fit) -> Result<
         model,
         report,
         bump,
-        rough,
-        regions,
+        panels,
         stitches,
         has_normal,
-        has_roughness,
         converted,
         bounds: (lo, hi),
         from_cache,
         millis,
         guide,
+    })
+}
+
+/// Gabungkan peta normal dan roughness satu kain menjadi satu lapisan.
+fn weave(files: &FabricFiles) -> Result<(Weave, bool), String> {
+    let side = FABRIC_SIDE;
+    let fit = |image: image::RgbaImage| {
+        image::imageops::resize(&image, side, side, image::imageops::FilterType::Triangle)
+    };
+    let name = &files.fabric.name;
+    let normal = match &files.normal {
+        Some(p) => {
+            let image = fit(open_map(p, name)?);
+            Some(if is_normal_map(&image) {
+                image
+            } else {
+                normal_from_height(&image)
+            })
+        }
+        None => None,
+    };
+    let rough = match &files.roughness {
+        Some(p) => Some(image::imageops::grayscale(&fit(open_map(p, name)?))),
+        None => None,
+    };
+    let layer = image::RgbaImage::from_fn(side, side, |x, y| {
+        let [r, g] = normal.as_ref().map_or([128, 128], |n| {
+            let p = n.get_pixel(x, y).0;
+            [p[0], p[1]]
+        });
+        let b = rough.as_ref().map_or(128, |m| m.get_pixel(x, y).0[0]);
+        image::Rgba([r, g, b, 255])
+    });
+    Ok((Arc::new(box_mipmaps(layer)), rough.is_some()))
+}
+
+/// Semua kain dalam satu tekstur berlapis; tanpa kain diisi satu lapisan datar.
+fn upload_weaves(
+    state: &RenderState,
+    layout: &wgpu::BindGroupLayout,
+    layers: &[(Weave, bool)],
+) -> wgpu::BindGroup {
+    let flat = image::RgbaImage::from_pixel(1, 1, image::Rgba([128, 128, 128, 255]));
+    let fallback = [(Arc::new(vec![flat]), false)];
+    let layers = if layers.is_empty() {
+        &fallback[..]
+    } else {
+        layers
+    };
+    let levels = layers[0].0.len();
+    let size = wgpu::Extent3d {
+        width: layers[0].0[0].width(),
+        height: layers[0].0[0].height(),
+        depth_or_array_layers: layers.len() as u32,
+    };
+    let texture = state.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("kain"),
+        size,
+        mip_level_count: levels as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (layer, (images, _)) in layers.iter().enumerate() {
+        for (level, image) in images.iter().enumerate().take(levels) {
+            let (w, h) = image.dimensions();
+            state.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                image.as_raw(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let sampler = repeat_sampler(state);
+    state.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("kain"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&sampler),
+            },
+        ],
+    })
+}
+
+/// Peta kain berulang, jadi penyampelnya berbeda dari tekstur desain.
+fn repeat_sampler(state: &RenderState) -> wgpu::Sampler {
+    state.device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("peta"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Linear,
+        anisotropy_clamp: 8,
+        ..Default::default()
     })
 }
 
@@ -520,8 +679,10 @@ impl ModelView {
     /// `revision` terus naik agar gambar lama di layar tidak dianggap masih berlaku.
     pub fn clear(&mut self) {
         let pipeline = self.pipeline.take();
+        let catalog = std::mem::take(&mut self.catalog);
         *self = Self {
             pipeline,
+            catalog,
             revision: self.revision + 1,
             ..Self::default()
         };
@@ -571,8 +732,122 @@ impl ModelView {
         self.loaded.as_ref().is_some_and(|l| l.has_normal)
     }
 
-    pub fn has_roughness(&self) -> bool {
-        self.loaded.as_ref().is_some_and(|l| l.has_roughness)
+    /// Panel pakaian pada model, sesuai material FBX.
+    pub fn panels(&self) -> &[String] {
+        self.loaded.as_ref().map_or(&[], |l| &l.panels.names)
+    }
+
+    pub fn set_catalog(&mut self, catalog: Catalog) {
+        if !Arc::ptr_eq(&self.catalog, &catalog) {
+            self.catalog = catalog;
+            self.revision += 1;
+        }
+    }
+
+    /// Kain yang dipakai material dan ada di library, berurutan agar stabil.
+    fn wanted_weaves(&self) -> Vec<String> {
+        let own = self.material.panels.iter().filter_map(|p| p.layer.as_ref());
+        let mut ids: Vec<String> = self
+            .material
+            .fabric
+            .iter()
+            .chain(own)
+            .map(|l| l.fabric.clone())
+            .filter(|id| self.catalog.contains_key(id))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids.truncate(MAX_FABRICS);
+        ids
+    }
+
+    /// Nilai shader tiap panel: (lapisan atau -1, ukuran, ketebalan, kilap).
+    pub fn panel_uniform(&self) -> [[f32; 4]; panels::MAX_PANELS] {
+        let mut out = [[-1.0, 1.0, 0.0, 0.0]; panels::MAX_PANELS];
+        let Some(weaves) = &self.weaves else {
+            return out;
+        };
+        for (slot, name) in out.iter_mut().zip(self.panels()) {
+            let found = self
+                .material
+                .layer_for(name)
+                .and_then(|layer: &FabricLayer| {
+                    let at = weaves.ids.iter().position(|id| *id == layer.fabric)?;
+                    Some((at, layer))
+                });
+            if let Some((at, layer)) = found {
+                let gloss = if weaves.glossy[at] { layer.gloss } else { 0.0 };
+                *slot = [at as f32, layer.scale, layer.strength, gloss];
+            }
+        }
+        out
+    }
+
+    /// Siapkan kain di thread latar bila pilihannya berubah.
+    fn prepare_weaves(&mut self, ctx: &egui::Context, state: &RenderState) {
+        let Some(pipeline) = self.mesh.as_ref().map(|m| m.pipeline.clone()) else {
+            return;
+        };
+        if let Some(receive) = &self.weaving {
+            match receive.try_recv() {
+                Ok(job) => {
+                    for (id, layer) in job.ids.iter().zip(&job.layers) {
+                        self.woven.insert(id.clone(), layer.clone());
+                    }
+                    let layout = pipeline.get_bind_group_layout(3);
+                    self.weaves = Some(Weaves {
+                        glossy: job.layers.iter().map(|l| l.1).collect(),
+                        bind: upload_weaves(state, &layout, &job.layers),
+                        ids: job.ids,
+                    });
+                    if job.error.is_some() {
+                        self.message = job.error;
+                    }
+                    self.weaving = None;
+                    self.revision += 1;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.weaving = None;
+                    self.message = Some("Kain gagal diproses".into());
+                }
+            }
+        }
+        let wanted = self.wanted_weaves();
+        if self.weaves.as_ref().is_some_and(|w| w.ids == wanted) {
+            return;
+        }
+        let cached: Vec<_> = wanted
+            .iter()
+            .map(|id| (self.woven.get(id).cloned(), self.catalog.get(id).cloned()))
+            .collect();
+        let (send, receive) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut error = None;
+            let layers = cached
+                .into_iter()
+                .map(|(done, files)| {
+                    if let Some(done) = done {
+                        return done;
+                    }
+                    let result = files.ok_or("Kain tidak ditemukan".to_owned());
+                    result.and_then(|f| weave(&f)).unwrap_or_else(|e| {
+                        error = Some(e);
+                        let flat = image::Rgba([128, 128, 128, 255]);
+                        let blank = image::RgbaImage::from_pixel(FABRIC_SIDE, FABRIC_SIDE, flat);
+                        (Arc::new(box_mipmaps(blank)), false)
+                    })
+                })
+                .collect();
+            let _ = send.send(WeaveJob {
+                ids: wanted,
+                layers,
+                error,
+            });
+            ctx.request_repaint();
+        });
+        self.weaving = Some(receive);
     }
 
     pub fn set_material(&mut self, material: Material) {
@@ -610,6 +885,8 @@ impl ModelView {
                 self.loaded = Some(loaded);
                 // Mesh GPU dibuat ulang dari model baru.
                 self.mesh = None;
+                self.weaves = None;
+                self.weaving = None;
                 self.refit = !std::mem::take(&mut self.swapping);
                 self.revision += 1;
             }
@@ -637,17 +914,7 @@ impl ModelView {
             return false;
         };
         if self.mesh.is_none() && !loaded.bump.is_empty() {
-            // Peta kain berulang, jadi penyampelnya berbeda dari tekstur desain.
-            let repeat = state.device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("peta"),
-                address_mode_u: wgpu::AddressMode::Repeat,
-                address_mode_v: wgpu::AddressMode::Repeat,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::FilterMode::Linear,
-                anisotropy_clamp: 8,
-                ..Default::default()
-            });
+            let repeat = repeat_sampler(state);
             let start = Instant::now();
             let model = &loaded.model;
             let mut vertices = Vec::with_capacity(model.positions.len() * 36);
@@ -659,8 +926,9 @@ impl ModelView {
                 for v in values {
                     vertices.extend(v.to_le_bytes());
                 }
-                // Byte bawah: bagian pakaian; byte berikutnya: kelompok jahitan.
-                let tag = u32::from(loaded.regions[i]) | u32::from(loaded.stitches.vertex[i]) << 8;
+                // Byte bawah: panel; byte berikutnya: kelompok jahitan.
+                let tag =
+                    u32::from(loaded.panels.vertex[i]) | u32::from(loaded.stitches.vertex[i]) << 8;
                 vertices.extend(tag.to_le_bytes());
             }
             let indices: Vec<u8> = model.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
@@ -671,7 +939,6 @@ impl ModelView {
             }
             let format = wgpu::TextureFormat::Rgba8Unorm;
             let bump = std::mem::take(&mut loaded.bump);
-            let rough = std::mem::take(&mut loaded.rough);
             let pipeline = self
                 .pipeline
                 .get_or_insert_with(|| pipeline(state, frame, texture_layout))
@@ -682,7 +949,6 @@ impl ModelView {
                 count: model.indices.len() as u32,
                 pipeline,
                 bump: view3d::upload(state, texture_layout, &repeat, &bump, format),
-                rough: view3d::upload(state, texture_layout, &repeat, &rough, format),
             });
             log::info!(
                 "Unggah mesh dan peta normal: {} ms, perkiraan {} MB di GPU",
@@ -728,6 +994,7 @@ impl ModelView {
                 }
             }
         }
+        self.prepare_weaves(ctx, state);
         // Satu pekerjaan sekaligus: menyeret pemilih warna tidak menumpuk thread.
         if self.building.is_none() && self.built.as_ref() != Some(&wanted) {
             let (send, receive) = mpsc::channel();
@@ -739,23 +1006,28 @@ impl ModelView {
             });
             self.building = Some(receive);
         }
-        self.mesh.is_some() && self.texture.is_some()
+        self.mesh.is_some() && self.texture.is_some() && self.weaves.is_some()
     }
 
     /// Tekstur yang tampil sudah sesuai pilihan terakhir.
     pub fn settled(&self) -> bool {
         self.built.as_ref() == Some(&self.wanted())
+            && self
+                .weaves
+                .as_ref()
+                .is_none_or(|w| w.ids == self.wanted_weaves())
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, frame: &wgpu::BindGroup) {
-        let (Some(mesh), Some(design)) = (&self.mesh, &self.texture) else {
+        let (Some(mesh), Some(design), Some(weaves)) = (&self.mesh, &self.texture, &self.weaves)
+        else {
             return;
         };
         pass.set_pipeline(&mesh.pipeline);
         pass.set_bind_group(0, frame, &[]);
         pass.set_bind_group(1, design, &[]);
         pass.set_bind_group(2, &mesh.bump, &[]);
-        pass.set_bind_group(3, &mesh.rough, &[]);
+        pass.set_bind_group(3, &weaves.bind, &[]);
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..mesh.count, 0, 0..1);
@@ -805,9 +1077,30 @@ fn pipeline(
         label: Some("model"),
         source: wgpu::ShaderSource::Wgsl(SHADER.into()),
     });
+    let weaves = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("kain"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[frame, texture, texture, texture],
+        bind_group_layouts: &[frame, texture, texture, &weaves],
         push_constant_ranges: &[],
     });
     let attributes = wgpu::vertex_attr_array![

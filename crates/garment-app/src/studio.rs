@@ -1,7 +1,7 @@
 //! Library template 3D, wizard impor FBX (admin), dan ruang kerja Studio 3D.
 use crate::{
     icons::Icon,
-    model::{self, Maps, ModelView},
+    model::{self, Catalog, Maps, ModelView},
     poses::{self, PoseManager},
     theme, uvexport,
     view3d::{self, View3d},
@@ -9,8 +9,9 @@ use crate::{
 };
 use eframe::egui::{self, Color32, RichText};
 use garment_core::{
+    fabrics::Fabrics,
     studio::{
-        Artwork, MapPlacement, Material, PoseKind, PoseRef, StudioData, MAP_SCALE, MAX_ARTWORK,
+        Artwork, FabricLayer, Material, PoseKind, PoseRef, StudioData, MAP_SCALE, MAX_ARTWORK,
         MAX_ARTWORK_SIDE, MAX_NORMAL_STRENGTH,
     },
     templates::{
@@ -55,7 +56,6 @@ struct Wizard {
     description: String,
     model_file: Option<PathBuf>,
     normal: Option<PathBuf>,
-    roughness: Option<PathBuf>,
     base_color: Option<PathBuf>,
     pattern: Option<PathBuf>,
     thumbnail: Option<PathBuf>,
@@ -78,7 +78,6 @@ impl Wizard {
             description: update.map_or_else(String::new, |t| t.description.clone()),
             model_file: None,
             normal: None,
-            roughness: None,
             base_color: None,
             pattern: None,
             thumbnail: None,
@@ -108,7 +107,6 @@ impl Wizard {
     fn maps(&self) -> Maps {
         Maps {
             normal: self.normal.clone(),
-            roughness: self.roughness.clone(),
         }
     }
 
@@ -140,7 +138,6 @@ impl Wizard {
         let mut assets = vec![(Asset::Model, Source::File(self.model_file.clone()?))];
         for (asset, path) in [
             (Asset::Normal, &self.normal),
-            (Asset::Roughness, &self.roughness),
             (Asset::BaseColor, &self.base_color),
             (Asset::Pattern, &self.pattern),
         ] {
@@ -262,6 +259,8 @@ pub struct Studio {
     cache: PathBuf,
     view: View3d,
     model: ModelView,
+    fabrics: Fabrics,
+    catalog: Catalog,
     /// Tampilan Studio: 2D (UV), keduanya, atau 3D.
     mode: view3d::Mode,
     message: Option<String>,
@@ -270,7 +269,14 @@ pub struct Studio {
 impl Studio {
     pub fn new(data: &Path, role: Role) -> Self {
         let store = TemplateStore::open(&data.join("Library"), role).map_err(|e| format!("{e:#}"));
+        let fabrics = Fabrics::new(&data.join("Fabrics"), role);
+        let catalog = model::catalog(&fabrics).unwrap_or_else(|e| {
+            log::warn!("{e:#}");
+            Catalog::default()
+        });
         Self {
+            fabrics,
+            catalog,
             store,
             entries: Vec::new(),
             broken: Vec::new(),
@@ -290,6 +296,22 @@ impl Studio {
             model: ModelView::default(),
             mode: view3d::Mode::Model,
             message: None,
+        }
+    }
+
+    pub fn fabrics(&self) -> &Fabrics {
+        &self.fabrics
+    }
+
+    pub fn catalog(&self) -> Catalog {
+        self.catalog.clone()
+    }
+
+    /// Dipanggil setelah library kain berubah.
+    pub fn reload_fabrics(&mut self) {
+        match model::catalog(&self.fabrics) {
+            Ok(catalog) => self.catalog = catalog,
+            Err(e) => self.message = Some(format!("{e:#}")),
         }
     }
 
@@ -418,6 +440,7 @@ impl Studio {
             version.default_color,
         );
         data.material = version.material.clone().unwrap_or_default();
+        data.material.fabric = self.fabrics.default_layer();
         self.request = Some(data);
         Ok(())
     }
@@ -450,6 +473,7 @@ impl Studio {
             self.switch_pose(ctx, data);
         }
         self.model.set_color(data.color);
+        self.model.set_catalog(self.catalog.clone());
         self.model.set_material(data.material.clone());
         self.model.set_artwork(data.artwork.as_ref());
     }
@@ -466,7 +490,6 @@ impl Studio {
         let (id, version) = (data.template_id.as_str(), data.template_version);
         let maps = Maps {
             normal: store.asset(id, version, Asset::Normal)?,
-            roughness: store.asset(id, version, Asset::Roughness)?,
         };
         let cache = self.cache_file(id, version, pose);
         let (model, fit) = match pose {
@@ -1018,23 +1041,7 @@ impl Studio {
                 return;
             }
         }
-        let view = match (at, &mut self.wizard, &mut self.poses) {
-            (Go::Wizard, _, Some(poses)) => &mut poses.view,
-            (Go::Wizard, Some(wizard), None) => &mut wizard.view,
-            _ => &mut self.view,
-        };
-        ui.label("Tampak:");
-        for (value, label) in [
-            (View::Front, "Depan"),
-            (View::Back, "Belakang"),
-            (View::Side, "Kiri"),
-            (View::OtherSide, "Kanan"),
-        ] {
-            if ui.button(label).clicked() {
-                view.view(value);
-            }
-        }
-        ui.separator();
+        let view = self.camera_view(at);
         if widgets::icon_button(ui, Icon::ZoomOut, "Perkecil", true, false).clicked() {
             view.zoom(0.8);
         }
@@ -1047,6 +1054,23 @@ impl Studio {
         if widgets::icon_button(ui, Icon::CameraReset, "Atur ulang kamera", true, false).clicked() {
             view.reset();
         }
+    }
+
+    /// Kamera yang sedang tampil: pose, wizard, atau project.
+    fn camera_view(&mut self, at: Go) -> &mut View3d {
+        match (at, &mut self.wizard, &mut self.poses) {
+            (Go::Wizard, _, Some(poses)) => &mut poses.view,
+            (Go::Wizard, Some(wizard), None) => &mut wizard.view,
+            _ => &mut self.view,
+        }
+    }
+
+    pub fn look(&mut self, at: Go, view: View) {
+        // Memilih sudut kamera berarti ingin melihat model, bukan hanya layout UV.
+        if at == Go::Studio && self.mode == view3d::Mode::Pattern {
+            self.mode = view3d::Mode::Model;
+        }
+        self.camera_view(at).view(view);
     }
 
     pub fn set_pan(&mut self, pan: bool) {
@@ -1291,10 +1315,10 @@ impl Studio {
                 widgets::muted(ui, format!("R{r} G{g} B{b} · atau klik palet"));
             });
         });
-        let (normal, roughness) = (self.model.has_normal(), self.model.has_roughness());
-        widgets::section(ui, "Material", true, |ui| {
-            material_controls(ui, &mut data.material, normal, roughness);
-            widgets::muted(ui, "Preset jenis kain belum tersedia.");
+        let has_normal = self.model.has_normal();
+        let panels = self.model.panels().to_vec();
+        widgets::section(ui, "Kain", true, |ui| {
+            fabric_controls(ui, &mut data.material, &self.catalog, &panels, has_normal);
         });
         let stitches = self.model.stitches().to_vec();
         if !self.model.empty() {
@@ -1573,7 +1597,6 @@ fn step(ui: &mut egui::Ui, wizard: &mut Wizard) {
                 if let Some(path) = &wizard.model_file {
                     // Peta yang diekspor CLO di sebelah model langsung diusulkan.
                     wizard.normal = model::map_beside(path, "_normal");
-                    wizard.roughness = model::map_beside(path, "_roughness");
                     if wizard.name.is_empty() {
                         wizard.name = path
                             .file_stem()
@@ -1600,28 +1623,24 @@ fn step(ui: &mut egui::Ui, wizard: &mut Wizard) {
             widgets::muted(ui, "Semua opsional. Disalin ke folder template.");
             if file_row(
                 ui,
-                "Peta normal",
+                "Peta normal model (jahitan & lipatan)",
                 &mut wizard.normal,
                 Asset::Normal.extensions(),
             ) {
                 wizard.reload_maps(ui.ctx());
             }
-            if file_row(
+            widgets::muted(
                 ui,
-                "Peta roughness",
-                &mut wizard.roughness,
-                Asset::Roughness.extensions(),
-            ) {
-                // Peta yang baru dipilih langsung terlihat.
-                wizard.material.roughness_strength =
-                    if wizard.roughness.is_some() { 1.0 } else { 0.0 };
-                wizard.reload_maps(ui.ctx());
-            }
-            let (normal, roughness) = (wizard.normal.is_some(), wizard.roughness.is_some());
-            if normal || roughness {
-                widgets::section(ui, "Atur peta kain", true, |ui| {
-                    material_controls(ui, &mut wizard.material, normal, roughness);
-                });
+                "Hanya peta bawaan file 3D. Motif kain tidak ditempel di sini, tetapi diimpor \
+                 di Library Kain.",
+            );
+            if wizard.normal.is_some() {
+                percent(
+                    ui,
+                    &mut wizard.material.normal_strength,
+                    MAX_NORMAL_STRENGTH,
+                    "Ketebalan detail",
+                );
                 wizard.model.set_material(wizard.material.clone());
             }
             file_row(
@@ -1739,28 +1758,6 @@ fn step(ui: &mut egui::Ui, wizard: &mut Wizard) {
     }
 }
 
-/// Ukuran motif dan bagian yang memakai satu peta.
-fn placement_controls(ui: &mut egui::Ui, place: &mut MapPlacement) {
-    let mut scale = place.scale * 100.0;
-    let slider = egui::Slider::new(
-        &mut scale,
-        MAP_SCALE.start() * 100.0..=MAP_SCALE.end() * 100.0,
-    )
-    .logarithmic(true)
-    .fixed_decimals(0)
-    .suffix("%")
-    .text("Ukuran motif");
-    if ui.add(slider).changed() {
-        place.scale = (scale / 100.0).clamp(*MAP_SCALE.start(), *MAP_SCALE.end());
-    }
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Aktif di");
-        ui.checkbox(&mut place.front, "Depan");
-        ui.checkbox(&mut place.back, "Belakang");
-        ui.checkbox(&mut place.sleeve, "Lengan");
-    });
-}
-
 fn percent(ui: &mut egui::Ui, value: &mut f32, max: f32, label: &str) {
     let mut shown = *value * 100.0;
     let slider = egui::Slider::new(&mut shown, 0.0..=max * 100.0)
@@ -1772,32 +1769,177 @@ fn percent(ui: &mut egui::Ui, value: &mut f32, max: f32, label: &str) {
     }
 }
 
-/// Pengaturan peta kain; dipakai saat impor template dan di project.
-fn material_controls(ui: &mut egui::Ui, m: &mut Material, normal: bool, roughness: bool) {
-    if normal {
-        widgets::title(ui, "Peta normal (tonjolan kain)");
-        percent(ui, &mut m.normal_strength, MAX_NORMAL_STRENGTH, "Ketebalan");
-        ui.push_id("normal", |ui| placement_controls(ui, &mut m.normal_place));
-        ui.add_space(4.0);
+/// Ukuran motif (skala logaritmik), ketebalan, dan kilap satu kain.
+fn layer_controls(ui: &mut egui::Ui, layer: &mut FabricLayer, glossy: bool) {
+    let mut scale = layer.scale * 100.0;
+    let range = MAP_SCALE.start() * 100.0..=MAP_SCALE.end() * 100.0;
+    let slider = egui::Slider::new(&mut scale, range)
+        .logarithmic(true)
+        .max_decimals(1)
+        .suffix("%")
+        .text("Ukuran motif");
+    if ui.add(slider).changed() {
+        layer.scale = (scale / 100.0).clamp(*MAP_SCALE.start(), *MAP_SCALE.end());
     }
-    if roughness {
-        widgets::title(ui, "Peta roughness (kilap kain)");
-        percent(ui, &mut m.roughness_strength, 1.0, "Ketebalan");
-        ui.push_id("roughness", |ui| {
-            placement_controls(ui, &mut m.roughness_place)
-        });
-        ui.add_space(4.0);
-    }
-    percent(ui, &mut m.roughness, 1.0, "Kekasaran dasar");
-    // Warna jahitan punya panel dan reset sendiri.
-    let fabric = Material {
-        stitches: m.stitches.clone(),
-        ..Material::default()
-    };
-    if *m != fabric && ui.button("Kembalikan bawaan").clicked() {
-        *m = fabric;
+    percent(ui, &mut layer.strength, MAX_NORMAL_STRENGTH, "Ketebalan");
+    if glossy {
+        percent(ui, &mut layer.gloss, 1.0, "Kilap kain");
     }
 }
+
+/// Pilihan satu panel: ikut semua panel, tanpa kain, atau kain sendiri.
+#[derive(Clone, PartialEq)]
+enum Choice {
+    Shared,
+    None,
+    Fabric(String),
+}
+
+/// Daftar kain; `shared` menambahkan pilihan "Ikut semua panel".
+fn fabric_box(
+    ui: &mut egui::Ui,
+    catalog: &Catalog,
+    current: &Choice,
+    shared: bool,
+) -> Option<Choice> {
+    let name = |id: &str| {
+        catalog.get(id).map_or_else(
+            || "Kain tidak ditemukan".to_owned(),
+            |f| f.fabric.name.clone(),
+        )
+    };
+    let text = match current {
+        Choice::Shared => "Ikut semua panel".to_owned(),
+        Choice::None => "Tanpa kain".to_owned(),
+        Choice::Fabric(id) => name(id),
+    };
+    let mut list: Vec<_> = catalog.values().filter(|f| !f.fabric.archived).collect();
+    list.sort_by_key(|f| f.fabric.name.to_lowercase());
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt("fabric")
+        .selected_text(text)
+        .width(150.0)
+        .show_ui(ui, |ui| {
+            let mut option = |ui: &mut egui::Ui, value: Choice, label: &str| {
+                if ui.selectable_label(*current == value, label).clicked() {
+                    chosen = Some(value);
+                }
+            };
+            if shared {
+                option(ui, Choice::Shared, "Ikut semua panel");
+            }
+            option(ui, Choice::None, "Tanpa kain");
+            for files in &list {
+                let value = Choice::Fabric(files.fabric.id.clone());
+                option(ui, value, &files.fabric.name);
+            }
+        });
+    chosen.filter(|c| c != current)
+}
+
+fn glossy(catalog: &Catalog, layer: &FabricLayer) -> bool {
+    catalog
+        .get(&layer.fabric)
+        .is_some_and(|f| f.roughness.is_some())
+}
+
+fn fabric_controls(
+    ui: &mut egui::Ui,
+    material: &mut Material,
+    catalog: &Catalog,
+    panels: &[String],
+    has_normal: bool,
+) {
+    if catalog.values().all(|f| f.fabric.archived) {
+        widgets::muted(
+            ui,
+            "Library kain masih kosong. Admin mengimpornya lewat Template → Library Kain.",
+        );
+    }
+    widgets::title(ui, "Semua panel");
+    let current = match &material.fabric {
+        Some(layer) => Choice::Fabric(layer.fabric.clone()),
+        None => Choice::None,
+    };
+    ui.push_id("all", |ui| {
+        if let Some(choice) = fabric_box(ui, catalog, &current, false) {
+            material.fabric = match choice {
+                Choice::Fabric(id) => catalog.get(&id).map(|f| f.fabric.layer()),
+                _ => None,
+            };
+        }
+        if let Some(layer) = &mut material.fabric {
+            let glossy = glossy(catalog, layer);
+            layer_controls(ui, layer, glossy);
+        }
+    });
+    ui.add_space(6.0);
+    widgets::title(ui, "Per panel");
+    for panel in panels {
+        ui.push_id(panel, |ui| {
+            let own = material.panel(panel).map(|p| p.layer.clone());
+            let current = match &own {
+                None => Choice::Shared,
+                Some(None) => Choice::None,
+                Some(Some(layer)) => Choice::Fabric(layer.fabric.clone()),
+            };
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(104.0, 20.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(104.0);
+                        ui.add(egui::Label::new(panel).truncate());
+                    },
+                );
+                if let Some(choice) = fabric_box(ui, catalog, &current, true) {
+                    let layer = match choice {
+                        Choice::Shared => None,
+                        Choice::None => Some(None),
+                        Choice::Fabric(id) => Some(catalog.get(&id).map(|f| f.fabric.layer())),
+                    };
+                    material.set_panel(panel, layer);
+                }
+            });
+            if let Some(Some(mut layer)) = material.panel(panel).map(|p| p.layer.clone()) {
+                let glossy = glossy(catalog, &layer);
+                ui.indent("own", |ui| layer_controls(ui, &mut layer, glossy));
+                material.set_panel_layer(panel, layer);
+            }
+        });
+    }
+    ui.add_space(6.0);
+    widgets::title(ui, "Model");
+    if has_normal {
+        percent(
+            ui,
+            &mut material.normal_strength,
+            MAX_NORMAL_STRENGTH,
+            "Detail jahitan",
+        );
+    }
+    percent(ui, &mut material.roughness, 1.0, "Kekasaran dasar");
+    // Warna jahitan punya panel dan reset sendiri.
+    let plain = Material {
+        stitches: material.stitches.clone(),
+        ..Material::default()
+    };
+    if *material != plain && ui.button("Lepas semua pengaturan kain").clicked() {
+        *material = plain;
+    }
+}
+
+pub const LOOKS: [(View, &str); 9] = [
+    (View::Front, "Depan"),
+    (View::Back, "Belakang"),
+    (View::Side, "Samping kiri"),
+    (View::OtherSide, "Samping kanan"),
+    (View::FrontLeft, "3/4 depan kiri"),
+    (View::FrontRight, "3/4 depan kanan"),
+    (View::BackLeft, "3/4 belakang kiri"),
+    (View::BackRight, "3/4 belakang kanan"),
+    (View::Top, "Atas"),
+];
 
 const THREADS: [(&str, [u8; 3]); 5] = [
     ("Putih", [245, 245, 245]),

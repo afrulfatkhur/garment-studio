@@ -40,6 +40,11 @@ pub enum View {
     /// Sisi berlawanan dari `Side`.
     OtherSide,
     Top,
+    /// Tampak serong tiga perempat; "kiri" sama artinya dengan `Side`.
+    FrontLeft,
+    FrontRight,
+    BackLeft,
+    BackRight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -102,6 +107,10 @@ impl Camera {
             View::Side => (std::f32::consts::FRAC_PI_2, 0.0),
             View::OtherSide => (-std::f32::consts::FRAC_PI_2, 0.0),
             View::Top => (0.0, 1.55),
+            View::FrontLeft => (std::f32::consts::FRAC_PI_4, 0.08),
+            View::FrontRight => (-std::f32::consts::FRAC_PI_4, 0.08),
+            View::BackLeft => (3.0 * std::f32::consts::FRAC_PI_4, 0.08),
+            View::BackRight => (-3.0 * std::f32::consts::FRAC_PI_4, 0.08),
         };
     }
 
@@ -112,6 +121,17 @@ impl Camera {
         let radius = (dot(d, d).sqrt() / 2.0).max(50.0);
         let half = (FOV / 2.0).tan() * aspect.clamp(0.1, 1.0);
         self.distance = radius / half.atan().sin();
+    }
+
+    /// Untuk model yang diputar pada sumbu tegak: pas dari sudut mana pun, lebih rapat daripada
+    /// [`Camera::fit`] karena tidak memakai bola pembungkus.
+    pub fn fit_turning(&mut self, lo: Vec3, hi: Vec3, aspect: f32) {
+        self.target = scale(add(lo, hi), 0.5);
+        let d = sub(hi, lo);
+        let radius = (d[0].hypot(d[2]) / 2.0).max(50.0);
+        let half = (FOV / 2.0).tan();
+        let needed = (d[1] / 2.0 / half).max(radius / (half * aspect.max(0.1)));
+        self.distance = 1.1 * needed + radius;
     }
 
     pub fn pixels_per_mm(&self, height_px: f32) -> f32 {
@@ -171,8 +191,40 @@ mod tests {
         assert!(c.eye()[2] < c.target[2]);
         c.view(View::Side);
         assert!(c.eye()[0] > c.target[0]);
+        for (view, x, z) in [
+            (View::FrontLeft, 1.0, 1.0),
+            (View::FrontRight, -1.0, 1.0),
+            (View::BackLeft, 1.0, -1.0),
+            (View::BackRight, -1.0, -1.0),
+        ] {
+            c.view(view);
+            assert!((c.eye()[0] - c.target[0]) * x > 0.0, "{view:?}");
+            assert!((c.eye()[2] - c.target[2]) * z > 0.0, "{view:?}");
+        }
         c.view(View::Top);
         assert!(c.eye()[1] > c.target[1] + c.distance * 0.99);
+    }
+
+    #[test]
+    fn turning_fit_keeps_the_box_on_screen() {
+        let (lo, hi) = ([-350.0, -750.0, -130.0], [350.0, 0.0, 130.0]);
+        for aspect in [0.5625, 1.0, 1.7778] {
+            let mut c = Camera {
+                pitch: 0.05,
+                ..Camera::default()
+            };
+            c.fit_turning(lo, hi, aspect);
+            for step in 0..36 {
+                c.yaw = step as f32 * std::f32::consts::TAU / 36.0;
+                let m = c.view_projection(aspect);
+                for corner in 0..8 {
+                    let p =
+                        std::array::from_fn(|a| if corner >> a & 1 == 0 { lo[a] } else { hi[a] });
+                    let p = project(&m, p);
+                    assert!(p[0].abs() < 1.0 && p[1].abs() < 1.0, "{aspect} {p:?}");
+                }
+            }
+        }
     }
 
     #[test]

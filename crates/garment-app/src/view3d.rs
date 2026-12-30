@@ -8,7 +8,6 @@ use eframe::{
     wgpu,
 };
 use garment_core::studio::{CameraState, SavedView};
-use garment_mesh::stitch;
 use garment_mesh::{
     camera::{self, Camera, Vec3, View},
     cloth::Fabric,
@@ -17,6 +16,7 @@ use garment_mesh::{
     service::{GarmentService, Lod},
     solid::{self, SurfaceMesh},
 };
+use garment_mesh::{panels, stitch};
 use garment_pattern::{
     assembly::{assemble, Assembly, Role},
     Template,
@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// Kamera, cahaya, material, dan empat warna benang.
-const UNIFORM_FLOATS: usize = 36 + 4 * stitch::MAX_GROUPS;
+const UNIFORM_FLOATS: usize = 24 + 4 * panels::MAX_PANELS + 4 * stitch::MAX_GROUPS;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub const SAMPLES: u32 = 4;
 /// Float per titik: posisi, normal, warna, UV desain, koordinat pola (mm).
@@ -314,7 +314,8 @@ fn saved_view(view: View) -> Option<SavedView> {
         View::Back => Some(SavedView::Back),
         View::Side => Some(SavedView::Left),
         View::OtherSide => Some(SavedView::Right),
-        View::Top => None,
+        // Tampak serong tidak disimpan sebagai sudut baku; posisi kameranya tetap tersimpan.
+        View::Top | View::FrontLeft | View::FrontRight | View::BackLeft | View::BackRight => None,
     }
 }
 
@@ -738,21 +739,7 @@ impl Gpu {
             let material = model.material();
             uniform[19] = material.normal_strength;
             uniform[23] = material.roughness;
-            for place in [material.normal_place, material.roughness_place] {
-                let on = |b: bool| if b { 1.0 } else { 0.0 };
-                uniform.extend([
-                    place.scale,
-                    on(place.front),
-                    on(place.back),
-                    on(place.sleeve),
-                ]);
-            }
-            let rough = if model.has_roughness() {
-                material.roughness_strength
-            } else {
-                0.0
-            };
-            uniform.extend([rough, 0.0, 0.0, 0.0]);
+            uniform.extend(model.panel_uniform().into_iter().flatten());
             for group in model.stitches() {
                 match material.stitch(&group.name) {
                     Some([r, g, b]) => {
@@ -1014,6 +1001,27 @@ impl View3d {
         view: View,
         side: u32,
     ) -> Option<Result<image::RgbaImage, String>> {
+        let camera = |model: &ModelView| {
+            let mut camera = Camera::default();
+            camera.view(view);
+            if let Some((lo, hi)) = model.bounds() {
+                camera.fit(lo, hi, 1.0);
+            }
+            camera
+        };
+        let image = self.render_frame(ctx, model, [side, side], camera)?;
+        Some(image.and_then(|i| crop(&i).ok_or_else(|| "Hasil render kosong".into())))
+    }
+
+    /// Render satu bingkai berukuran `size` dengan latar tembus. `camera` dipanggil setelah
+    /// model siap, sehingga boleh memakai batasnya.
+    pub fn render_frame(
+        &mut self,
+        ctx: &egui::Context,
+        model: &mut ModelView,
+        size: [u32; 2],
+        camera: impl FnOnce(&ModelView) -> Camera,
+    ) -> Option<Result<image::RgbaImage, String>> {
         if self.gpu.is_none() {
             let state: Option<RenderState> = ctx.data(|d| d.get_temp(egui::Id::new("gpu")));
             let Some(state) = state else {
@@ -1039,16 +1047,10 @@ impl View3d {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
             return None;
         }
-        let side = side.clamp(
-            256,
-            gpu.state.device.limits().max_texture_dimension_2d.min(4096),
-        );
-        let mut camera = Camera::default();
-        camera.view(view);
-        if let Some((lo, hi)) = model.bounds() {
-            camera.fit(lo, hi, 1.0);
-        }
-        gpu.resize([side, side]);
+        let limit = gpu.state.device.limits().max_texture_dimension_2d.min(4096);
+        let size = size.map(|side| side.clamp(256, limit));
+        let camera = camera(model);
+        gpu.resize(size);
         gpu.render(&camera, Color32::TRANSPARENT, 0.0, Some(model));
         // Tampilan layar harus digambar ulang setelah target dipakai untuk ekspor.
         self.drawn.clear();
@@ -1056,7 +1058,7 @@ impl View3d {
             return Some(Err("Hasil render tidak bisa dibaca dari GPU".into()));
         };
         unpremultiply(&mut image);
-        Some(crop(&image).ok_or_else(|| "Hasil render kosong".into()))
+        Some(Ok(image))
     }
 
     /// Tampilan 2D: tekstur desain menurut layout UV, dengan garis tepi polanya.

@@ -28,22 +28,48 @@ pub enum Mapping {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Material {
-    /// 0 mematikan peta normal, 1 sesuai aslinya.
+    /// Kekuatan peta normal milik model (jahitan dan lipatan); 0 mematikan, 1 sesuai aslinya.
     pub normal_strength: f32,
     /// 0 mengilap, 1 kusam.
     pub roughness: f32,
-    /// Ukuran motif dan bagian yang memakai peta normal.
-    #[serde(default, skip_serializing_if = "MapPlacement::is_default")]
-    pub normal_place: MapPlacement,
-    /// Ukuran motif dan bagian yang memakai peta roughness.
-    #[serde(default, skip_serializing_if = "MapPlacement::is_default")]
-    pub roughness_place: MapPlacement,
-    /// 0 hanya memakai `roughness`, 1 penuh mengikuti peta roughness.
-    #[serde(default)]
-    pub roughness_strength: f32,
+    /// Kain untuk semua panel; `None` tanpa motif kain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fabric: Option<FabricLayer>,
+    /// Panel yang tidak mengikuti `fabric`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub panels: Vec<PanelFabric>,
     /// Warna benang untuk kelompok jahitan tertentu. Kelompok yang tidak disebut mengikuti kain.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stitches: Vec<StitchColor>,
+}
+
+/// Satu kain dari library beserta pengaturannya.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FabricLayer {
+    /// Id kain di library.
+    pub fabric: String,
+    /// Ukuran motif; 1 berarti satu gambar menutup seluruh layout UV.
+    pub scale: f32,
+    /// Ketebalan tonjolan.
+    pub strength: f32,
+    /// Seberapa kuat peta roughness kain dipakai.
+    pub gloss: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PanelFabric {
+    pub panel: String,
+    /// `None`: panel ini sengaja tanpa kain.
+    pub layer: Option<FabricLayer>,
+}
+
+impl FabricLayer {
+    pub fn is_valid(&self) -> bool {
+        self.fabric.len() <= 64
+            && MAP_SCALE.contains(&self.scale)
+            && (0.0..=MAX_NORMAL_STRENGTH).contains(&self.strength)
+            && (0.0..=1.0).contains(&self.gloss)
+    }
 }
 
 /// Warna benang satu material atau mesh jahitan, dikenali dari namanya.
@@ -54,48 +80,55 @@ pub struct StitchColor {
 }
 
 const MAX_STITCHES: usize = 16;
-
-/// Cara sebuah peta kain dipasang di model.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MapPlacement {
-    /// Ukuran motif; 1 berarti satu gambar menutup seluruh layout UV.
-    pub scale: f32,
-    pub front: bool,
-    pub back: bool,
-    pub sleeve: bool,
-}
+const MAX_PANELS: usize = 32;
 
 pub const MAP_SCALE: std::ops::RangeInclusive<f32> = 0.01..=4.0;
 pub const MAX_NORMAL_STRENGTH: f32 = 3.0;
-
-impl Default for MapPlacement {
-    fn default() -> Self {
-        Self {
-            scale: 1.0,
-            front: true,
-            back: true,
-            sleeve: true,
-        }
-    }
-}
-
-impl MapPlacement {
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-}
 
 impl Material {
     pub fn is_valid(&self) -> bool {
         (0.0..=MAX_NORMAL_STRENGTH).contains(&self.normal_strength)
             && (0.0..=1.0).contains(&self.roughness)
-            && (0.0..=1.0).contains(&self.roughness_strength)
-            && [self.normal_place, self.roughness_place]
+            && self.panels.len() <= MAX_PANELS
+            && self
+                .panels
                 .iter()
-                .all(|p| MAP_SCALE.contains(&p.scale))
+                .filter_map(|p| p.layer.as_ref())
+                .chain(&self.fabric)
+                .all(FabricLayer::is_valid)
+            && self.panels.iter().all(|p| p.panel.len() <= 256)
             && self.stitches.len() <= MAX_STITCHES
             && self.stitches.iter().all(|s| s.name.len() <= 256)
+    }
+
+    /// Kain yang berlaku pada sebuah panel.
+    pub fn layer_for(&self, panel: &str) -> Option<&FabricLayer> {
+        match self.panel(panel) {
+            Some(own) => own.layer.as_ref(),
+            None => self.fabric.as_ref(),
+        }
+    }
+
+    pub fn panel(&self, panel: &str) -> Option<&PanelFabric> {
+        self.panels.iter().find(|p| p.panel == panel)
+    }
+
+    /// `None`: ikut kain semua panel. `Some(None)`: tanpa kain.
+    pub fn set_panel(&mut self, panel: &str, layer: Option<Option<FabricLayer>>) {
+        self.panels.retain(|p| p.panel != panel);
+        if let Some(layer) = layer {
+            self.panels.push(PanelFabric {
+                panel: panel.to_owned(),
+                layer,
+            });
+        }
+    }
+
+    /// Ganti pengaturan kain panel tanpa mengubah urutan daftar.
+    pub fn set_panel_layer(&mut self, panel: &str, layer: FabricLayer) {
+        if let Some(own) = self.panels.iter_mut().find(|p| p.panel == panel) {
+            own.layer = Some(layer);
+        }
     }
 
     pub fn stitch(&self, name: &str) -> Option<[u8; 3]> {
@@ -127,9 +160,8 @@ impl Default for Material {
         Self {
             normal_strength: 1.0,
             roughness: 0.5,
-            normal_place: MapPlacement::default(),
-            roughness_place: MapPlacement::default(),
-            roughness_strength: 0.0,
+            fabric: None,
+            panels: Vec::new(),
             stitches: Vec::new(),
         }
     }
