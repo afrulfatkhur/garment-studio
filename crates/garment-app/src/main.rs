@@ -23,6 +23,7 @@ mod transform;
 mod uvexport;
 mod view3d;
 mod viewer;
+mod welcome;
 mod widgets;
 
 use anyhow::{Context as _, Result};

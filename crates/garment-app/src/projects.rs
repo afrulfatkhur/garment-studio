@@ -22,6 +22,10 @@ struct Row {
     texture: Option<egui::TextureHandle>,
 }
 
+/// Ukuran tetap tiap gambar kecil, termasuk teks di bawahnya.
+pub const TILE: egui::Vec2 = egui::vec2(204.0, 200.0);
+const PICTURE: f32 = 144.0;
+
 /// Ringkasan dibaca ulang hanya bila file berubah.
 #[derive(Default)]
 pub struct Rows(HashMap<PathBuf, Row>);
@@ -48,6 +52,107 @@ impl Rows {
             );
         }
         &self.0[path]
+    }
+
+    /// Satu gambar kecil di Welcome Screen. Klik membuka, klik kanan untuk operasi lain.
+    pub fn tile(&mut self, ui: &mut egui::Ui, path: &Path, fallback: &str) -> Option<Command> {
+        let mut command = None;
+        let exists = path.exists();
+        let row = self.row(ui.ctx(), path);
+        let readable = row.summary.is_some();
+        let name = row
+            .summary
+            .as_ref()
+            .map_or(fallback, |s| s.name.as_str())
+            .to_owned();
+        let age = row.summary.as_ref().and_then(|s| {
+            let at = UNIX_EPOCH + Duration::from_secs(s.updated_at);
+            (s.updated_at > 0).then(|| ago(at.elapsed().unwrap_or_default()))
+        });
+        let texture = row.texture.clone();
+        let p = theme::palette(ui);
+        let (rect, response) = ui.allocate_exact_size(TILE, egui::Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return None;
+        }
+        let picture = egui::Rect::from_min_size(rect.min, egui::vec2(TILE.x, PICTURE));
+        ui.painter()
+            .rect_filled(picture, 2, Color32::from_rgb(224, 225, 228));
+        if let Some(texture) = &texture {
+            let full = texture.size_vec2();
+            let scale = (picture.width() / full.x).min(picture.height() / full.y);
+            let inner = egui::Rect::from_center_size(picture.center(), full * scale);
+            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+            ui.painter().image(texture.id(), inner, uv, Color32::WHITE);
+        } else {
+            let at = egui::Rect::from_center_size(picture.center(), egui::vec2(40.0, 40.0));
+            let gray = Color32::from_rgb(120, 122, 128);
+            crate::icons::paint(ui.painter(), at, Icon::Library, gray);
+        }
+        if response.hovered() || response.has_focus() {
+            let ring = egui::Stroke::new(2.0_f32, p.accent);
+            ui.painter()
+                .rect_stroke(picture, 2, ring, egui::StrokeKind::Outside);
+        }
+        let location = path
+            .parent()
+            .map_or_else(String::new, |f| f.display().to_string());
+        let (status, color) = if !exists {
+            ("File tidak ditemukan".to_owned(), p.warning)
+        } else if !readable {
+            ("File rusak".to_owned(), p.error)
+        } else {
+            (
+                age.map_or_else(String::new, |a| format!("Diubah {a}")),
+                p.muted,
+            )
+        };
+        let text = egui::Rect::from_min_max(picture.left_bottom() + egui::vec2(0.0, 4.0), rect.max);
+        let column = egui::Layout::top_down(egui::Align::Min);
+        let mut below = ui.new_child(egui::UiBuilder::new().max_rect(text).layout(column));
+        below.spacing_mut().item_spacing.y = 0.0;
+        let title = RichText::new(&name).family(theme::semibold());
+        below.add(egui::Label::new(title).truncate().selectable(false));
+        let small = |text: &str, color| RichText::new(text).small().color(color);
+        below.add(
+            egui::Label::new(small(&location, p.muted))
+                .truncate()
+                .selectable(false),
+        );
+        below.add(egui::Label::new(small(&status, color)).selectable(false));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
+        let response = response.on_hover_text(format!(
+            "{}\nKlik untuk membuka · klik kanan untuk opsi lain",
+            path.display()
+        ));
+        if response.clicked() && exists {
+            command = Some(Command::Open(path.to_path_buf()));
+        }
+        response.context_menu(|ui| {
+            let mut entry = |ui: &mut egui::Ui, on: bool, label: &str, value: Command| {
+                if ui.add_enabled(on, egui::Button::new(label)).clicked() {
+                    command = Some(value);
+                    ui.close_menu();
+                }
+            };
+            let own = || path.to_path_buf();
+            entry(ui, exists, "Buka", Command::Open(own()));
+            entry(
+                ui,
+                exists && readable,
+                "Ganti nama",
+                Command::Rename(own(), name.clone()),
+            );
+            entry(
+                ui,
+                exists && readable,
+                "Duplikat",
+                Command::Duplicate(own()),
+            );
+            entry(ui, exists, "Hapus", Command::Delete(own()));
+            entry(ui, true, "Keluarkan dari daftar", Command::Forget(own()));
+        });
+        command
     }
 
     /// Satu baris project. `fallback` dipakai bila file tidak terbaca.

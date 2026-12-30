@@ -171,7 +171,7 @@ impl PoseManager {
             version: version.number,
             color: version.default_color,
             default_name: version.default_pose_label().to_owned(),
-            material: version.material.unwrap_or_default(),
+            material: version.material.clone().unwrap_or_default(),
             maps: Maps {
                 normal: store.asset(id, version.number, Asset::Normal)?,
                 roughness: store.asset(id, version.number, Asset::Roughness)?,
@@ -206,7 +206,7 @@ impl PoseManager {
             self.loaded = true;
         }
         self.model.set_color(self.color);
-        self.model.set_material(self.material);
+        self.model.set_material(self.material.clone());
     }
 
     fn choose(&mut self, ctx: &egui::Context, index: usize, path: PathBuf) {

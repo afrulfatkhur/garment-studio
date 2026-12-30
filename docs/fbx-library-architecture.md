@@ -71,7 +71,7 @@ belum membacanya, dan tidak membuat PDF produksi 1:1 darinya.
 
 ## Migrasi project lama
 
-`.gstudio` v1–v5 dibuka seperti sebelumnya lewat alur pola lama (tab Pattern Library dan project pola). Tidak ada
+`.gstudio` v1–v5 dibuka seperti sebelumnya lewat alur pola lama (Pattern Library di menu Template, dan project pola). Tidak ada
 konversi otomatis. Project berbasis template memakai format 6 (lihat `studio-projects-and-performance.md`).
 
 ## Milestone dan kriteria selesai

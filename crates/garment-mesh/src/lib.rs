@@ -13,6 +13,7 @@ pub mod region;
 pub mod rig;
 pub mod service;
 pub mod solid;
+pub mod stitch;
 pub mod tess;
 mod transform;
 pub mod variant;

@@ -8,7 +8,7 @@ use crate::{
 use std::{fs, io::Write, path::Path, time::UNIX_EPOCH};
 
 /// Naikkan bila hasil parser atau inspeksi berubah, agar cache lama tidak dipakai.
-const MAGIC: &[u8; 8] = b"GSMESH01";
+const MAGIC: &[u8; 8] = b"GSMESH02";
 const MAX_BYTES: u64 = 512 << 20;
 
 /// Penanda file sumber yang menghasilkan cache.
@@ -126,6 +126,8 @@ fn encode(source: Stamp, model: &Model, report: &Report) -> Vec<u8> {
     for name in &model.materials {
         w.text(name);
     }
+    w.u64(model.vertex_material.len() as u64);
+    w.0.extend(&model.vertex_material);
     w.f32s(model.size_cm.iter());
     w.u64(u64::from(model.mirrored));
     w.u64(report.islands.len() as u64);
@@ -189,6 +191,11 @@ fn decode(data: &[u8], source: Stamp) -> Option<(Model, Report)> {
     for _ in 0..r.count(8)? {
         model.materials.push(r.text()?);
     }
+    let n = r.count(1)?;
+    if n != count {
+        return None;
+    }
+    model.vertex_material = r.take(n)?.to_vec();
     model.size_cm = r.floats::<3>(1)?[0];
     model.mirrored = r.u64()? != 0;
     let mut islands = Vec::new();

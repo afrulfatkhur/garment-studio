@@ -8,6 +8,7 @@ use eframe::{
     wgpu,
 };
 use garment_core::studio::{CameraState, SavedView};
+use garment_mesh::stitch;
 use garment_mesh::{
     camera::{self, Camera, Vec3, View},
     cloth::Fabric,
@@ -23,6 +24,8 @@ use garment_pattern::{
 use std::collections::{HashMap, HashSet};
 
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// Kamera, cahaya, material, dan empat warna benang.
+const UNIFORM_FLOATS: usize = 36 + 4 * stitch::MAX_GROUPS;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub const SAMPLES: u32 = 4;
 /// Float per titik: posisi, normal, warna, UV desain, koordinat pola (mm).
@@ -474,7 +477,7 @@ impl Gpu {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame"),
-            size: 144,
+            size: (UNIFORM_FLOATS * 4) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -750,9 +753,18 @@ impl Gpu {
                 0.0
             };
             uniform.extend([rough, 0.0, 0.0, 0.0]);
+            for group in model.stitches() {
+                match material.stitch(&group.name) {
+                    Some([r, g, b]) => {
+                        let [r, g, b] = linear(egui::Color32::from_rgb(r, g, b));
+                        uniform.extend([r, g, b, 1.0]);
+                    }
+                    None => uniform.extend([0.0; 4]),
+                }
+            }
         }
         // Buffer selalu ditulis utuh agar sisa model sebelumnya tidak terbawa.
-        uniform.resize(36, 0.0);
+        uniform.resize(UNIFORM_FLOATS, 0.0);
         self.state
             .queue
             .write_buffer(&self.uniform, 0, &bytes(&uniform, f32::to_le_bytes));

@@ -26,13 +26,17 @@ pub struct Model {
     /// Garis tepi pulau UV, untuk panduan desain.
     pub outline: Vec<[[f32; 2]; 2]>,
     pub parts: Vec<Part>,
-    /// Nama material yang terpasang pada mesh.
+    /// Nama material yang terpasang pada mesh; nama kembar diberi nomor agar tetap terpisah.
     pub materials: Vec<String>,
+    /// Indeks `materials` tiap titik, atau `NO_MATERIAL`.
+    pub vertex_material: Vec<u8>,
     /// Ukuran asli lebar, tinggi, tebal menurut satuan file.
     pub size_cm: [f32; 3],
     /// Ada transformasi yang mencerminkan mesh (urutan segitiga sudah dibalik).
     pub mirrored: bool,
 }
+
+pub const NO_MATERIAL: u8 = u8::MAX;
 
 #[derive(Debug, Clone)]
 pub struct Part {
@@ -287,7 +291,8 @@ impl Hasher for IndexHasher {
 
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<IndexHasher>>;
 
-fn geometry(node: &Node, matrix: &Matrix, model: &mut Model) -> Result<bool, String> {
+/// `slots` memetakan nomor material lokal mesh ke indeks `Model::materials`.
+fn geometry(node: &Node, matrix: &Matrix, slots: &[u8], model: &mut Model) -> Result<bool, String> {
     let (Some(points), Some(corners)) = (node.floats("Vertices"), node.ints("PolygonVertexIndex"))
     else {
         return Ok(false);
@@ -303,11 +308,20 @@ fn geometry(node: &Node, matrix: &Matrix, model: &mut Model) -> Result<bool, Str
         .and_then(|n| Layer::of(n, "UV", "UVIndex"))
         .ok_or("Model tidak punya UV; desain tidak bisa ditempel")?;
     let vertex_count = points.len() / 3;
-    let mut unique: FastMap<(usize, usize, usize), u32> =
+    // Satu nilai per poligon, atau satu nilai untuk seluruh mesh.
+    let layer = node.child("LayerElementMaterial");
+    let by_polygon = layer.and_then(|n| n.ints("Materials")).unwrap_or_default();
+    let slot_of = |polygon: usize| {
+        let local = by_polygon.get(polygon).or(by_polygon.first()).copied();
+        let local = local.and_then(|i| usize::try_from(i).ok()).unwrap_or(0);
+        slots.get(local).copied().unwrap_or(NO_MATERIAL)
+    };
+    let mut polygon_index = 0;
+    let mut unique: FastMap<(usize, usize, usize, u8), u32> =
         FastMap::with_capacity_and_hasher(vertex_count, Default::default());
     let mut edges: Edges = FastMap::with_capacity_and_hasher(vertex_count * 2, Default::default());
     // Titik yang posisi, normal, dan UV-nya persis sama digabung walau indeks sumbernya beda.
-    let mut welded: FastMap<[u32; 8], u32> =
+    let mut welded: FastMap<[u32; 9], u32> =
         FastMap::with_capacity_and_hasher(vertex_count, Default::default());
     let mut polygon: Vec<(u32, (usize, usize))> = Vec::new();
     for (corner, &raw) in corners.iter().enumerate() {
@@ -316,7 +330,8 @@ fn geometry(node: &Node, matrix: &Matrix, model: &mut Model) -> Result<bool, Str
         let vertex = usize::try_from(if last { !raw } else { raw }).map_err(|_| BROKEN)?;
         let n = normals.slot(corner, vertex).ok_or(BROKEN)?;
         let t = uvs.slot(corner, vertex).ok_or(BROKEN)?;
-        let id = match unique.get(&(vertex, n, t)) {
+        let material = slot_of(polygon_index);
+        let id = match unique.get(&(vertex, n, t, material)) {
             Some(&id) => id,
             None => {
                 let from = vertex.checked_mul(3).ok_or(BROKEN)?;
@@ -344,6 +359,7 @@ fn geometry(node: &Node, matrix: &Matrix, model: &mut Model) -> Result<bool, Str
                     normal[2],
                     uv[0],
                     uv[1],
+                    f32::from(material),
                 ]
                 .map(f32::to_bits);
                 let id = *welded.entry(key).or_insert(next);
@@ -351,8 +367,9 @@ fn geometry(node: &Node, matrix: &Matrix, model: &mut Model) -> Result<bool, Str
                     model.positions.push(position);
                     model.normals.push(normal);
                     model.uvs.push(uv);
+                    model.vertex_material.push(material);
                 }
-                unique.insert((vertex, n, t), id);
+                unique.insert((vertex, n, t, material), id);
                 id
             }
         };
@@ -373,6 +390,7 @@ fn geometry(node: &Node, matrix: &Matrix, model: &mut Model) -> Result<bool, Str
             edges.entry(key).or_insert((0, [a.0, b.0])).0 += 1;
         }
         polygon.clear();
+        polygon_index += 1;
     }
     let mut open: Vec<[u32; 2]> = edges
         .into_values()
@@ -485,6 +503,8 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
     // Koneksi "OO": (anak, induk).
     let mut parent_of = HashMap::new();
     let mut used = HashSet::new();
+    // Material tiap node menurut urutan koneksi; urutan itu yang dirujuk poligon.
+    let mut attached: HashMap<i64, Vec<i64>> = HashMap::new();
     for c in section("Connections").map_or(&[][..], |c| &c.children) {
         let [Prop::Text(kind), Prop::Int(child), Prop::Int(parent), ..] = c.props.as_slice() else {
             continue;
@@ -494,11 +514,28 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
         }
         if materials.contains_key(child) {
             used.insert(*child);
+            attached.entry(*parent).or_default().push(*child);
         } else {
             parent_of.insert(*child, *parent);
         }
     }
-    let mut model = Model::default();
+    let mut used: Vec<i64> = used.into_iter().collect();
+    used.sort_unstable();
+    let mut names: Vec<String> = Vec::new();
+    for id in &used {
+        let base = materials.get(id).cloned().unwrap_or_default();
+        let mut name = base.clone();
+        let mut number = 1;
+        while names.contains(&name) {
+            number += 1;
+            name = format!("{base} ({number})");
+        }
+        names.push(name);
+    }
+    let mut model = Model {
+        materials: names,
+        ..Model::default()
+    };
     for child in &objects.children {
         if child.name != b"Geometry" {
             continue;
@@ -513,7 +550,18 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
             name = name_of(node);
         }
         let (vertices, triangles) = (model.positions.len(), model.indices.len() / 3);
-        if geometry(child, &matrix, &mut model)? {
+        let slots: Vec<u8> = owner
+            .and_then(|o| attached.get(&o))
+            .into_iter()
+            .flatten()
+            .map(|id| {
+                let found = used.binary_search(id).ok();
+                found
+                    .and_then(|i| u8::try_from(i).ok())
+                    .unwrap_or(NO_MATERIAL)
+            })
+            .collect();
+        if geometry(child, &matrix, &slots, &mut model)? {
             model.parts.push(Part {
                 name,
                 vertices: model.positions.len() - vertices,
@@ -521,12 +569,6 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
             });
         }
     }
-    let mut names: Vec<(i64, String)> = used
-        .into_iter()
-        .filter_map(|id| Some((id, materials.remove(&id)?)))
-        .collect();
-    names.sort_unstable_by_key(|n| n.0);
-    model.materials = names.into_iter().map(|n| n.1).collect();
 
     let settings = section("GlobalSettings")
         .map(properties)

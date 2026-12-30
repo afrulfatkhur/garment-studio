@@ -25,7 +25,7 @@ pub enum Mapping {
     UvLayoutContain,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Material {
     /// 0 mematikan peta normal, 1 sesuai aslinya.
@@ -41,7 +41,19 @@ pub struct Material {
     /// 0 hanya memakai `roughness`, 1 penuh mengikuti peta roughness.
     #[serde(default)]
     pub roughness_strength: f32,
+    /// Warna benang untuk kelompok jahitan tertentu. Kelompok yang tidak disebut mengikuti kain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stitches: Vec<StitchColor>,
 }
+
+/// Warna benang satu material atau mesh jahitan, dikenali dari namanya.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StitchColor {
+    pub name: String,
+    pub color: [u8; 3],
+}
+
+const MAX_STITCHES: usize = 16;
 
 /// Cara sebuah peta kain dipasang di model.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -82,6 +94,31 @@ impl Material {
             && [self.normal_place, self.roughness_place]
                 .iter()
                 .all(|p| MAP_SCALE.contains(&p.scale))
+            && self.stitches.len() <= MAX_STITCHES
+            && self.stitches.iter().all(|s| s.name.len() <= 256)
+    }
+
+    pub fn stitch(&self, name: &str) -> Option<[u8; 3]> {
+        self.stitches
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.color)
+    }
+
+    /// `None` mengembalikan kelompok itu ke warna bawaan (mengikuti kain).
+    pub fn set_stitch(&mut self, name: &str, color: Option<[u8; 3]>) {
+        let at = self.stitches.iter().position(|s| s.name == name);
+        match (at, color) {
+            (Some(i), Some(color)) => self.stitches[i].color = color,
+            (Some(i), None) => {
+                self.stitches.remove(i);
+            }
+            (None, Some(color)) => self.stitches.push(StitchColor {
+                name: name.to_owned(),
+                color,
+            }),
+            (None, None) => {}
+        }
     }
 }
 
@@ -93,6 +130,7 @@ impl Default for Material {
             normal_place: MapPlacement::default(),
             roughness_place: MapPlacement::default(),
             roughness_strength: 0.0,
+            stitches: Vec::new(),
         }
     }
 }

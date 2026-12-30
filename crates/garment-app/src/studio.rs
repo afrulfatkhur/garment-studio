@@ -18,7 +18,7 @@ use garment_core::{
         Status, TemplateStore, Version,
     },
 };
-use garment_mesh::{camera::View, inspect, variant::Fit};
+use garment_mesh::{camera::View, inspect, stitch, variant::Fit};
 use rfd::FileDialog;
 use std::{
     collections::HashMap,
@@ -87,7 +87,7 @@ impl Wizard {
                 .map_or(DEFAULT_COLOR, |v| v.default_color),
             material: update
                 .and_then(GarmentTemplate::latest)
-                .and_then(|v| v.material)
+                .and_then(|v| v.material.clone())
                 .unwrap_or_default(),
             accepted: false,
             view: View3d::default(),
@@ -156,7 +156,7 @@ impl Wizard {
             },
         ));
         Some(NewVersion {
-            material: self.material,
+            material: self.material.clone(),
             default_color: self.color,
             triangles: report.triangles as u64,
             vertices: report.vertices as u64,
@@ -417,7 +417,7 @@ impl Studio {
             template.category,
             version.default_color,
         );
-        data.material = version.material.unwrap_or_default();
+        data.material = version.material.clone().unwrap_or_default();
         self.request = Some(data);
         Ok(())
     }
@@ -450,7 +450,7 @@ impl Studio {
             self.switch_pose(ctx, data);
         }
         self.model.set_color(data.color);
-        self.model.set_material(data.material);
+        self.model.set_material(data.material.clone());
         self.model.set_artwork(data.artwork.as_ref());
     }
 
@@ -1296,6 +1296,12 @@ impl Studio {
             material_controls(ui, &mut data.material, normal, roughness);
             widgets::muted(ui, "Preset jenis kain belum tersedia.");
         });
+        let stitches = self.model.stitches().to_vec();
+        if !self.model.empty() {
+            widgets::section(ui, "Warna Jahitan", true, |ui| {
+                stitch_controls(ui, &mut data.material, &stitches);
+            });
+        }
     }
 
     pub fn canvas(&mut self, ui: &mut egui::Ui, data: Option<&mut StudioData>) {
@@ -1616,7 +1622,7 @@ fn step(ui: &mut egui::Ui, wizard: &mut Wizard) {
                 widgets::section(ui, "Atur peta kain", true, |ui| {
                     material_controls(ui, &mut wizard.material, normal, roughness);
                 });
-                wizard.model.set_material(wizard.material);
+                wizard.model.set_material(wizard.material.clone());
             }
             file_row(
                 ui,
@@ -1783,8 +1789,94 @@ fn material_controls(ui: &mut egui::Ui, m: &mut Material, normal: bool, roughnes
         ui.add_space(4.0);
     }
     percent(ui, &mut m.roughness, 1.0, "Kekasaran dasar");
-    if *m != Material::default() && ui.button("Kembalikan bawaan").clicked() {
-        *m = Material::default();
+    // Warna jahitan punya panel dan reset sendiri.
+    let fabric = Material {
+        stitches: m.stitches.clone(),
+        ..Material::default()
+    };
+    if *m != fabric && ui.button("Kembalikan bawaan").clicked() {
+        *m = fabric;
+    }
+}
+
+const THREADS: [(&str, [u8; 3]); 5] = [
+    ("Putih", [245, 245, 245]),
+    ("Hitam", [15, 15, 15]),
+    ("Merah", [200, 20, 35]),
+    ("Biru", [20, 70, 200]),
+    ("Kuning", [250, 205, 0]),
+];
+
+fn stitch_controls(ui: &mut egui::Ui, material: &mut Material, groups: &[stitch::Group]) {
+    if groups.is_empty() {
+        widgets::muted(
+            ui,
+            "Model ini tidak punya material atau mesh jahitan terpisah, jadi warna benang tidak \
+             bisa diubah tanpa ikut mengubah kain.",
+        );
+        return;
+    }
+    for (number, group) in groups.iter().enumerate() {
+        ui.push_id(("stitch", number), |ui| {
+            let title = if groups.len() == 1 {
+                "Benang jahit".to_owned()
+            } else {
+                format!("Benang jahit {}", number + 1)
+            };
+            widgets::title(ui, &title);
+            let how = if group.by_name {
+                "nama"
+            } else {
+                "geometri halus"
+            };
+            widgets::muted(ui, format!("{} · dikenali dari {how}", group.name));
+            let chosen = material.stitch(&group.name);
+            let mut own = chosen.is_some();
+            if ui.checkbox(&mut own, "Warna sendiri").changed() {
+                material.set_stitch(&group.name, own.then_some(THREADS[0].1));
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (name, [r, g, b]) in THREADS {
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                    let p = theme::palette(ui);
+                    let selected = chosen == Some([r, g, b]);
+                    let ring = if selected { p.accent } else { p.border };
+                    let width: f32 = if selected { 3.0 } else { 1.0 };
+                    ui.painter().rect(
+                        rect,
+                        3,
+                        Color32::from_rgb(r, g, b),
+                        egui::Stroke::new(width, ring),
+                        egui::StrokeKind::Inside,
+                    );
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name)
+                    });
+                    if response.on_hover_text(name).clicked() {
+                        material.set_stitch(&group.name, Some([r, g, b]));
+                    }
+                }
+                let mut custom = material.stitch(&group.name).unwrap_or(THREADS[0].1);
+                if ui
+                    .color_edit_button_srgb(&mut custom)
+                    .on_hover_text("Warna lain")
+                    .changed()
+                {
+                    material.set_stitch(&group.name, Some(custom));
+                }
+            });
+            if ui
+                .add_enabled(
+                    chosen.is_some(),
+                    egui::Button::new("Reset ke bawaan template"),
+                )
+                .clicked()
+            {
+                material.set_stitch(&group.name, None);
+            }
+            ui.add_space(4.0);
+        });
     }
 }
 

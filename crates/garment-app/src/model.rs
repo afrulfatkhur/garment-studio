@@ -8,7 +8,7 @@ use garment_mesh::{
     cache, fbx,
     guide::{self, Guide},
     inspect::{self, Report},
-    region,
+    region, stitch,
 };
 use std::{
     path::{Path, PathBuf},
@@ -38,6 +38,8 @@ struct Frame {
     normal_place: vec4<f32>, rough_place: vec4<f32>,
     // x: kekuatan peta roughness
     extra: vec4<f32>,
+    // Warna benang linear per kelompok; w = 1 bila dipakai.
+    stitch: array<vec4<f32>, 4>,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var design: texture_2d<f32>;
@@ -54,8 +56,8 @@ struct Out {
     @location(3) @interpolate(flat) region: u32,
 }
 @vertex fn vs(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>,
-              @location(2) uv: vec2<f32>, @location(3) region: u32) -> Out {
-    return Out(frame.view * vec4<f32>(position, 1.0), normal, uv, position, region);
+              @location(2) uv: vec2<f32>, @location(3) tag: u32) -> Out {
+    return Out(frame.view * vec4<f32>(position, 1.0), normal, uv, position, tag);
 }
 fn enabled(place: vec4<f32>, region: u32) -> f32 {
     if region == 0u { return place.y; }
@@ -63,14 +65,26 @@ fn enabled(place: vec4<f32>, region: u32) -> f32 {
     return place.w;
 }
 @fragment fn fs(in: Out) -> @location(0) vec4<f32> {
-    let color = textureSample(design, design_sampler, in.uv).rgb;
+    var color = textureSample(design, design_sampler, in.uv).rgb;
+    let region = in.region & 255u;
+    let group = in.region >> 8u;
+    var thread = false;
+    if group > 0u {
+        let chosen = frame.stitch[group - 1u];
+        if chosen.w > 0.5 {
+            color = chosen.rgb;
+            thread = true;
+        }
+    }
     let normal_uv = in.uv / frame.normal_place.x;
     let sampled = textureSample(bump, bump_sampler, normal_uv).xyz * 2.0 - 1.0;
-    let strength = frame.light.w * enabled(frame.normal_place, in.region);
-    let tangent_normal = vec3<f32>(sampled.xy * strength, sampled.z);
+    let strength = frame.light.w * enabled(frame.normal_place, region);
+    // Benang berwarna sendiri tidak memakai peta kain.
+    let tangent_normal = select(
+        vec3<f32>(sampled.xy * strength, sampled.z), vec3<f32>(0.0, 0.0, 1.0), thread);
     let mapped = textureSample(rough, rough_sampler, in.uv / frame.rough_place.x).r;
     let roughness = mix(
-        frame.eye.w, mapped, frame.extra.x * enabled(frame.rough_place, in.region));
+        frame.eye.w, mapped, frame.extra.x * enabled(frame.rough_place, region));
     let view = normalize(frame.eye.xyz - in.world);
     var n = normalize(in.normal);
     if dot(n, view) < 0.0 {
@@ -118,6 +132,7 @@ struct Loaded {
     rough: Vec<image::RgbaImage>,
     /// Bagian pakaian tiap titik; lihat `garment_mesh::region`.
     regions: Vec<u8>,
+    stitches: stitch::Stitches,
     has_normal: bool,
     has_roughness: bool,
     /// Peta normal dibuat dari gambar abu-abu.
@@ -278,6 +293,7 @@ fn load(path: PathBuf, maps: Maps, cached: Option<PathBuf>, fit: Fit) -> Result<
     };
     let rough = box_mipmaps(rough);
     let regions = region::regions(&model);
+    let stitches = stitch::detect(&model);
     let mut lo = [f32::MAX; 3];
     let mut hi = [f32::MIN; 3];
     for p in &model.positions {
@@ -300,6 +316,7 @@ fn load(path: PathBuf, maps: Maps, cached: Option<PathBuf>, fit: Fit) -> Result<
         bump,
         rough,
         regions,
+        stitches,
         has_normal,
         has_roughness,
         converted,
@@ -541,8 +558,13 @@ impl ModelView {
         self.message.as_deref()
     }
 
-    pub fn material(&self) -> Material {
-        self.material
+    pub fn material(&self) -> &Material {
+        &self.material
+    }
+
+    /// Kelompok jahitan yang dikenali pada model.
+    pub fn stitches(&self) -> &[stitch::Group] {
+        self.loaded.as_ref().map_or(&[], |l| &l.stitches.groups)
     }
 
     pub fn has_normal(&self) -> bool {
@@ -637,7 +659,9 @@ impl ModelView {
                 for v in values {
                     vertices.extend(v.to_le_bytes());
                 }
-                vertices.extend(u32::from(loaded.regions[i]).to_le_bytes());
+                // Byte bawah: bagian pakaian; byte berikutnya: kelompok jahitan.
+                let tag = u32::from(loaded.regions[i]) | u32::from(loaded.stitches.vertex[i]) << 8;
+                vertices.extend(tag.to_le_bytes());
             }
             let indices: Vec<u8> = model.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
             let limit = state.device.limits().max_buffer_size;
@@ -840,7 +864,7 @@ mod tests {
         let before = view.revision;
         view.clear();
         assert!(view.revision > before && view.empty() && !view.loading());
-        assert_eq!(view.material(), Material::default());
+        assert_eq!(*view.material(), Material::default());
     }
 
     #[test]

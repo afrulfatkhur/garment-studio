@@ -10,7 +10,7 @@ use crate::{
     templates, theme,
     toolbar::{self, item},
     viewer::Viewer,
-    widgets,
+    welcome, widgets,
 };
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, RichText};
@@ -169,11 +169,11 @@ impl App {
         let theme_file = data.join("theme.txt");
         let projects_folder = data.join("Projects");
         std::fs::create_dir_all(&projects_folder).context("Folder Projects tidak bisa dibuat")?;
-        // Tanpa pilihan tersimpan, ruang kerja terang seperti aplikasi desain.
+        // Tanpa pilihan tersimpan, ruang kerja gelap.
         ctx_theme.set_theme(if theme_file.exists() {
             theme::load(&theme_file)
         } else {
-            egui::ThemePreference::Light
+            egui::ThemePreference::Dark
         });
         Ok(Self {
             theme_file,
@@ -830,6 +830,9 @@ impl App {
                         }
                     };
                     ui.menu_button("Berkas", |ui| {
+                        entry(ui, true, "Beranda", Action::Switch(Next::Home));
+                        entry(ui, true, "Project Saya", Action::Switch(Next::Projects));
+                        ui.separator();
                         entry(ui, true, "Project 3D baru…", Action::Switch(Next::Library));
                         entry(ui, true, "Project pola baru", Action::Switch(Next::New));
                         entry(ui, true, "Buka project…", Action::Browse);
@@ -870,19 +873,6 @@ impl App {
                         entry(ui, undo, "Urungkan warna/artwork", Action::Undo(true));
                         entry(ui, redo, "Ulangi warna/artwork", Action::Undo(false));
                     });
-                    ui.menu_button("Tampilan", |ui| {
-                        let current = ui.ctx().options(|o| o.theme_preference);
-                        for (preference, label) in [
-                            (egui::ThemePreference::Light, "Tema terang"),
-                            (egui::ThemePreference::Dark, "Tema gelap"),
-                            (egui::ThemePreference::System, "Ikuti sistem"),
-                        ] {
-                            if ui.radio(current == preference, label).clicked() {
-                                self.set_theme(ui.ctx(), preference);
-                                ui.close_menu();
-                            }
-                        }
-                    });
                     ui.menu_button("Template", |ui| {
                         entry(ui, true, "Library Template", Action::Switch(Next::Library));
                         entry(ui, true, "Studio 3D", Action::Switch(Next::Studio));
@@ -906,7 +896,7 @@ impl App {
                         }
                     });
                     ui.menu_button("Bantuan", |ui| {
-                        if ui.button("Tentang & tampilan").clicked() {
+                        if ui.button("Tentang Garment Studio").clicked() {
                             self.settings_open = true;
                             ui.close_menu();
                         }
@@ -929,6 +919,9 @@ impl App {
             self.admin.is_some(),
         )?;
         Some(match command {
+            Command::Home => Action::Switch(Next::Home),
+            Command::Library => Action::Switch(Next::Library),
+            Command::Export => Action::Switch(Next::Export),
             Command::New => Action::Switch(Next::Library),
             Command::Open => Action::Browse,
             Command::Save => Action::Save,
@@ -941,19 +934,11 @@ impl App {
     }
 
     fn tabs(&self, ctx: &egui::Context) -> Option<Action> {
-        let tab = |screen, label: &str| (screen, label.to_owned(), self.screen == screen);
-        let mut screens = vec![
-            tab(Screen::Home, "Beranda"),
-            tab(Screen::Library, "Library Template"),
-            tab(Screen::Projects, "Project Saya"),
-        ];
+        // Tab halaman tidak ada lagi; yang tersisa hanya pekerjaan yang sedang terbuka.
+        let mut screens = Vec::new();
         if self.studio.wizard_open() {
-            screens.push(tab(Screen::Wizard, self.studio.wizard_title()));
-        }
-        screens.push(tab(Screen::Templates, "Pattern Library"));
-        screens.push(tab(Screen::Export, "Ekspor Gambar"));
-        if self.admin.is_some() {
-            screens.push(tab(Screen::Designer, "Pattern Designer"));
+            let shown = self.screen == Screen::Wizard;
+            screens.push((Screen::Wizard, self.studio.wizard_title().to_owned(), shown));
         }
         let documents: Vec<_> = self
             .order
@@ -975,26 +960,27 @@ impl App {
                 Some((key, format!("{name}{mark}"), shown))
             })
             .collect();
+        if screens.is_empty() && documents.is_empty() {
+            return None;
+        }
         Some(match shell::tabs(ctx, &screens, &documents)? {
             shell::Tab::Document(key) => Action::Tab(key),
             shell::Tab::CloseDocument(key) => Action::CloseTab(key),
             shell::Tab::NewDocument => Action::Switch(Next::Library),
-            shell::Tab::Screen(screen) => Action::Switch(match screen {
-                Screen::Home => Next::Home,
-                Screen::Library => Next::Library,
-                Screen::Wizard => Next::Wizard,
-                Screen::Studio => Next::Studio,
-                Screen::Projects => Next::Projects,
-                Screen::Templates => Next::Templates,
-                Screen::Designer => Next::Designer,
-                Screen::Export => Next::Export,
-            }),
+            shell::Tab::Screen(_) => Action::Switch(Next::Wizard),
         })
+    }
+
+    fn welcome_shown(&self) -> bool {
+        matches!(self.screen, Screen::Home | Screen::Projects) && !self.pattern_open()
     }
 
     /// Toolbar properti untuk layar selain Pattern Designer.
     fn context_bar(&mut self, ctx: &egui::Context) -> Option<Action> {
         let mut action = None;
+        if self.welcome_shown() {
+            return None;
+        }
         toolbar::context_bar(ctx, |ui| {
             if let Some(at) = self.three_d() {
                 self.studio.property_bar(ui, at);
@@ -1094,7 +1080,7 @@ impl App {
         }
         let response = widgets::modal(ctx, "settings").show(ctx, |ui| {
             ui.set_width(360.0);
-            widgets::title(ui, "Tampilan");
+            widgets::title(ui, "Tentang Garment Studio");
             ui.horizontal(|ui| {
                 ui.label("Tema");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1180,6 +1166,9 @@ impl App {
         // Kotak alat, palet, lalu dok harus dibuat sebelum panel tengah.
         if let Some(at) = self.three_d() {
             return self.central_3d(ctx, at);
+        }
+        if self.welcome_shown() {
+            return self.welcome(ctx);
         }
         if self.screen == Screen::Export {
             let mut open: Vec<(u64, &Session)> =
@@ -1313,16 +1302,6 @@ impl App {
                         );
                     }
                     None
-                } else if self.screen == Screen::Home {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink(false)
-                        .show(ui, |ui| self.dashboard(ui))
-                        .inner
-                } else if self.screen == Screen::Projects {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink(false)
-                        .show(ui, |ui| self.project_list(ui))
-                        .inner
                 } else if self.screen == Screen::Library {
                     self.studio.library_screen(ui).map(Self::go_to)
                 } else if let Some(pattern) = &self.preview {
@@ -1445,55 +1424,57 @@ impl App {
         }
     }
 
-    fn dashboard(&mut self, ui: &mut egui::Ui) -> Option<Action> {
-        let mut action = None;
-        ui.set_max_width(960.0);
-        ui.heading("Selamat datang");
-        widgets::muted(ui, "Mulai dari template 3D atau lanjutkan project Anda.");
-        ui.add_space(6.0);
-        ui.columns(3, |columns| {
-            let cards = [
-                (
-                    Icon::Library,
-                    "Project 3D baru",
-                    "Pilih template di Library, tempel desain, lihat mockup.",
-                    "Buka library",
-                ),
-                (
-                    Icon::Open,
-                    "Buka project",
-                    "Lanjutkan file .gstudio.",
-                    "Cari file",
-                ),
-                (
-                    Icon::New,
-                    "Project pola baru",
-                    "Alur lama: pola 2D dari Pattern Library.",
-                    "Buat project",
-                ),
-            ];
-            for (i, (icon, title, hint, label)) in cards.into_iter().enumerate() {
-                let ui = &mut columns[i];
-                widgets::card(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    widgets::title(ui, title);
-                    widgets::muted(ui, hint);
-                    let clicked = if i == 0 {
-                        widgets::primary(ui, icon, label, true).clicked()
-                    } else {
-                        widgets::button(ui, icon, label).clicked()
-                    };
-                    if clicked {
-                        action = Some(match i {
-                            0 => Action::Switch(Next::Library),
-                            1 => Action::Browse,
-                            _ => Action::Switch(Next::New),
-                        });
-                    }
-                });
+    fn welcome(&mut self, ctx: &egui::Context) -> Option<Action> {
+        use welcome::Item;
+        let start = self.screen == Screen::Home;
+        welcome::header(ctx);
+        let current = if start { Item::Start } else { Item::Projects };
+        let nav = welcome::nav(ctx, current).and_then(|item| match item {
+            Item::Start => Some(Action::Switch(Next::Home)),
+            Item::Projects => Some(Action::Switch(Next::Projects)),
+            Item::Library => Some(Action::Switch(Next::Library)),
+            Item::Open => Some(Action::Browse),
+            Item::Patterns => Some(Action::Switch(Next::Templates)),
+            Item::PatternProject => Some(Action::Switch(Next::New)),
+            Item::About => {
+                self.settings_open = true;
+                None
             }
         });
-        ui.add_space(10.0);
+        let p = theme::of(ctx.style().visuals.dark_mode);
+        let page = egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(20))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        if start {
+                            self.dashboard(ui)
+                        } else {
+                            self.project_list(ui)
+                        }
+                    })
+                    .inner
+            })
+            .inner;
+        nav.or(page)
+    }
+
+    fn dashboard(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let mut action = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if welcome::big_button(ui, Icon::New, "Project Baru", true).clicked() {
+                action = Some(Action::Switch(Next::Library));
+            }
+            if welcome::big_button(ui, Icon::Open, "Open Project", false).clicked() {
+                action = Some(Action::Browse);
+            }
+            if welcome::big_button(ui, Icon::Library, "Library Template", false).clicked() {
+                action = Some(Action::Switch(Next::Library));
+            }
+        });
+        ui.add_space(14.0);
         if !self.pending.is_empty() {
             widgets::title(ui, "Pemulihan");
             widgets::muted(ui, "Pekerjaan yang belum disimpan dari sesi sebelumnya.");
@@ -1532,7 +1513,7 @@ impl App {
             ui.add_space(10.0);
         }
         ui.horizontal(|ui| {
-            widgets::title(ui, "Project terbaru");
+            widgets::title(ui, "Recent Projects");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.selectable_value(&mut self.recent_by_name, true, "Nama");
                 ui.selectable_value(&mut self.recent_by_name, false, "Terbaru");
@@ -1561,11 +1542,15 @@ impl App {
         if list.is_empty() {
             widgets::muted(ui, "Tidak ada project yang cocok.");
         }
-        for (path, name) in list {
-            if let Some(command) = self.rows.show(ui, &path, &name) {
-                action = Some(Self::project_command(command));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(18.0, 18.0);
+            for (path, name) in list {
+                if let Some(command) = self.rows.tile(ui, &path, &name) {
+                    action = Some(Self::project_command(command));
+                }
             }
-        }
+        });
         action
     }
 

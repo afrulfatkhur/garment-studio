@@ -261,3 +261,30 @@ fn map_settings_out_of_range_are_not_saved() {
     let old: Material = serde_json::from_str(r#"{"normal_strength":1.5,"roughness":0.2}"#).unwrap();
     assert!(old.normal_place.is_default() && old.roughness_strength == 0.0 && old.is_valid());
 }
+
+#[test]
+fn stitch_colors_stay_with_their_own_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut studio = data();
+    studio
+        .material
+        .set_stitch("Material29702", Some([200, 20, 35]));
+    studio.material.set_stitch("Jahitan kerah", Some([0, 0, 0]));
+    studio.material.set_stitch("Jahitan kerah", None);
+    let recovery = recovery(dir.path());
+    let first = Session::studio("Merah", studio)
+        .save(Some(&dir.path().join("merah")), &recovery)
+        .unwrap();
+    let plain = Session::studio("Polos", data())
+        .save(Some(&dir.path().join("polos")), &recovery)
+        .unwrap();
+
+    let saved = load(&first).unwrap().studio.unwrap().material;
+    assert_eq!(saved.stitch("Material29702"), Some([200, 20, 35]));
+    assert_eq!(saved.stitches.len(), 1);
+    let other = load(&plain).unwrap().studio.unwrap().material;
+    assert!(other.stitches.is_empty());
+    // Tanpa warna jahitan, isi yang ditulis sama seperti versi sebelumnya.
+    let json = serde_json::to_string(&other).unwrap();
+    assert!(!json.contains("stitches"));
+}

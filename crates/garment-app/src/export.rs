@@ -377,7 +377,7 @@ impl Export {
             }
         }
         self.model.set_color(job.data.color);
-        self.model.set_material(job.data.material);
+        self.model.set_material(job.data.material.clone());
         self.model.set_artwork(job.data.artwork.as_ref());
         let Some(&index) = job.views.front() else {
             self.jobs.pop_front();

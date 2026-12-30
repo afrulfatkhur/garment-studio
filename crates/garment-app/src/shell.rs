@@ -161,6 +161,9 @@ pub fn palette(ctx: &egui::Context, enabled: bool, why_off: &str) -> Option<[u8;
 /// Perintah berkas pada toolbar standar.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Command {
+    Home,
+    Library,
+    Export,
     New,
     Open,
     Save,
@@ -188,6 +191,22 @@ pub fn standard_bar(
                         chosen = Some(command);
                     }
                 };
+                button(ui, Icon::Home, "Beranda", true, Command::Home);
+                button(
+                    ui,
+                    Icon::Library,
+                    "Library Template",
+                    true,
+                    Command::Library,
+                );
+                button(
+                    ui,
+                    Icon::ExportImage,
+                    "Ekspor gambar (JPEG/PNG)",
+                    true,
+                    Command::Export,
+                );
+                ui.separator();
                 button(
                     ui,
                     Icon::New,
