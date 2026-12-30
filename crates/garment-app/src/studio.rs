@@ -271,6 +271,9 @@ impl Studio {
     pub fn new(data: &Path, role: Role) -> Self {
         let store = TemplateStore::open(&data.join("Library"), role).map_err(|e| format!("{e:#}"));
         let fabrics = Fabrics::new(&data.join("Fabrics"), role);
+        if let Err(e) = fabrics.install_builtin() {
+            log::warn!("{e:#}");
+        }
         let catalog = model::catalog(&fabrics).unwrap_or_else(|e| {
             log::warn!("{e:#}");
             Catalog::default()

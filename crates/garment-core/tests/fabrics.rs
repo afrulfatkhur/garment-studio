@@ -1,5 +1,5 @@
 use garment_core::{
-    fabrics::{Fabrics, NewFabric},
+    fabrics::{Fabrics, NewFabric, BUILTIN},
     studio::Material,
     templates::Role,
 };
@@ -71,4 +71,31 @@ fn each_panel_follows_the_shared_fabric_unless_told_otherwise() {
     )
     .unwrap();
     assert!(old.fabric.is_none() && old.panels.is_empty() && old.is_valid());
+}
+
+#[test]
+fn builtin_fabrics_are_installed_once_and_keep_admin_changes() {
+    let folder = tempfile::tempdir().unwrap();
+    let user = Fabrics::new(folder.path(), Role::User);
+    user.install_builtin().unwrap();
+    let all = user.all().unwrap();
+    assert_eq!(all.len(), BUILTIN.len());
+    let names: Vec<_> = all.iter().map(|f| f.name.as_str()).collect();
+    assert!(names.contains(&"Emboss Topo") && names.contains(&"Air Walk"));
+    assert!(all.iter().all(|f| f.layer().is_valid()));
+
+    let admin = Fabrics::new(folder.path(), Role::Admin);
+    let mut rabbit = all[0].clone();
+    rabbit.name = "Rabbit 160 gsm".into();
+    admin.update(&rabbit).unwrap();
+    admin.set_archived(&all[1].id, true).unwrap();
+    let image = user.files(&rabbit).0.unwrap();
+    std::fs::write(&image, b"lama").unwrap();
+
+    user.install_builtin().unwrap();
+    let again = user.all().unwrap();
+    assert_eq!(again.len(), BUILTIN.len());
+    assert_eq!(again[0].name, "Rabbit 160 gsm");
+    assert!(again[1].archived);
+    assert_eq!(std::fs::read(image).unwrap(), BUILTIN[0].1);
 }

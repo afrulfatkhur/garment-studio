@@ -16,6 +16,34 @@ const INDEX: &str = "library.json";
 const MAX_IMAGE_BYTES: u64 = 100 << 20;
 const MAX_NAME: usize = 80;
 
+/// Kain yang ikut di dalam aplikasi: `(nama file tanpa akhiran, isi)`.
+macro_rules! builtin {
+    ($name:literal) => {
+        (
+            $name,
+            include_bytes!(concat!("../../../assets/fabrics/", $name, ".jpeg")).as_slice(),
+        )
+    };
+}
+
+/// Ganti file di `assets/fabrics` lalu build ulang untuk memakai gambar kain sendiri.
+pub const BUILTIN: [(&str, &[u8]); 10] = [
+    builtin!("Rabbit"),
+    builtin!("Millano"),
+    builtin!("Jarum"),
+    builtin!("Monolog"),
+    builtin!("Straw"),
+    builtin!("Emboss-Topo"),
+    builtin!("Air-Walk-"),
+    builtin!("Dropnadle"),
+    builtin!("Benzema"),
+    builtin!("Cotton"),
+];
+
+fn builtin_id(file: &str) -> String {
+    format!("bawaan-{}", file.trim_end_matches('-').to_lowercase())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Fabric {
     pub id: String,
@@ -104,6 +132,41 @@ impl Fabrics {
         let partial = self.root.join("library.part");
         fs::write(&partial, serde_json::to_vec_pretty(index)?)?;
         fs::rename(&partial, self.root.join(INDEX)).context("Daftar kain tidak bisa disimpan")
+    }
+
+    /// Pasang kain bawaan ke library. Gambarnya selalu disamakan dengan yang ada di aplikasi;
+    /// nama, pengaturan, dan status arsip yang sudah diubah admin dibiarkan.
+    /// Bagian dari aplikasi, jadi tidak memerlukan peran admin.
+    pub fn install_builtin(&self) -> Result<()> {
+        let mut index = self.index()?;
+        let mut changed = false;
+        for (file, bytes) in BUILTIN {
+            let id = builtin_id(file);
+            let folder = self.root.join(&id);
+            let target = folder.join("normal.jpeg");
+            if fs::read(&target).ok().as_deref() != Some(bytes) {
+                fs::create_dir_all(&folder)?;
+                fs::write(&target, bytes)
+                    .with_context(|| format!("Kain bawaan {file} tidak bisa disalin"))?;
+            }
+            if !index.fabrics.iter().any(|f| f.id == id) {
+                index.fabrics.push(Fabric {
+                    id,
+                    name: file.replace('-', " ").trim().to_owned(),
+                    normal: Some("normal.jpeg".into()),
+                    roughness: None,
+                    scale: 0.1,
+                    strength: 1.0,
+                    gloss: 0.5,
+                    archived: false,
+                });
+                changed = true;
+            }
+        }
+        if changed {
+            self.write(&index)?;
+        }
+        Ok(())
     }
 
     fn admin(&self) -> Result<()> {

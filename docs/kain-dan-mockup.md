@@ -2,6 +2,7 @@
 
 ## Library kain
 
+- Sepuluh kain bawaan ada di `assets/fabrics` (lihat README di folder itu); semua pengguna mendapatkannya.
 - Admin (menu Bantuan → Masuk mode admin) mengimpor kain lewat menu Template → **Library Kain**: nama, peta normal atau
   gambar tekstur rajutan, peta roughness (opsional), ukuran motif, ketebalan, kilap, dan bawaan
   project baru. Disimpan di `Fabrics/` pada folder data; kain diarsipkan, tidak dihapus.
