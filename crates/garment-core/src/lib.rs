@@ -2,6 +2,7 @@
 mod autosave;
 pub mod fabrics;
 mod file;
+mod lock;
 mod recent;
 mod recovery;
 mod session;
@@ -11,6 +12,7 @@ pub mod templates;
 
 pub use autosave::Autosaver;
 pub use file::{load, save, Project, FORMAT_VERSION};
+pub use lock::{AdminLock, MIN_PASSWORD};
 pub use recent::Recent;
 pub use recovery::{Origin, Pending, Recovery};
 pub use session::{file_name_for, Session};

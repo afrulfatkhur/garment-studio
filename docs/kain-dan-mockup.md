@@ -2,7 +2,7 @@
 
 ## Library kain
 
-- Admin (`--admin`) mengimpor kain lewat menu Template → **Library Kain**: nama, peta normal atau
+- Admin (menu Bantuan → Masuk mode admin) mengimpor kain lewat menu Template → **Library Kain**: nama, peta normal atau
   gambar tekstur rajutan, peta roughness (opsional), ukuran motif, ketebalan, kilap, dan bawaan
   project baru. Disimpan di `Fabrics/` pada folder data; kain diarsipkan, tidak dihapus.
 - Gambar yang tidak kebiruan dianggap peta tinggi (terang menonjol) dan diubah menjadi peta normal.

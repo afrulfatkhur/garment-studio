@@ -87,6 +87,10 @@ impl Fabrics {
         }
     }
 
+    pub fn set_role(&mut self, role: Role) {
+        self.role = role;
+    }
+
     fn index(&self) -> Result<Index> {
         match fs::read(self.root.join(INDEX)) {
             Ok(bytes) => serde_json::from_slice(&bytes).context("Daftar kain rusak"),

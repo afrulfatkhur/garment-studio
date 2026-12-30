@@ -8,6 +8,7 @@ mod design;
 mod draw;
 mod export;
 mod fabrics;
+mod gate;
 mod icons;
 mod logging;
 mod model;
@@ -86,7 +87,8 @@ fn run() -> Result<()> {
     logging::init(data)?;
     log::info!("Mulai, versi {}", env!("CARGO_PKG_VERSION"));
     let data = data.to_path_buf();
-    // Memisahkan Pattern Designer dari pengguna biasa; ini bukan pengamanan.
+    // Satu aplikasi untuk keduanya: selalu mulai sebagai pengguna. `--admin` hanya langsung
+    // memunculkan dialog kata sandi.
     let admin = std::env::args().any(|a| a == "--admin");
     let result = window(
         [1440.0, 900.0],

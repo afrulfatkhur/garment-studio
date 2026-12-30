@@ -58,8 +58,8 @@ Dependensi tetap satu arah: `app` → `core`/`mesh` → `pattern`.
 ## Peran dan batas keamanan
 
 `Role::{Admin, User}` dan `Permission` diperiksa di `TemplateStore`, bukan hanya di UI.
-Admin dipilih dengan argumen `--admin`. **Ini bukan pengamanan**: aplikasi desktop lokal tanpa
-backend tidak bisa mencegah pengguna menjalankan `--admin` atau mengubah file Library langsung.
+Admin masuk dari menu dengan kata sandi (`mode-admin.md`). **Ini bukan pengamanan**: aplikasi
+desktop lokal tanpa backend tidak bisa mencegah pemilik komputer mengubah file Library langsung.
 Pemisahan yang sungguh aman membutuhkan server yang memegang Library dan autentikasi.
 
 ## Pola dan UV

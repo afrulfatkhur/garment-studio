@@ -3,6 +3,7 @@ use crate::{
     admin::Admin,
     export::Export,
     fabrics::FabricScreen,
+    gate::{Gate, Outcome},
     icons::Icon,
     projects,
     shell::{self, Command},
@@ -17,7 +18,7 @@ use anyhow::{Context as _, Result};
 use eframe::egui::{self, RichText};
 use garment_core::{
     duplicate_file, file_name_for, load, rename_file, studio::Preview, studio::StudioData,
-    templates::Role, Autosaver, Pending, Recent, Recovery, Session,
+    templates::Role, AdminLock, Autosaver, Pending, Recent, Recovery, Session,
 };
 use garment_mesh::camera::View;
 use garment_pattern::{Library, Template};
@@ -117,8 +118,11 @@ pub struct App {
     viewer: Viewer,
     /// Template yang sedang dilihat tanpa membuat project.
     preview: Option<Template>,
-    /// `Some` hanya bila dijalankan dengan `--admin`.
+    /// `Some` selama mode admin.
     admin: Option<Admin>,
+    lock: AdminLock,
+    /// Dialog kata sandi yang sedang terbuka.
+    gate: Option<Gate>,
     recent: Recent,
     autosave: Autosaver,
     /// Recovery yang diabaikan selama jendela ini terbuka. Filenya tidak disentuh.
@@ -194,14 +198,16 @@ impl App {
             projects_folder,
             rows: projects::Rows::default(),
             library,
-            studio: Studio::new(data, if admin { Role::Admin } else { Role::User }),
+            studio: Studio::new(data, Role::User),
             export: Export::new(data),
             fabric_screen: FabricScreen::default(),
             pan_3d: false,
             screen: Screen::Home,
             viewer: Viewer::default(),
             preview: None,
-            admin: admin.then(Admin::default),
+            admin: None,
+            lock: AdminLock::new(data),
+            gate: admin.then(Gate::default),
             pending,
             recent,
             autosave,
@@ -815,6 +821,40 @@ impl App {
         })
     }
 
+    fn set_admin(&mut self, on: bool) {
+        self.admin = on.then(Admin::default);
+        self.studio
+            .set_role(if on { Role::Admin } else { Role::User });
+        if !on && matches!(self.screen, Screen::Designer | Screen::Fabrics) {
+            self.screen = Screen::Home;
+        }
+        self.preview = None;
+        self.fabric_screen = FabricScreen::default();
+        self.message = if on {
+            "Mode admin aktif".into()
+        } else {
+            "Kembali ke mode pengguna".into()
+        };
+    }
+
+    /// Keluar mode admin ditahan selama ada kerja admin yang belum selesai.
+    fn admin_busy(&self) -> bool {
+        self.studio.wizard_open() || self.admin.as_ref().is_some_and(Admin::is_dirty)
+    }
+
+    fn gate(&mut self, ctx: &egui::Context) {
+        let Some(gate) = &mut self.gate else {
+            return;
+        };
+        match gate.show(ctx, &self.lock) {
+            Outcome::Stay => return,
+            Outcome::Cancel => {}
+            Outcome::Enter => self.set_admin(true),
+            Outcome::Changed => self.message = "Kata sandi admin diganti".into(),
+        }
+        self.gate = None;
+    }
+
     fn menu(&mut self, ctx: &egui::Context) -> Option<Action> {
         let mut action = None;
         let open = self.session.is_some();
@@ -827,6 +867,8 @@ impl App {
         };
         let (can_delete, _) = self.delete_tip();
         let designer = self.session.is_none() && self.screen == Screen::Designer && admin;
+        let busy = self.admin_busy();
+        let (mut enter, mut leave, mut change) = (false, false, false);
         egui::TopBottomPanel::top("menu")
             .frame(toolbar::frame(ctx))
             .show(ctx, |ui| {
@@ -905,6 +947,25 @@ impl App {
                         }
                     });
                     ui.menu_button("Bantuan", |ui| {
+                        if admin {
+                            if ui.button("Ganti kata sandi admin…").clicked() {
+                                change = true;
+                                ui.close_menu();
+                            }
+                            let exit = egui::Button::new("Keluar mode admin");
+                            if ui
+                                .add_enabled(!busy, exit)
+                                .on_disabled_hover_text("Selesaikan atau tutup kerja admin dulu")
+                                .clicked()
+                            {
+                                leave = true;
+                                ui.close_menu();
+                            }
+                        } else if ui.button("Masuk mode admin…").clicked() {
+                            enter = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
                         if ui.button("Tentang Garment Studio").clicked() {
                             self.settings_open = true;
                             ui.close_menu();
@@ -916,6 +977,15 @@ impl App {
                     });
                 });
             });
+        if enter {
+            self.gate = Some(Gate::default());
+        }
+        if change {
+            self.gate = Some(Gate::change());
+        }
+        if leave {
+            self.set_admin(false);
+        }
         action
     }
 
@@ -1746,6 +1816,7 @@ impl eframe::App for App {
             }
         }
         let menu = self.menu(ctx);
+        self.gate(ctx);
         let standard = self.standard_bar(ctx);
         self.status_bar(ctx);
         let open_shortcut = !ctx.wants_keyboard_input()

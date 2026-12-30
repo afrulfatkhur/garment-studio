@@ -48,7 +48,7 @@ nama, versi, dan ID-nya; isi project tidak diubah.
 - Setelah keluar tidak wajar, Beranda menawarkan Pulihkan, Abaikan, atau Hapus Recovery.
 - File project yang rusak: aplikasi menawarkan membuka `.bak`; file rusak tidak ditimpa.
 
-`--admin` tetap hanya pemisah alur, bukan sistem keamanan multi-pengguna.
+Mode admin tetap hanya pemisah alur, bukan sistem keamanan multi-pengguna.
 
 ## Tab project dan Ekspor Gambar
 

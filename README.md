@@ -9,11 +9,12 @@ Arsitektur: `docs/architecture.md`. Lisensi: `docs/licenses.md`.
 2. `cargo run -p garment-app` atau `cargo build --release` (hasil di `target\release\garment-app.exe`).
 3. `cargo test --workspace`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`.
 
-Pattern Designer: `cargo run -p garment-app -- --admin` (tutup dulu jendela yang lain).
+Satu aplikasi untuk pengguna dan admin: selalu mulai sebagai pengguna. Admin masuk lewat menu
+**Bantuan → Masuk mode admin…** (kata sandi dibuat saat pertama kali masuk; lihat `docs/mode-admin.md`).
 
 ## Library template 3D
 
-1. Admin: `cargo run --release -p garment-app -- --admin`, lalu **Impor FBX** (FBX biner).
+1. Admin: `cargo run --release -p garment-app`, masuk mode admin, lalu **Impor FBX** (FBX biner).
 2. Ikuti wizard sampai **Terbitkan**.
 3. Pengguna: `cargo run --release -p garment-app`, buka **Library Template**, **Project baru dari
    template ini**, ekspor panduan UV (PDF vektor atau PNG), hias di CorelDRAW, **Impor desain**,
@@ -24,7 +25,7 @@ Setiap project terbuka punya tab sendiri. Tab **Ekspor Gambar** menyusun tampak 
 atau samping dari beberapa project di atas latar unggahan, dengan catatan opsional, lalu
 mengekspor JPEG atau PNG.
 
-`--admin` memisahkan alur, bukan pengamanan. Lihat `docs/fbx-library-architecture.md`.
+Kata sandi admin memisahkan alur, bukan pengamanan. Lihat `docs/fbx-library-architecture.md`.
 
 ## Pose lengan
 
@@ -47,7 +48,7 @@ muncul Pulihkan, Abaikan, Hapus Recovery. Abaikan hanya menyembunyikan sampai ap
 - [ ] `cargo test --workspace` lulus dengan toolchain MSVC.
 - [ ] Project berpola dari build sebelumnya terbuka dan bentuknya sama.
 - [ ] Templates, New project, zoom/pan/seleksi, Simpan lalu buka ulang.
-- [ ] `--admin`: versi baru, seret titik dan kurva, Urungkan/Ulangi, Simpan draf, Terbitkan.
+- [ ] Mode admin: versi baru, seret titik dan kurva, Urungkan/Ulangi, Simpan draf, Terbitkan.
 - [ ] Baru, ganti nama, Simpan, Tutup, buka dari daftar terbaru.
 - [ ] Buka, Simpan sebagai, Duplikat lewat dialog Windows, termasuk nama tanpa ekstensi.
 - [ ] Hapus memindahkan file ke Recycle Bin.

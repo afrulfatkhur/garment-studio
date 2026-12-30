@@ -28,7 +28,7 @@ Validasi hanya melaporkan; bentuk pola tidak pernah diubah otomatis. Penyuntinga
 ## Pemakaian
 - Templates → Select Template, atau New project (master T-Shirt terbit terbaru).
 - Kanvas: scroll untuk zoom, seret untuk pan, klik komponen untuk ukuran sisi.
-- Pattern Designer: jalankan `garment-app --admin`. Flag ini memisahkan tampilan, bukan pengamanan.
+- Pattern Designer: hanya di mode admin (lihat `mode-admin.md`). Ini memisahkan tampilan, bukan pengamanan.
   Pilih versi terbit → Buat versi baru → seret titik atau pegangan kurva → Simpan draf → Terbitkan.
 
 ## Batasan

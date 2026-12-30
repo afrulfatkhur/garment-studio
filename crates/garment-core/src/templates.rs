@@ -417,6 +417,10 @@ impl TemplateStore {
         self.role
     }
 
+    pub fn set_role(&mut self, role: Role) {
+        self.role = role;
+    }
+
     fn require(&self, permission: Permission) -> Result<()> {
         if !self.role.can(permission) {
             bail!("Tindakan ini hanya untuk admin");

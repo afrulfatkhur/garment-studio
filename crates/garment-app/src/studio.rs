@@ -301,6 +301,22 @@ impl Studio {
         }
     }
 
+    /// Ganti mode tanpa membuang model dan project yang sedang terbuka.
+    pub fn set_role(&mut self, role: Role) {
+        if let Ok(store) = &mut self.store {
+            store.set_role(role);
+        }
+        self.fabrics.set_role(role);
+        self.edit = None;
+        self.confirm_delete = None;
+        self.selected = None;
+        self.stale = true;
+        if !role.can(Permission::ManageTemplates) {
+            self.wizard = None;
+            self.poses = None;
+        }
+    }
+
     pub fn fabrics(&self) -> &Fabrics {
         &self.fabrics
     }
