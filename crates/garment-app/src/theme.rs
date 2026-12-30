@@ -44,7 +44,7 @@ pub const LIGHT: Palette = Palette {
     bg: rgb(0xE9EAEC),
     toolbar: rgb(0xF4F4F4),
     surface: rgb(0xFAFAFA),
-    canvas: rgb(0xDADDE1),
+    canvas: rgb(0xD4D4D4),
     piece: rgb(0xFFFFFF),
     text: rgb(0x242424),
     muted: rgb(0x5E5E5E),

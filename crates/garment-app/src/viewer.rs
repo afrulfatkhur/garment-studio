@@ -256,6 +256,55 @@ impl Viewer {
         }
     }
 
+    /// Isi komponen terpilih dengan satu warna (palet). `false` jika tidak ada yang terpilih.
+    pub fn fill_selected(&mut self, template: &mut Template, [r, g, b]: [u8; 3]) -> bool {
+        let Some(piece_id) = self
+            .selected
+            .and_then(|i| template.pieces.get(i))
+            .map(|p| p.id.clone())
+        else {
+            return false;
+        };
+        let before = template.clone();
+        match template
+            .panel_styles
+            .iter_mut()
+            .find(|s| s.piece_id == piece_id)
+        {
+            Some(style) => {
+                style.base_rgba = [r, g, b, 255];
+                style.gradient = None;
+            }
+            None => template.panel_styles.push(PanelStyle {
+                piece_id,
+                base_rgba: [r, g, b, 255],
+                gradient: None,
+                background_asset_id: None,
+            }),
+        }
+        if *template != before {
+            self.record(before);
+        }
+        true
+    }
+
+    pub fn can_undo(&self) -> (bool, bool) {
+        (!self.undo.is_empty(), !self.redo.is_empty())
+    }
+
+    /// Urungkan atau ulangi perubahan warna dan artwork.
+    pub fn step(&mut self, template: &mut Template, back: bool) {
+        if back {
+            self.undo(template);
+        } else {
+            self.redo(template);
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selected.is_some()
+    }
+
     fn record(&mut self, before: Template) {
         // Dipanggil hanya saat aksi artwork berubah, bukan saat pola geometri diedit.
         self.undo.push(before);

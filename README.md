@@ -11,6 +11,15 @@ Arsitektur: `docs/architecture.md`. Lisensi: `docs/licenses.md`.
 
 Pattern Designer: `cargo run -p garment-app -- --admin` (tutup dulu jendela yang lain).
 
+## Library template 3D
+
+1. Admin: `cargo run --release -p garment-app -- --admin`, lalu **Impor FBX** (FBX biner).
+2. Ikuti wizard sampai **Terbitkan**.
+3. Pengguna: `cargo run --release -p garment-app`, buka **Library Template**, **Pakai template**,
+   ekspor panduan UV, hias di CorelDRAW, lalu **Impor desain**.
+
+`--admin` memisahkan alur, bukan pengamanan. Lihat `docs/fbx-library-architecture.md`.
+
 ## Troubleshooting
 - `link.exe not found`: pasang Build Tools C++. Rust minimal 1.89.
 - Log: `%APPDATA%\GarmentStudio\data\garment-studio.log`.

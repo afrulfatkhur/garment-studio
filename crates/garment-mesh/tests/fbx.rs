@@ -1,4 +1,7 @@
-use garment_mesh::fbx::{parse, HEIGHT_MM};
+use garment_mesh::{
+    fbx::{parse, HEIGHT_MM},
+    inspect::{inspect, thumbnail},
+};
 
 fn array(kind: u8, raw: &[u8], size: usize) -> Vec<u8> {
     let mut out = vec![kind];
@@ -76,11 +79,46 @@ fn layer(name: &'static str, values: &'static str, data: &[f64]) -> N {
 
 /// Satu persegi 10×20 dengan UV penuh.
 fn quad(indices: &[i32]) -> Vec<u8> {
+    file(indices, vec![], vec![])
+}
+
+fn long(v: i64) -> Vec<u8> {
+    let mut out = vec![b'L'];
+    out.extend(v.to_le_bytes());
+    out
+}
+
+fn double(v: f64) -> Vec<u8> {
+    let mut out = vec![b'D'];
+    out.extend(v.to_le_bytes());
+    out
+}
+
+fn property(name: &str, v: [f64; 3]) -> N {
+    let mut props = vec![text(name), text(name), text(""), text("A")];
+    props.extend(v.map(double));
+    N::Node("P", props, vec![])
+}
+
+fn model_node(id: i64, properties: Vec<N>) -> N {
+    N::Node(
+        "Model",
+        vec![long(id), text("Badan"), text("Mesh")],
+        vec![N::Node("Properties70", vec![], properties)],
+    )
+}
+
+fn connect(child: i64, parent: i64) -> N {
+    N::Node("C", vec![text("OO"), long(child), long(parent)], vec![])
+}
+
+/// Geometri ber-ID 1, plus node dan koneksi tambahan.
+fn file(indices: &[i32], nodes: Vec<N>, connections: Vec<N>) -> Vec<u8> {
     let mut out = b"Kaydara FBX Binary  \x00\x1a\x00".to_vec();
     out.extend(7400u32.to_le_bytes());
     let geometry = N::Node(
         "Geometry",
-        vec![],
+        vec![long(1), text("geo"), text("Mesh")],
         vec![
             N::Node(
                 "Vertices",
@@ -94,7 +132,10 @@ fn quad(indices: &[i32]) -> Vec<u8> {
             layer("LayerElementUV", "UV", &[0., 0., 1., 0., 1., 1., 0., 1.]),
         ],
     );
-    write(&mut out, &N::Node("Objects", vec![], vec![geometry]));
+    let mut objects = vec![geometry];
+    objects.extend(nodes);
+    write(&mut out, &N::Node("Objects", vec![], objects));
+    write(&mut out, &N::Node("Connections", vec![], connections));
     out.extend([0; 13]);
     out
 }
@@ -132,4 +173,78 @@ fn rejects_broken_files_without_panicking() {
         bad[i] ^= 0xff;
         let _ = parse(&bad);
     }
+}
+
+#[test]
+fn applies_parent_and_node_transforms() {
+    // Induk memutar 90° pada Z; anak mengecilkan sumbu X menjadi setengah.
+    let data = file(
+        &[0, 1, 2, -4],
+        vec![
+            model_node(2, vec![property("Lcl Scaling", [0.5, 1.0, 1.0])]),
+            model_node(3, vec![property("Lcl Rotation", [0.0, 0.0, 90.0])]),
+        ],
+        vec![connect(1, 2), connect(2, 3), connect(3, 0)],
+    );
+    let model = parse(&data).unwrap();
+    // 10×20 → X setengah 5×20 → diputar menjadi 20 lebar, 5 tinggi.
+    assert!(
+        (model.size_cm[0] - 20.0).abs() < 1e-4,
+        "{:?}",
+        model.size_cm
+    );
+    assert!((model.size_cm[1] - 5.0).abs() < 1e-4);
+    assert_eq!(model.parts.len(), 1);
+    assert_eq!(model.parts[0].name, "Badan");
+    assert!(!model.mirrored);
+}
+
+#[test]
+fn mirrored_node_keeps_triangles_facing_their_normals() {
+    let data = file(
+        &[0, 1, 2, -4],
+        vec![model_node(
+            2,
+            vec![property("Lcl Scaling", [-1.0, 1.0, 1.0])],
+        )],
+        vec![connect(1, 2)],
+    );
+    let model = parse(&data).unwrap();
+    assert!(model.mirrored);
+    let [a, b, c] = [0, 1, 2].map(|k| model.positions[model.indices[k] as usize]);
+    let z = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    assert!(z * model.normals[0][2] > 0.0);
+}
+
+#[test]
+fn inspection_reports_islands_and_thumbnail_draws_model() {
+    let model = parse(&quad(&[0, 1, 2, -4])).unwrap();
+    let report = inspect(&model);
+    assert_eq!((report.triangles, report.islands.len()), (2, 1));
+    assert_eq!(report.outside, 0);
+    assert!(report.overlap < 0.02);
+    // 20 satuan pada faktor 1 = 20 cm, masih dalam batas wajar.
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let image = thumbnail(&model, 64, [200, 100, 50]);
+    assert_eq!(image.len(), 64 * 64 * 4);
+    assert_eq!(image[3], 0);
+    assert_eq!(image[(32 * 64 + 32) * 4 + 3], 255);
+}
+
+#[test]
+fn shared_uv_is_reported_only_when_surfaces_are_far_apart() {
+    let mut model = parse(&quad(&[0, 1, 2, -4])).unwrap();
+    let mut second = |depth: f32| {
+        let mut m = parse(&quad(&[0, 1, 2, -4])).unwrap();
+        m.positions.iter_mut().for_each(|p| p[2] += depth);
+        model = parse(&quad(&[0, 1, 2, -4])).unwrap();
+        let base = model.positions.len() as u32;
+        model.positions.extend(m.positions);
+        model.normals.extend(m.normals);
+        model.uvs.extend(m.uvs);
+        model.indices.extend(m.indices.iter().map(|i| i + base));
+        inspect(&model).overlap
+    };
+    assert!(second(3.0) < 0.02, "dua sisi kain tebal");
+    assert!(second(200.0) > 0.9, "dua tempat berbeda");
 }

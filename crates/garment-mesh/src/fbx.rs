@@ -1,7 +1,10 @@
-//! Pembaca FBX biner secukupnya untuk model pakaian jadi: posisi, normal, dan UV semua mesh.
-//! Transformasi node tidak dipakai; hasilnya dipusatkan dan diskalakan ke `HEIGHT_MM` (sumbu Y ke atas).
+//! Pembaca FBX biner untuk model pakaian jadi: posisi, normal, UV, material, dan transformasi
+//! node (termasuk induk, pivot, dan transformasi geometri). Skema `InheritType`, deformer,
+//! animasi, dan FBX ASCII tidak didukung.
+//! Hasilnya dipusatkan, sumbu Y ke atas, diskalakan ke `HEIGHT_MM`; ukuran asli dicatat.
 //! Masukan dianggap tidak tepercaya: setiap panjang dan indeks diperiksa.
 
+use crate::transform::{self, Matrix};
 use std::collections::{HashMap, HashSet};
 
 pub const HEIGHT_MM: f32 = 700.0;
@@ -19,12 +22,28 @@ pub struct Model {
     pub indices: Vec<u32>,
     /// Garis tepi pulau UV, untuk panduan desain.
     pub outline: Vec<[[f32; 2]; 2]>,
+    pub parts: Vec<Part>,
+    /// Nama material yang terpasang pada mesh.
+    pub materials: Vec<String>,
+    /// Ukuran asli lebar, tinggi, tebal menurut satuan file.
+    pub size_cm: [f32; 3],
+    /// Ada transformasi yang mencerminkan mesh (urutan segitiga sudah dibalik).
+    pub mirrored: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Part {
+    pub name: String,
+    pub vertices: usize,
+    pub triangles: usize,
 }
 
 enum Prop {
     Text(Vec<u8>),
     Floats(Vec<f64>),
     Ints(Vec<i64>),
+    Int(i64),
+    Float(f64),
     Other,
 }
 
@@ -134,14 +153,10 @@ impl<'a> Reader<'a> {
                 self.take(2)?;
                 Prop::Other
             }
-            b'I' | b'F' => {
-                self.take(4)?;
-                Prop::Other
-            }
-            b'D' | b'L' => {
-                self.take(8)?;
-                Prop::Other
-            }
+            b'I' => Prop::Int(i64::from(i32::from_le_bytes(self.array()?))),
+            b'F' => Prop::Float(f64::from(f32::from_le_bytes(self.array()?))),
+            b'D' => Prop::Float(f64::from_le_bytes(self.array()?)),
+            b'L' => Prop::Int(i64::from_le_bytes(self.array()?)),
             b'S' | b'R' => {
                 let len = self.u32()? as usize;
                 Prop::Text(self.take(len)?.to_vec())
@@ -241,11 +256,13 @@ impl Layer<'_> {
 /// Sisi UV → (jumlah pemakaian, titik ujungnya). Kunci: pasangan (titik, indeks UV).
 type Edges = HashMap<[(usize, usize); 2], (u32, [u32; 2])>;
 
-fn geometry(node: &Node, model: &mut Model) -> Result<(), String> {
+fn geometry(node: &Node, matrix: &Matrix, model: &mut Model) -> Result<bool, String> {
     let (Some(points), Some(corners)) = (node.floats("Vertices"), node.ints("PolygonVertexIndex"))
     else {
-        return Ok(());
+        return Ok(false);
     };
+    let normal_matrix = transform::normal_matrix(matrix).ok_or("Skala node bernilai nol")?;
+    let mirrored = transform::determinant(matrix) < 0.0;
     let normals = node
         .child("LayerElementNormal")
         .and_then(|n| Layer::of(n, "Normals", "NormalsIndex"))
@@ -270,7 +287,8 @@ fn geometry(node: &Node, model: &mut Model) -> Result<(), String> {
                 let p = points.get(from..from + 3).ok_or(BROKEN)?;
                 let normal: [f32; 3] = normals.get(n).ok_or(BROKEN)?;
                 let [u, v]: [f32; 2] = uvs.get(t).ok_or(BROKEN)?;
-                let position = [p[0] as f32, p[1] as f32, p[2] as f32];
+                let position = transform::point(matrix, [p[0], p[1], p[2]]);
+                let normal = transform::direction(&normal_matrix, normal);
                 if !position
                     .iter()
                     .chain(&normal)
@@ -292,9 +310,11 @@ fn geometry(node: &Node, model: &mut Model) -> Result<(), String> {
             continue;
         }
         for k in 2..polygon.len() {
-            model
-                .indices
-                .extend([polygon[0].0, polygon[k - 1].0, polygon[k].0]);
+            let (mut b, mut c) = (polygon[k - 1].0, polygon[k].0);
+            if mirrored {
+                std::mem::swap(&mut b, &mut c);
+            }
+            model.indices.extend([polygon[0].0, b, c]);
         }
         for k in 0..polygon.len() {
             let (a, b) = (polygon[k], polygon[(k + 1) % polygon.len()]);
@@ -312,7 +332,69 @@ fn geometry(node: &Node, model: &mut Model) -> Result<(), String> {
     model
         .outline
         .extend(open.iter().map(|e| e.map(|i| model.uvs[i as usize])));
-    Ok(())
+    model.mirrored |= mirrored;
+    Ok(true)
+}
+
+/// `Properties70` sebuah objek: nama → nilai angka.
+fn properties(node: &Node) -> HashMap<&[u8], Vec<f64>> {
+    let mut out = HashMap::new();
+    let Some(list) = node.child("Properties70") else {
+        return out;
+    };
+    for p in &list.children {
+        let Some(Prop::Text(name)) = p.props.first() else {
+            continue;
+        };
+        let values = p
+            .props
+            .iter()
+            .skip(4)
+            .filter_map(|v| match v {
+                Prop::Float(f) => Some(*f),
+                Prop::Int(i) => Some(*i as f64),
+                _ => None,
+            })
+            .collect();
+        out.insert(name.as_slice(), values);
+    }
+    out
+}
+
+fn id_of(node: &Node) -> Option<i64> {
+    match node.props.first()? {
+        Prop::Int(id) => Some(*id),
+        _ => None,
+    }
+}
+
+/// Nama objek FBX berbentuk `nama\0\x01Kelas`.
+fn name_of(node: &Node) -> String {
+    match node.props.get(1) {
+        Some(Prop::Text(raw)) => {
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            String::from_utf8_lossy(&raw[..end]).into_owned()
+        }
+        _ => String::new(),
+    }
+}
+
+/// Matriks dunia sebuah node `Model`, mengikuti rantai induknya.
+fn world(
+    id: i64,
+    models: &HashMap<i64, &Node>,
+    parent_of: &HashMap<i64, i64>,
+) -> Result<Matrix, String> {
+    let mut matrix = transform::IDENTITY;
+    let mut current = Some(id);
+    for _ in 0..64 {
+        let Some(node) = current.and_then(|i| models.get(&i).map(|n| (i, *n))) else {
+            return Ok(matrix);
+        };
+        matrix = transform::multiply(&transform::local(&properties(node.1)), &matrix);
+        current = parent_of.get(&node.0).copied();
+    }
+    Err("Hierarki node FBX berputar".into())
 }
 
 /// Baca model dari isi file FBX biner.
@@ -326,19 +408,90 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
         wide: false,
     };
     reader.wide = reader.u32()? >= 7500;
-    let mut model = Model::default();
-    let mut seen = HashSet::new();
-    while reader.pos < data.len() {
-        let Some(node) = reader.node(0)? else { break };
-        if node.name != b"Objects" {
-            continue;
-        }
-        for (i, child) in node.children.iter().enumerate() {
-            if child.name == b"Geometry" && seen.insert(i) {
-                geometry(child, &mut model)?;
-            }
+    let mut top = Vec::new();
+    // Daftar node teratas diakhiri node kosong; tanpanya file dianggap terpotong.
+    while let Some(node) = reader.node(0)? {
+        top.push(node);
+    }
+    let section = |name: &str| top.iter().find(|n| n.name == name.as_bytes());
+    let objects = section("Objects").ok_or("Tidak ada mesh di dalam file FBX")?;
+    let mut models = HashMap::new();
+    let mut materials = HashMap::new();
+    for child in &objects.children {
+        let Some(id) = id_of(child) else { continue };
+        if child.name == b"Model" {
+            models.insert(id, child);
+        } else if child.name == b"Material" {
+            materials.insert(id, name_of(child));
         }
     }
+    // Koneksi "OO": (anak, induk).
+    let mut parent_of = HashMap::new();
+    let mut used = HashSet::new();
+    for c in section("Connections").map_or(&[][..], |c| &c.children) {
+        let [Prop::Text(kind), Prop::Int(child), Prop::Int(parent), ..] = c.props.as_slice() else {
+            continue;
+        };
+        if kind != b"OO" {
+            continue;
+        }
+        if materials.contains_key(child) {
+            used.insert(*child);
+        } else {
+            parent_of.insert(*child, *parent);
+        }
+    }
+    let mut model = Model::default();
+    for child in &objects.children {
+        if child.name != b"Geometry" {
+            continue;
+        }
+        let owner = id_of(child).and_then(|id| parent_of.get(&id).copied());
+        let mut matrix = transform::IDENTITY;
+        let mut name = name_of(child);
+        if let Some(owner) = owner.filter(|o| models.contains_key(o)) {
+            let node = models[&owner];
+            let geometric = transform::geometric(&properties(node));
+            matrix = transform::multiply(&world(owner, &models, &parent_of)?, &geometric);
+            name = name_of(node);
+        }
+        let (vertices, triangles) = (model.positions.len(), model.indices.len() / 3);
+        if geometry(child, &matrix, &mut model)? {
+            model.parts.push(Part {
+                name,
+                vertices: model.positions.len() - vertices,
+                triangles: model.indices.len() / 3 - triangles,
+            });
+        }
+    }
+    let mut names: Vec<(i64, String)> = used
+        .into_iter()
+        .filter_map(|id| Some((id, materials.remove(&id)?)))
+        .collect();
+    names.sort_unstable_by_key(|n| n.0);
+    model.materials = names.into_iter().map(|n| n.1).collect();
+
+    let settings = section("GlobalSettings")
+        .map(properties)
+        .unwrap_or_default();
+    let setting = |name: &str, default: f64| {
+        settings
+            .get(name.as_bytes())
+            .and_then(|v| v.first().copied())
+            .unwrap_or(default)
+    };
+    // Sumbu Z ke atas diputar menjadi Y ke atas.
+    if setting("UpAxis", 1.0) as i64 == 2 {
+        let sign = if setting("UpAxisSign", 1.0) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        for v in model.positions.iter_mut().chain(model.normals.iter_mut()) {
+            *v = [v[0], v[2] * sign, -v[1] * sign];
+        }
+    }
+    let unit_cm = setting("UnitScaleFactor", 1.0) as f32;
     if model.indices.is_empty() {
         return Err("Tidak ada mesh di dalam file FBX".into());
     }
@@ -353,6 +506,10 @@ pub fn parse(data: &[u8]) -> Result<Model, String> {
     if hi[1] - lo[1] <= f32::EPSILON {
         return Err("Ukuran model tidak masuk akal".into());
     }
+    if !lo.iter().chain(&hi).all(|v| v.is_finite()) {
+        return Err("Ukuran model tidak masuk akal".into());
+    }
+    model.size_cm = std::array::from_fn(|k| (hi[k] - lo[k]) * unit_cm);
     let scale = HEIGHT_MM / (hi[1] - lo[1]);
     for p in &mut model.positions {
         for k in 0..3 {

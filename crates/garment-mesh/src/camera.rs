@@ -37,6 +37,8 @@ pub enum View {
     Front,
     Back,
     Side,
+    /// Sisi berlawanan dari `Side`.
+    OtherSide,
     Top,
 }
 
@@ -98,6 +100,7 @@ impl Camera {
             View::Front => (0.0, 0.0),
             View::Back => (std::f32::consts::PI, 0.0),
             View::Side => (std::f32::consts::FRAC_PI_2, 0.0),
+            View::OtherSide => (-std::f32::consts::FRAC_PI_2, 0.0),
             View::Top => (0.0, 1.55),
         };
     }

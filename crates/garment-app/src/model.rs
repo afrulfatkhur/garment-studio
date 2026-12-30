@@ -1,12 +1,15 @@
-//! Ujicoba "Model 3D": pakaian jadi (FBX) dari komputer pengguna, ditempeli satu gambar desain
-//! yang mengikuti layout UV model. Pilihan di sini belum disimpan di project.
+//! Model pakaian jadi (FBX) yang ditempeli satu gambar desain sesuai layout UV-nya.
+//! Desain dan warna yang dipilih belum disimpan sebagai project (Milestone 4).
 use crate::{texture, view3d, viewer};
 use eframe::{
     egui::{self, Color32},
     egui_wgpu::RenderState,
     wgpu,
 };
-use garment_mesh::fbx;
+use garment_mesh::{
+    fbx,
+    inspect::{self, Report},
+};
 use rfd::FileDialog;
 use std::{
     path::{Path, PathBuf},
@@ -76,7 +79,7 @@ struct Out {
 
 struct Loaded {
     model: fbx::Model,
-    name: String,
+    report: Report,
     normal: Option<image::RgbaImage>,
 }
 
@@ -104,8 +107,8 @@ pub struct ModelView {
     pub refit: bool,
 }
 
-/// Peta normal yang diekspor di folder yang sama dengan model: nama model + "normal".
-fn normal_map_beside(path: &Path) -> Option<PathBuf> {
+/// Peta yang diekspor di folder yang sama dengan model: nama model + akhiran, mis. `_normal`.
+pub fn map_beside(path: &Path, suffix: &str) -> Option<PathBuf> {
     let stem = path.file_stem()?.to_str()?.to_lowercase();
     std::fs::read_dir(path.parent()?)
         .ok()?
@@ -115,29 +118,30 @@ fn normal_map_beside(path: &Path) -> Option<PathBuf> {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             let name = name.to_lowercase();
             name.starts_with(&stem)
-                && name.contains("_normal")
+                && name.contains(suffix)
                 && (name.ends_with(".png") || name.ends_with(".jpg"))
         })
 }
 
-fn load(path: PathBuf) -> Result<Loaded, String> {
+fn load(path: PathBuf, normal: Option<PathBuf>) -> Result<Loaded, String> {
     let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
     if size > MAX_FILE_BYTES {
         return Err("File model terlalu besar (maksimum 400 MB)".into());
     }
     let data = std::fs::read(&path).map_err(|e| e.to_string())?;
     let model = fbx::parse(&data)?;
-    let normal = normal_map_beside(&path)
-        .and_then(|p| image::open(p).ok())
-        .map(|i| shrink(i.to_rgba8()));
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("model")
-        .to_owned();
+    let normal = match normal {
+        Some(p) => Some(shrink(
+            image::open(&p)
+                .map_err(|e| format!("Peta normal tidak bisa dibuka: {e}"))?
+                .to_rgba8(),
+        )),
+        None => None,
+    };
+    let report = inspect::inspect(&model);
     Ok(Loaded {
         model,
-        name,
+        report,
         normal,
     })
 }
@@ -220,62 +224,63 @@ impl ModelView {
         Some((lo, hi))
     }
 
-    pub fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            let busy = self.loading.is_some();
-            if ui
-                .add_enabled(!busy, egui::Button::new("Impor model (FBX)…"))
-                .clicked()
-            {
-                if let Some(path) = FileDialog::new()
-                    .add_filter("FBX biner", &["fbx"])
-                    .pick_file()
-                {
-                    let (send, receive) = mpsc::channel();
-                    let ctx = ui.ctx().clone();
-                    std::thread::spawn(move || {
-                        let _ = send.send(load(path));
-                        ctx.request_repaint();
-                    });
-                    self.loading = Some(receive);
-                    self.message = None;
-                }
-            }
-            if ui
-                .add_enabled(self.loaded.is_some(), egui::Button::new("Impor desain…"))
-                .on_hover_text("Satu gambar persegi yang mengikuti panduan UV model")
-                .clicked()
-            {
-                self.pick_design();
-            }
-            if ui
-                .add_enabled(self.design.is_some(), egui::Button::new("Lepas desain"))
-                .clicked()
-            {
-                self.design = None;
-                self.message = None;
-                self.changed();
-            }
-            ui.label("Warna dasar");
-            let mut color = self.base();
-            if ui.color_edit_button_srgba(&mut color).changed() {
-                self.color = Some(color);
-                self.changed();
-            }
-            if ui
-                .add_enabled(
-                    self.loaded.is_some(),
-                    egui::Button::new("Simpan panduan UV…"),
-                )
-                .on_hover_text("Garis pola model, untuk alas desain di CorelDRAW")
-                .clicked()
-            {
-                self.save_guide();
-            }
+    /// Muat model di thread latar; hasilnya diambil lewat `poll`.
+    pub fn load(&mut self, ctx: &egui::Context, path: PathBuf, normal: Option<PathBuf>) {
+        let (send, receive) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(load(path, normal));
+            ctx.request_repaint();
         });
+        self.loading = Some(receive);
+        self.loaded = None;
+        self.mesh = None;
+        self.design = None;
+        self.color = None;
+        self.message = None;
+        self.changed();
     }
 
-    fn pick_design(&mut self) {
+    pub fn loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    pub fn report(&self) -> Option<&Report> {
+        Some(&self.loaded.as_ref()?.report)
+    }
+
+    pub fn model(&self) -> Option<&fbx::Model> {
+        Some(&self.loaded.as_ref()?.model)
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    pub fn design_name(&self) -> Option<&str> {
+        self.design.as_ref().map(|d| d.1.as_str())
+    }
+
+    pub fn clear_design(&mut self) {
+        self.design = None;
+        self.message = None;
+        self.changed();
+    }
+
+    pub fn color(&self) -> [u8; 3] {
+        let [r, g, b, _] = self.base().to_array();
+        [r, g, b]
+    }
+
+    pub fn set_color(&mut self, [r, g, b]: [u8; 3]) {
+        let color = Color32::from_rgb(r, g, b);
+        if self.base() != color {
+            self.color = Some(color);
+            self.changed();
+        }
+    }
+
+    pub fn pick_design(&mut self) {
         let Some(path) = FileDialog::new()
             .add_filter("Gambar", &["png", "jpg", "jpeg", "pdf", "svg"])
             .pick_file()
@@ -287,12 +292,15 @@ impl ModelView {
         match decoded {
             Ok(image) => {
                 let (w, h) = image.dimensions();
-                self.message = (w.abs_diff(h) > w.max(h) / 100).then(|| {
-                    format!(
+                self.message = if w.abs_diff(h) > w.max(h) / 100 {
+                    Some(format!(
                         "Gambar {w}×{h} tidak persegi, ditaruh di tengah. \
                          Ekspor seukuran panduan UV agar posisinya pas."
-                    )
-                });
+                    ))
+                } else {
+                    (w < 2048)
+                        .then(|| format!("Resolusi {w}×{h} kecil; disarankan minimal 2048×2048"))
+                };
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -304,7 +312,7 @@ impl ModelView {
         }
     }
 
-    fn save_guide(&mut self) {
+    pub fn save_guide(&mut self) {
         let Some(loaded) = &self.loaded else { return };
         let Some(path) = FileDialog::new()
             .add_filter("PNG", &["png"])
@@ -319,7 +327,7 @@ impl ModelView {
         });
     }
 
-    fn poll(&mut self) {
+    pub fn poll(&mut self) {
         let Some(receive) = &self.loading else { return };
         match receive.try_recv() {
             Ok(Ok(loaded)) => {
@@ -415,14 +423,12 @@ impl ModelView {
             notes.push("Memuat model…".into());
         }
         if let Some(loaded) = &self.loaded {
-            let design = self.design.as_ref().map_or("tanpa desain", |d| &d.1);
-            let bump = if loaded.normal.is_some() {
-                ""
-            } else {
-                " · peta normal tidak ditemukan"
-            };
-            notes.push(format!("{} · {design}{bump}", loaded.name));
-            notes.push("Ujicoba: model dan desain ini belum disimpan di project".into());
+            if loaded.normal.is_none() {
+                notes.push("Tanpa peta normal".into());
+            }
+            if self.design.is_some() {
+                notes.push("Desain belum bisa disimpan sebagai project".into());
+            }
         }
         notes.extend(self.message.clone());
         notes
@@ -527,7 +533,7 @@ mod tests {
         for name in ["kaos.fbx", "lain_normal_1001.png", "kaos_normal_1001.png"] {
             std::fs::write(dir.path().join(name), b"x").unwrap();
         }
-        let found = normal_map_beside(&dir.path().join("kaos.fbx")).unwrap();
+        let found = map_beside(&dir.path().join("kaos.fbx"), "_normal").unwrap();
         assert_eq!(found, dir.path().join("kaos_normal_1001.png"));
     }
 }

@@ -4,6 +4,7 @@ mod file;
 mod recent;
 mod recovery;
 mod session;
+pub mod templates;
 
 pub use autosave::Autosaver;
 pub use file::{load, save, Project, FORMAT_VERSION};

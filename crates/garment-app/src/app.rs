@@ -1,10 +1,20 @@
 //! Tampilan dan interaksi. Aturan penyimpanan ada di `garment_core::Session`.
 use crate::{
-    admin::Admin, icons::Icon, status_bar, templates, theme, toolbar, viewer::Viewer, widgets,
+    admin::Admin,
+    icons::Icon,
+    shell::{self, Command},
+    status_bar,
+    studio::{Go, Studio},
+    templates, theme,
+    toolbar::{self, item},
+    viewer::Viewer,
+    widgets,
 };
 use anyhow::{Context as _, Result};
 use eframe::egui::{self, RichText};
-use garment_core::{file_name_for, load, Autosaver, Pending, Recent, Recovery, Session};
+use garment_core::{
+    file_name_for, load, templates::Role, Autosaver, Pending, Recent, Recovery, Session,
+};
 use garment_pattern::{Library, Template};
 use rfd::FileDialog;
 use std::{
@@ -19,6 +29,10 @@ const AUTOSAVE: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 enum Next {
     Home,
+    Library,
+    Wizard,
+    Studio,
+    Import,
     Templates,
     Designer,
     New,
@@ -45,17 +59,26 @@ enum Action {
     Restore(Pending),
     Ignore(Pending),
     Forget(PathBuf),
+    ImportDesign,
+    ExportGuide,
+    Undo(bool),
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Screen {
     Home,
+    Library,
+    Wizard,
+    Studio,
     Templates,
     Designer,
 }
 
 pub struct App {
     library: Library,
+    studio: Studio,
+    /// Alat Geser aktif pada kanvas 3D.
+    pan_3d: bool,
     screen: Screen,
     viewer: Viewer,
     /// Template yang sedang dilihat tanpa membuat project.
@@ -109,7 +132,12 @@ impl App {
             .collect::<Vec<_>>()
             .join(" ");
         let theme_file = data.join("theme.txt");
-        ctx_theme.set_theme(theme::load(&theme_file));
+        // Tanpa pilihan tersimpan, ruang kerja terang seperti aplikasi desain.
+        ctx_theme.set_theme(if theme_file.exists() {
+            theme::load(&theme_file)
+        } else {
+            egui::ThemePreference::Light
+        });
         Ok(Self {
             theme_file,
             last_error: None,
@@ -122,6 +150,8 @@ impl App {
             new_project_name: String::new(),
             new_project_error: None,
             library,
+            studio: Studio::new(data, if admin { Role::Admin } else { Role::User }),
+            pan_3d: false,
             screen: Screen::Home,
             viewer: Viewer::default(),
             preview: None,
@@ -284,13 +314,25 @@ impl App {
         if let Some(admin) = &mut self.admin {
             admin.discard();
         }
+        if matches!(next, Next::Import) {
+            self.studio.start_import();
+        }
         self.screen = match next {
+            Next::Library => Screen::Library,
+            Next::Wizard | Next::Import => Screen::Wizard,
+            Next::Studio => Screen::Studio,
             Next::Templates => Screen::Templates,
             Next::Designer => Screen::Designer,
             _ => Screen::Home,
         };
         match next {
-            Next::Home | Next::Templates | Next::Designer => {}
+            Next::Home
+            | Next::Library
+            | Next::Wizard
+            | Next::Studio
+            | Next::Import
+            | Next::Templates
+            | Next::Designer => {}
             Next::New => {
                 self.new_project_open = true;
                 self.new_project_error = None;
@@ -381,6 +423,17 @@ impl App {
                 self.refresh_pending();
             }
             Action::Forget(path) => self.recent.remove(&path)?,
+            Action::ImportDesign => self.studio.pick_design(),
+            Action::ExportGuide => self.studio.save_guide(),
+            Action::Undo(back) => {
+                if let Some(pattern) = self
+                    .session
+                    .as_mut()
+                    .and_then(|s| s.project_mut().pattern.as_mut())
+                {
+                    self.viewer.step(pattern, back);
+                }
+            }
         }
         Ok(())
     }
@@ -431,7 +484,10 @@ impl App {
             Some(s) if s.project().name.trim().is_empty() => "(tanpa nama)".into(),
             Some(s) => s.project().name.clone(),
             None => match self.screen {
-                Screen::Home => "Dashboard".into(),
+                Screen::Home => "Beranda".into(),
+                Screen::Library => "Library Template".into(),
+                Screen::Wizard => "Impor FBX".into(),
+                Screen::Studio => "Studio 3D".into(),
                 Screen::Templates => "Pattern Library".into(),
                 Screen::Designer => "Pattern Designer".into(),
             },
@@ -446,40 +502,70 @@ impl App {
         }
     }
 
-    /// Menu utama dan pemilih ruang kerja.
+    /// Screen 3D yang memakai toolbar properti dan palet sendiri.
+    fn three_d(&self) -> Option<Go> {
+        if self.session.is_some() {
+            return None;
+        }
+        match self.screen {
+            Screen::Wizard => Some(Go::Wizard),
+            Screen::Studio => Some(Go::Studio),
+            _ => None,
+        }
+    }
+
+    fn go_to(go: Go) -> Action {
+        Action::Switch(match go {
+            Go::Library => Next::Library,
+            Go::Wizard => Next::Wizard,
+            Go::Studio => Next::Studio,
+        })
+    }
+
     fn menu(&mut self, ctx: &egui::Context) -> Option<Action> {
         let mut action = None;
+        let open = self.session.is_some();
+        let admin = self.admin.is_some();
+        let studio = self.three_d() == Some(Go::Studio) && self.studio.can_fill(Go::Studio);
+        let (undo, redo) = if open {
+            self.viewer.can_undo()
+        } else {
+            (false, false)
+        };
+        let (can_delete, _) = self.delete_tip();
+        let designer = self.session.is_none() && self.screen == Screen::Designer && admin;
         egui::TopBottomPanel::top("menu")
             .frame(toolbar::frame(ctx))
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
+                    let mut entry = |ui: &mut egui::Ui, on: bool, label: &str, a: Action| {
+                        if ui.add_enabled(on, egui::Button::new(label)).clicked() {
+                            action = Some(a);
+                            ui.close_menu();
+                        }
+                    };
                     ui.menu_button("Berkas", |ui| {
-                        let open = self.session.is_some();
-                        let mut entry = |ui: &mut egui::Ui, on: bool, label: &str, a: Action| {
-                            if ui.add_enabled(on, egui::Button::new(label)).clicked() {
-                                action = Some(a);
-                                ui.close_menu();
-                            }
-                        };
-                        entry(ui, true, "Project baru", Action::Switch(Next::New));
+                        entry(ui, true, "Project pola baru", Action::Switch(Next::New));
                         entry(ui, true, "Buka project…", Action::Browse);
-                        entry(
-                            ui,
-                            self.admin.is_some()
-                                && self.session.is_none()
-                                && self.screen == Screen::Designer,
-                            "Import Pattern PDF…",
-                            Action::ImportPdf,
-                        );
                         ui.separator();
                         entry(ui, open, "Simpan", Action::Save);
                         entry(ui, open, "Simpan sebagai…", Action::SaveAs);
                         entry(ui, open, "Duplikat project…", Action::Duplicate);
-                        let (can_delete, _) = self.delete_tip();
                         entry(ui, can_delete, "Hapus project", Action::Ask(Ask::Delete));
                         entry(ui, open, "Tutup project", Action::Switch(Next::Home));
                         ui.separator();
+                        if admin {
+                            entry(ui, true, "Impor model FBX…", Action::Switch(Next::Import));
+                            entry(ui, designer, "Impor PDF pola…", Action::ImportPdf);
+                        }
+                        entry(ui, studio, "Impor desain…", Action::ImportDesign);
+                        entry(ui, studio, "Ekspor panduan UV…", Action::ExportGuide);
+                        ui.separator();
                         entry(ui, true, "Keluar", Action::Switch(Next::Quit));
+                    });
+                    ui.menu_button("Edit", |ui| {
+                        entry(ui, undo, "Urungkan warna/artwork", Action::Undo(true));
+                        entry(ui, redo, "Ulangi warna/artwork", Action::Undo(false));
                     });
                     ui.menu_button("Tampilan", |ui| {
                         let current = ui.ctx().options(|o| o.theme_preference);
@@ -494,79 +580,112 @@ impl App {
                             }
                         }
                     });
+                    ui.menu_button("Template", |ui| {
+                        entry(ui, true, "Library Template", Action::Switch(Next::Library));
+                        entry(ui, true, "Studio 3D", Action::Switch(Next::Studio));
+                        if admin {
+                            entry(ui, true, "Impor model FBX…", Action::Switch(Next::Import));
+                        }
+                        ui.separator();
+                        entry(
+                            ui,
+                            true,
+                            "Pattern Library (lama)",
+                            Action::Switch(Next::Templates),
+                        );
+                        if admin {
+                            entry(
+                                ui,
+                                true,
+                                "Pattern Designer (lama)",
+                                Action::Switch(Next::Designer),
+                            );
+                        }
+                    });
                     ui.menu_button("Bantuan", |ui| {
                         if ui.button("Tentang & tampilan").clicked() {
                             self.settings_open = true;
                             ui.close_menu();
                         }
                     });
-                    ui.separator();
-                    let at = |screen| self.session.is_none() && self.screen == screen;
-                    if ui.selectable_label(at(Screen::Home), "Dashboard").clicked() {
-                        action = Some(Action::Switch(Next::Home));
-                    }
-                    if ui
-                        .selectable_label(at(Screen::Templates), "Pattern Library")
-                        .clicked()
-                    {
-                        action = Some(Action::Switch(Next::Templates));
-                    }
-                    if self.admin.is_some()
-                        && ui
-                            .selectable_label(at(Screen::Designer), "Pattern Designer")
-                            .clicked()
-                    {
-                        action = Some(Action::Switch(Next::Designer));
-                    }
-                    if self.session.is_some() {
-                        let _ = ui.selectable_label(true, "Project aktif");
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.theme_switch(ui);
+                        widgets::muted(ui, if admin { "Mode admin" } else { "Mode pengguna" });
                     });
                 });
             });
         action
     }
 
-    /// Toolbar kontekstual untuk layar selain Pattern Designer.
+    fn standard_bar(&self, ctx: &egui::Context) -> Option<Action> {
+        let (can_delete, _) = self.delete_tip();
+        let command = shell::standard_bar(
+            ctx,
+            self.session.is_some(),
+            can_delete,
+            self.admin.is_some(),
+        )?;
+        Some(match command {
+            Command::New => Action::Switch(Next::New),
+            Command::Open => Action::Browse,
+            Command::Save => Action::Save,
+            Command::SaveAs => Action::SaveAs,
+            Command::Duplicate => Action::Duplicate,
+            Command::Delete => Action::Ask(Ask::Delete),
+            Command::Close => Action::Switch(Next::Home),
+            Command::ImportModel => Action::Switch(Next::Import),
+        })
+    }
+
+    fn tabs(&self, ctx: &egui::Context) -> Option<Action> {
+        #[derive(Clone, Copy)]
+        enum To {
+            Screen(Screen),
+            Project,
+        }
+        let free = self.session.is_none();
+        let at = |screen| free && self.screen == screen;
+        let tab = |screen, label: &str| (To::Screen(screen), label.to_owned(), at(screen));
+        let mut items = vec![
+            tab(Screen::Home, "Beranda"),
+            tab(Screen::Library, "Library Template"),
+        ];
+        if self.studio.wizard_open() {
+            items.push(tab(Screen::Wizard, "Impor FBX"));
+        }
+        let studio = self
+            .studio
+            .opened_name()
+            .map_or_else(|| "Studio 3D".into(), |name| format!("Studio 3D: {name}"));
+        items.push((To::Screen(Screen::Studio), studio, at(Screen::Studio)));
+        items.push(tab(Screen::Templates, "Pattern Library"));
+        if self.admin.is_some() {
+            items.push(tab(Screen::Designer, "Pattern Designer"));
+        }
+        if !free {
+            items.push((To::Project, self.page_title(), true));
+        }
+        match shell::tabs(ctx, &items)? {
+            To::Project => None,
+            To::Screen(screen) => Some(Action::Switch(match screen {
+                Screen::Home => Next::Home,
+                Screen::Library => Next::Library,
+                Screen::Wizard => Next::Wizard,
+                Screen::Studio => Next::Studio,
+                Screen::Templates => Next::Templates,
+                Screen::Designer => Next::Designer,
+            })),
+        }
+    }
+
+    /// Toolbar properti untuk layar selain Pattern Designer.
     fn context_bar(&mut self, ctx: &egui::Context) -> Option<Action> {
         let mut action = None;
         toolbar::context_bar(ctx, |ui| {
-            let mut command = |ui: &mut egui::Ui, icon: Icon, tip: &str, on: bool, a: Action| {
-                if widgets::icon_button(ui, icon, tip, on, false).clicked() {
-                    action = Some(a);
-                }
-            };
-            command(
-                ui,
-                Icon::New,
-                "Project baru",
-                true,
-                Action::Switch(Next::New),
-            );
-            command(ui, Icon::Open, "Buka project", true, Action::Browse);
-            if self.session.is_some() {
-                command(ui, Icon::Save, "Simpan", true, Action::Save);
-                command(ui, Icon::SaveAs, "Simpan sebagai", true, Action::SaveAs);
-                command(
-                    ui,
-                    Icon::Duplicate,
-                    "Duplikat project",
-                    true,
-                    Action::Duplicate,
-                );
-                let (can_delete, tip) = self.delete_tip();
-                command(ui, Icon::Trash, tip, can_delete, Action::Ask(Ask::Delete));
-                command(
-                    ui,
-                    Icon::Close,
-                    "Tutup project",
-                    true,
-                    Action::Switch(Next::Home),
-                );
+            if let Some(at) = self.three_d() {
+                self.studio.property_bar(ui, at);
+                return;
             }
-            ui.separator();
             let title = RichText::new(self.page_title()).family(theme::semibold());
             ui.add(egui::Label::new(title).truncate());
             if let Some(pattern) = self
@@ -595,6 +714,61 @@ impl App {
         action
     }
 
+    /// Kotak alat kiri untuk kanvas 3D.
+    fn rail_3d(&mut self, ctx: &egui::Context, at: Go) -> Option<Action> {
+        #[derive(Clone, Copy)]
+        enum Pick {
+            Orbit,
+            Pan,
+            Design,
+            Guide,
+        }
+        let studio = at == Go::Studio && self.studio.can_fill(Go::Studio);
+        let mut tools = vec![vec![
+            item(Icon::Orbit, "Putar model (seret)", Pick::Orbit).active(!self.pan_3d),
+            item(Icon::Pan, "Geser (seret)", Pick::Pan).active(self.pan_3d),
+        ]];
+        if studio {
+            tools.push(vec![
+                item(Icon::ImportImage, "Impor desain", Pick::Design),
+                item(Icon::Save, "Ekspor panduan UV", Pick::Guide),
+            ]);
+        }
+        let picked = toolbar::rail(ctx, &tools)?;
+        match picked {
+            Pick::Orbit | Pick::Pan => {
+                self.pan_3d = matches!(picked, Pick::Pan);
+                self.studio.set_pan(self.pan_3d);
+                None
+            }
+            Pick::Design => Some(Action::ImportDesign),
+            Pick::Guide => Some(Action::ExportGuide),
+        }
+    }
+
+    /// Palet warna di tepi kanan; hanya aktif bila warnanya punya sasaran.
+    fn palette(&mut self, ctx: &egui::Context) {
+        if let Some(at) = self.three_d() {
+            let ready = self.studio.can_fill(at);
+            if let Some(color) = shell::palette(ctx, ready, "Buka model terlebih dahulu") {
+                self.studio.fill(at, color);
+            }
+            return;
+        }
+        let ready = self.session.is_some() && self.viewer.has_selection();
+        let why = "Pilih komponen pola di project untuk memberi warna";
+        let Some(color) = shell::palette(ctx, ready, why) else {
+            return;
+        };
+        if let Some(pattern) = self
+            .session
+            .as_mut()
+            .and_then(|s| s.project_mut().pattern.as_mut())
+        {
+            self.viewer.fill_selected(pattern, color);
+        }
+    }
+
     fn settings(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
             return;
@@ -621,6 +795,13 @@ impl App {
     }
 
     fn status_bar(&self, ctx: &egui::Context) {
+        let library = (self.session.is_none())
+            .then_some(match self.screen {
+                Screen::Library => Some(Go::Library),
+                _ => self.three_d(),
+            })
+            .flatten()
+            .map(|at| self.studio.status(at));
         let designer = self
             .admin
             .as_ref()
@@ -658,7 +839,7 @@ impl App {
                 } else if let Some(pattern) = shown {
                     self.viewer.status_left(ui, pattern);
                 } else {
-                    widgets::muted(ui, "Siap");
+                    widgets::muted(ui, library.as_deref().unwrap_or("Siap"));
                 }
             },
         );
@@ -677,9 +858,33 @@ impl App {
 
     fn central(&mut self, ctx: &egui::Context) -> Option<Action> {
         let dark = ctx.style().visuals.dark_mode;
-        // Rel dan dok harus dibuat sebelum panel tengah.
-        if let Some(s) = &mut self.session {
+        // Kotak alat, palet, lalu dok harus dibuat sebelum panel tengah.
+        if let Some(at) = self.three_d() {
+            let tool = self.rail_3d(ctx, at);
+            self.palette(ctx);
+            let go = match at {
+                Go::Wizard => self.studio.wizard_dock(ctx),
+                _ => self.studio.studio_dock(ctx),
+            };
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(theme::of(dark).canvas))
+                .show(ctx, |ui| match at {
+                    Go::Wizard => self.studio.wizard_canvas(ui),
+                    _ => self.studio.canvas(ui),
+                });
+            return go.map(Self::go_to).or(tool);
+        }
+        let mut go = None;
+        if self.session.is_some() {
             self.viewer.rail(ctx, true);
+        } else if self.screen == Screen::Templates && self.preview.is_some() {
+            self.viewer.rail(ctx, false);
+        }
+        self.palette(ctx);
+        if self.session.is_none() && self.screen == Screen::Library {
+            go = self.studio.library_dock(ctx);
+        }
+        if let Some(s) = &mut self.session {
             let mut name = s.project().name.clone();
             let error = s.validate().err().map(|e| format!("{e:#}"));
             let mut changed = false;
@@ -763,11 +968,8 @@ impl App {
                 s.rename(&name);
                 self.message.clear();
             }
-        } else if self.screen == Screen::Templates {
-            if let Some(_pattern) = &self.preview {
-                self.viewer.rail(ctx, false);
-                self.viewer.dock(ctx, None, |_| {});
-            }
+        } else if self.screen == Screen::Templates && self.preview.is_some() {
+            self.viewer.dock(ctx, None, |_| {});
         }
         let canvas = self.shown_pattern().is_some();
         let fill = if canvas {
@@ -776,7 +978,7 @@ impl App {
             theme::of(dark).bg
         };
         let margin = if canvas { 0 } else { 12 };
-        egui::CentralPanel::default()
+        let action = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(fill).inner_margin(margin))
             .show(ctx, |ui| {
                 if let Some(s) = &mut self.session {
@@ -796,6 +998,8 @@ impl App {
                         .auto_shrink(false)
                         .show(ui, |ui| self.dashboard(ui))
                         .inner
+                } else if self.screen == Screen::Library {
+                    self.studio.library_screen(ui).map(Self::go_to)
                 } else if let Some(pattern) = &self.preview {
                     self.viewer.canvas(ui, pattern);
                     None
@@ -818,21 +1022,22 @@ impl App {
                     }
                 }
             })
-            .inner
+            .inner;
+        action.or(go.map(Self::go_to))
     }
 
     fn dashboard(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let mut action = None;
         ui.set_max_width(960.0);
         ui.heading("Selamat datang");
-        widgets::muted(ui, "Mulai pola baru atau lanjutkan project Anda.");
+        widgets::muted(ui, "Mulai dari template 3D atau lanjutkan project Anda.");
         ui.add_space(6.0);
         ui.columns(3, |columns| {
             let cards = [
                 (
                     Icon::New,
-                    "Project baru",
-                    "Mulai dari pola T-Shirt terbit.",
+                    "Project pola baru",
+                    "Alur lama: pola 2D dari Pattern Library.",
                     "Buat project",
                 ),
                 (
@@ -843,8 +1048,8 @@ impl App {
                 ),
                 (
                     Icon::Library,
-                    "Pattern Library",
-                    "Lihat pola yang tersedia.",
+                    "Library Template",
+                    "Pilih model 3D, tempel desain, lihat mockup.",
                     "Buka library",
                 ),
             ];
@@ -863,7 +1068,7 @@ impl App {
                         action = Some(match i {
                             0 => Action::Switch(Next::New),
                             1 => Action::Browse,
-                            _ => Action::Switch(Next::Templates),
+                            _ => Action::Switch(Next::Library),
                         });
                     }
                 });
@@ -1073,6 +1278,7 @@ impl eframe::App for App {
             }
         }
         let menu = self.menu(ctx);
+        let standard = self.standard_bar(ctx);
         self.status_bar(ctx);
         let open_shortcut = !ctx.wants_keyboard_input()
             && ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::O));
@@ -1083,9 +1289,14 @@ impl eframe::App for App {
         let mut action = if !designer && save_shortcut {
             Some(Action::Save)
         } else {
-            open_shortcut.then_some(Action::Browse).or(menu)
+            open_shortcut
+                .then_some(Action::Browse)
+                .or(menu)
+                .or(standard)
         };
         if designer {
+            let tabs = self.tabs(ctx);
+            action = tabs.or(action);
             if let Some(admin) = &mut self.admin {
                 match admin.show(ctx, &self.library) {
                     Ok(Some(message)) => self.message = message,
@@ -1095,8 +1306,9 @@ impl eframe::App for App {
             }
         } else {
             let bar = self.context_bar(ctx);
+            let tabs = self.tabs(ctx);
             let next = self.central(ctx);
-            action = next.or(bar).or(action);
+            action = next.or(tabs).or(bar).or(action);
         }
         if let Some(a) = action {
             let r = self.act(ctx, a);
@@ -1104,6 +1316,10 @@ impl eframe::App for App {
         }
         let r = self.modal(ctx);
         self.report(r);
+        self.studio.modals(ctx);
+        if let Some(message) = self.studio.take_message() {
+            self.message = message;
+        }
         self.new_project_modal(ctx);
         self.settings(ctx);
         // Serahkan keadaan terbaru ke thread autosave.

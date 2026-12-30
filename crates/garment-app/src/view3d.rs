@@ -239,9 +239,8 @@ pub struct View3d {
     role_colors: bool,
     arm: Arm,
     images: texture::Images,
-    /// Sumber tampilan: rakitan pola (bawaan) atau model jadi.
-    use_model: bool,
-    model: ModelView,
+    /// Seret kiri menggeser alih-alih memutar (alat Geser).
+    pub pan_tool: bool,
     /// Rakitan dalam pose lengan terpilih, untuk revisi tertentu.
     posed: Option<(u64, f32, Garment)>,
     service: Option<GarmentService>,
@@ -704,17 +703,6 @@ impl View3d {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label("Sumber:");
-            let before = self.use_model;
-            ui.selectable_value(&mut self.use_model, false, "Pola");
-            ui.selectable_value(&mut self.use_model, true, "Model 3D (ujicoba)");
-            if before != self.use_model {
-                self.fit = true;
-                self.drawn.clear();
-            }
-        });
-        let pattern = !self.use_model;
         ui.horizontal_wrapped(|ui| {
             for (view, label) in [
                 (View::Front, "Depan"),
@@ -731,9 +719,6 @@ impl View3d {
             }
             if ui.button("Paskan").clicked() {
                 self.fit = true;
-            }
-            if !pattern {
-                return;
             }
             ui.separator();
             ui.checkbox(&mut self.fast, "Pratinjau cepat");
@@ -764,10 +749,6 @@ impl View3d {
                 self.role_colors = !design;
             }
         });
-        if !pattern {
-            self.model.toolbar(ui);
-            return;
-        }
         ui.horizontal(|ui| {
             let preset = pose::PRESETS
                 .iter()
@@ -795,6 +776,7 @@ impl View3d {
         if response.dragged_by(egui::PointerButton::Secondary)
             || response.dragged_by(egui::PointerButton::Middle)
             || (response.dragged() && ui.input(|i| i.modifiers.shift))
+            || (response.dragged() && self.pan_tool)
         {
             self.camera.pan(delta.x, delta.y, rect.height());
         } else if response.dragged_by(egui::PointerButton::Primary) {
@@ -812,7 +794,28 @@ impl View3d {
         }
     }
 
-    fn show_model(&mut self, ui: &mut egui::Ui) {
+    /// Siapkan GPU pada pemakaian pertama.
+    fn ready(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.gpu.is_none() {
+            let state: Option<RenderState> = ui.ctx().data(|d| d.get_temp(egui::Id::new("gpu")));
+            let Some(state) = state else {
+                ui.label("Tampilan 3D memerlukan GPU yang didukung wgpu.");
+                return false;
+            };
+            self.gpu = Some(Gpu::new(state));
+        }
+        true
+    }
+
+    pub fn zoom(&mut self, factor: f32) {
+        self.camera.zoom(factor);
+    }
+
+    /// Kanvas untuk model jadi.
+    pub fn studio(&mut self, ui: &mut egui::Ui, model: &mut ModelView) {
+        if !self.ready(ui) {
+            return;
+        }
         let available = ui.available_size().max(egui::vec2(32.0, 32.0));
         let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
         self.interact(ui, &response, rect);
@@ -825,7 +828,7 @@ impl View3d {
             (rect.height() * ppp).round().clamp(1.0, 4096.0) as u32,
         ];
         let Some(gpu) = &mut self.gpu else { return };
-        let ready = self.model.prepare(
+        let ready = model.prepare(
             &gpu.state,
             &gpu.frame_layout,
             &gpu.texture_layout,
@@ -834,20 +837,20 @@ impl View3d {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, background);
         if ready {
-            if self.fit || self.model.refit {
-                if let Some((lo, hi)) = self.model.bounds() {
-                    if self.model.refit {
+            if self.fit || model.refit {
+                if let Some((lo, hi)) = model.bounds() {
+                    if model.refit {
                         self.camera.view(View::Front);
                     }
                     self.camera.fit(lo, hi, rect.width() / rect.height());
                     self.fit = false;
-                    self.model.refit = false;
+                    model.refit = false;
                 }
             }
             gpu.resize(size);
-            let key = format!("model{}{:?}{size:?}", self.model.revision, self.camera);
+            let key = format!("model{}{:?}{size:?}", model.revision, self.camera);
             if self.drawn != key {
-                gpu.render(&self.camera, background, 0.0, Some(&self.model));
+                gpu.render(&self.camera, background, 0.0, Some(model));
                 self.drawn = key;
             }
             if let Some(target) = &gpu.target {
@@ -859,16 +862,16 @@ impl View3d {
                 );
             }
         }
-        if self.model.empty() {
+        if model.empty() {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Impor model pakaian (FBX) dari komputer Anda",
+                "Belum ada model yang dibuka",
                 egui::FontId::proportional(13.0),
                 muted,
             );
         }
-        let notes = self.model.notes();
+        let notes = model.notes();
         for (i, text) in notes.iter().enumerate() {
             painter.text(
                 rect.left_bottom() + egui::vec2(10.0, -10.0 - 16.0 * (notes.len() - 1 - i) as f32),
@@ -889,16 +892,7 @@ impl View3d {
         selected_seam: Option<u32>,
     ) {
         self.toolbar(ui);
-        if self.gpu.is_none() {
-            let state: Option<RenderState> = ui.ctx().data(|d| d.get_temp(egui::Id::new("gpu")));
-            let Some(state) = state else {
-                ui.label("Tampilan 3D memerlukan GPU yang didukung wgpu.");
-                return;
-            };
-            self.gpu = Some(Gpu::new(state));
-        }
-        if self.use_model {
-            self.show_model(ui);
+        if !self.ready(ui) {
             return;
         }
         let ctx = ui.ctx().clone();

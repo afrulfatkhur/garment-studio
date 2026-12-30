@@ -162,7 +162,7 @@ pub fn rail<A: Copy>(ctx: &egui::Context, groups: &[Vec<Item<A>>]) -> Option<A> 
     let count: usize = groups.iter().map(Vec::len).sum();
     let needed = count as f32 * (side + GAP) + groups.len() as f32 * 9.0;
     // Kira-kira tinggi menu, toolbar, dan status bar.
-    let columns = if needed > ctx.screen_rect().height() - 96.0 {
+    let columns = if needed > ctx.screen_rect().height() - 160.0 {
         2
     } else {
         1
