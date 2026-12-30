@@ -22,3 +22,5 @@ lopdf = "0.35.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# Versi yang sama dengan yang dipakai wgpu; untuk memeriksa shader tanpa GPU.
+naga = { version = "24.0.0", features = ["wgsl-in"] }

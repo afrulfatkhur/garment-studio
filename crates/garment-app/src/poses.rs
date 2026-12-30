@@ -1,7 +1,14 @@
 //! Manajer pose (admin): pilih FBX per preset, periksa UV, pratinjau, lalu terbitkan sebagai
 //! versi template baru.
-use crate::{icons::Icon, model::ModelView, theme, view3d::View3d, widgets};
+use crate::{
+    icons::Icon,
+    model::{Maps, ModelView},
+    theme,
+    view3d::View3d,
+    widgets,
+};
 use eframe::egui::{self, RichText};
+use garment_core::studio::Material;
 use garment_core::templates::{
     Asset, GarmentTemplate, PoseInput, PoseModel, PoseSource, Source, TemplateStore, POSE_PRESETS,
 };
@@ -66,8 +73,9 @@ pub struct PoseManager {
     version: u32,
     color: [u8; 3],
     default_name: String,
+    material: Material,
     base_path: PathBuf,
-    normal: Option<PathBuf>,
+    maps: Maps,
     base: Base,
     rig: RigReport,
     slots: Vec<Slot>,
@@ -163,7 +171,11 @@ impl PoseManager {
             version: version.number,
             color: version.default_color,
             default_name: version.default_pose_label().to_owned(),
-            normal: store.asset(id, version.number, Asset::Normal)?,
+            material: version.material.unwrap_or_default(),
+            maps: Maps {
+                normal: store.asset(id, version.number, Asset::Normal)?,
+                roughness: store.asset(id, version.number, Asset::Roughness)?,
+            },
             base_path,
             base: Arc::default(),
             rig: report,
@@ -188,12 +200,13 @@ impl PoseManager {
         };
         self.shown = slot;
         if self.loaded {
-            self.model.swap(ctx, path, self.normal.clone(), None, fit);
+            self.model.swap(ctx, path, self.maps.clone(), None, fit);
         } else {
-            self.model.load(ctx, path, self.normal.clone(), None, fit);
+            self.model.load(ctx, path, self.maps.clone(), None, fit);
             self.loaded = true;
         }
         self.model.set_color(self.color);
+        self.model.set_material(self.material);
     }
 
     fn choose(&mut self, ctx: &egui::Context, index: usize, path: PathBuf) {

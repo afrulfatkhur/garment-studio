@@ -2,6 +2,7 @@
 //! diubah, dan penulisan yang tidak meninggalkan hasil setengah jadi.
 //! Pemeriksaan peran di sini memisahkan alur admin dan pengguna; ini bukan pengamanan file lokal.
 use crate::file::now;
+use crate::studio::Material;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -157,6 +158,9 @@ pub struct Version {
     pub poses: Vec<Pose>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_pose_name: Option<String>,
+    /// Pengaturan peta kain untuk project baru. Kosong berarti bawaan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<Material>,
 }
 
 impl Version {
@@ -294,6 +298,14 @@ pub struct NewVersion {
     pub vertices: u64,
     pub warnings: Vec<String>,
     pub assets: Vec<(Asset, Source)>,
+    pub material: Material,
+}
+
+fn kept(material: Material) -> Result<Option<Material>> {
+    if !material.is_valid() {
+        bail!("Pengaturan peta kain tidak valid");
+    }
+    Ok((material != Material::default()).then_some(material))
 }
 
 fn check_id(id: &str) -> Result<()> {
@@ -513,6 +525,7 @@ impl TemplateStore {
                 assets,
                 poses: Vec::new(),
                 default_pose_name: None,
+                material: kept(content.material)?,
             }],
         };
         write_manifest(staging.path(), &template)?;
@@ -550,6 +563,7 @@ impl TemplateStore {
             assets,
             poses: Vec::new(),
             default_pose_name: None,
+            material: kept(content.material)?,
         });
         write_manifest(&folder, &template)?;
         Ok(template)
@@ -714,6 +728,7 @@ mod tests {
 
     fn content(model: &[u8]) -> NewVersion {
         NewVersion {
+            material: Default::default(),
             default_color: [1, 2, 3],
             triangles: 1,
             vertices: 3,

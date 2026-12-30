@@ -9,6 +9,7 @@ pub mod garment;
 pub mod guide;
 pub mod inspect;
 pub mod pose;
+pub mod region;
 pub mod rig;
 pub mod service;
 pub mod solid;

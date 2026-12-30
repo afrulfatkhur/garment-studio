@@ -8,7 +8,7 @@ use crate::{
     view3d::View3d,
     widgets,
 };
-use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Vec2};
+use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use garment_core::{studio::StudioData, templates::Category};
 use garment_mesh::camera::View;
 use image::RgbaImage;
@@ -98,6 +98,73 @@ fn open_image(path: &Path) -> anyhow::Result<RgbaImage> {
     limits.max_alloc = Some(512 << 20);
     reader.limits(limits);
     Ok(reader.decode()?.into_rgba8())
+}
+
+/// Gambar pada empat sudut bebas, agar putaran dan balik terlihat seperti hasil ekspor.
+fn picture(texture: &TextureHandle, points: [Pos2; 4], flip: [bool; 2]) -> egui::Shape {
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    for (point, (u, v)) in points
+        .into_iter()
+        .zip([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
+    {
+        let u = if flip[0] { 1.0 - u } else { u };
+        let v = if flip[1] { 1.0 - v } else { v };
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: point,
+            uv: egui::pos2(u, v),
+            color: Color32::WHITE,
+        });
+    }
+    mesh.indices = vec![0, 1, 2, 0, 2, 3];
+    egui::Shape::mesh(mesh)
+}
+
+/// Kotak W, H, X, Y, sudut, dan balik untuk satu gambar di mockup; satuannya piksel hasil.
+fn transform_controls(ui: &mut egui::Ui, layer: &mut Layer, canvas: [u32; 2]) {
+    let [x, y, w, h] = layer.rect(canvas);
+    let field = |ui: &mut egui::Ui, label: &str, value: &mut f32, suffix: &str| {
+        let name = ui.label(label);
+        let drag = egui::DragValue::new(value)
+            .speed(1.0)
+            .max_decimals(0)
+            .suffix(suffix);
+        ui.add(drag).labelled_by(name.id).changed()
+    };
+    egui::Grid::new("transform").num_columns(4).show(ui, |ui| {
+        let (mut width, mut left) = (w, x);
+        if field(ui, "W", &mut width, " px") {
+            layer.set_width(canvas, width);
+        }
+        if field(ui, "X", &mut left, " px") {
+            layer.set_position(canvas, [left, y]);
+        }
+        ui.end_row();
+        let (mut height, mut top) = (h, y);
+        if field(ui, "H", &mut height, " px") {
+            layer.set_height(canvas, height);
+        }
+        if field(ui, "Y", &mut top, " px") {
+            layer.set_position(canvas, [layer.rect(canvas)[0], top]);
+        }
+        ui.end_row();
+    });
+    ui.checkbox(&mut layer.locked, "Kunci rasio W/H");
+    ui.horizontal(|ui| {
+        let name = ui.label("Sudut");
+        let angle = egui::DragValue::new(&mut layer.angle)
+            .speed(0.5)
+            .range(-180.0..=180.0)
+            .max_decimals(1)
+            .suffix("°");
+        ui.add(angle).labelled_by(name.id);
+    });
+    ui.horizontal(|ui| {
+        ui.toggle_value(&mut layer.flip[0], "Balik ↔");
+        ui.toggle_value(&mut layer.flip[1], "Balik ↕");
+    });
+    if ui.button("Reset transformasi").clicked() {
+        layer.reset_transform();
+    }
 }
 
 fn image_dialog() -> FileDialog {
@@ -296,7 +363,7 @@ impl Export {
                     self.model.load(
                         ctx,
                         source.model,
-                        source.normal,
+                        source.maps,
                         Some(source.cache),
                         source.fit,
                     );
@@ -478,13 +545,8 @@ impl Export {
             }
             if let Some(i) = self.selected.filter(|&i| i < self.items.len()) {
                 ui.separator();
-                let mut height = self.items[i].layer.height * 100.0;
-                let slider = egui::Slider::new(&mut height, 5.0..=150.0)
-                    .suffix("%")
-                    .text("Ukuran");
-                if ui.add(slider).changed() {
-                    self.items[i].layer.height = height / 100.0;
-                }
+                let canvas = self.canvas();
+                transform_controls(ui, &mut self.items[i].layer, canvas);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Ke depan").clicked() && i + 1 < self.items.len() {
                         self.items.swap(i, i + 1);
@@ -591,13 +653,17 @@ impl Export {
                 painter.rect_filled(page, 0.0, Color32::from_rgb(r, g, b));
             }
         }
+        let to_screen = |p: [f32; 2]| page.min + Vec2::new(p[0], p[1]) * scale;
         for item in &self.items {
-            if self.shadow && item.layer.kind != Kind::Picture {
-                let rect = screen(item.layer.shadow_rect(canvas));
-                painter.image(item.shadow.id(), rect, uv, Color32::WHITE);
+            let layer = &item.layer;
+            let paint = |texture: &TextureHandle, rect: [f32; 4]| {
+                let points = compose::corners(rect, layer.angle).map(to_screen);
+                painter.add(picture(texture, points, layer.flip));
+            };
+            if self.shadow && layer.kind != Kind::Picture {
+                paint(&item.shadow, layer.shadow_rect(canvas));
             }
-            let rect = screen(item.layer.rect(canvas));
-            painter.image(item.texture.id(), rect, uv, Color32::WHITE);
+            paint(&item.texture, layer.rect(canvas));
         }
 
         let stale = self
@@ -676,12 +742,12 @@ impl Export {
         }
         if let Some(item) = self.selected.and_then(|i| self.items.get(i)) {
             let color = theme::of(ui.visuals().dark_mode).primary;
-            ui.painter_at(area).rect_stroke(
-                screen(item.layer.rect(canvas)),
-                0.0,
+            let points = compose::corners(item.layer.rect(canvas), item.layer.angle)
+                .map(|p| page.min + Vec2::new(p[0], p[1]) * scale);
+            ui.painter_at(area).add(egui::Shape::closed_line(
+                points.to_vec(),
                 Stroke::new(1.0_f32, color),
-                StrokeKind::Outside,
-            );
+            ));
         }
         if self.items.is_empty() {
             painter.text(

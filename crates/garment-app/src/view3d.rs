@@ -31,7 +31,7 @@ const STRIDE: usize = 13;
 /// terekstrapolasi sedikit di bawah nol saat MSAA.
 const PLAIN: [f32; 2] = [-10.0, -10.0];
 
-const SHADER: &str = "
+pub(crate) const SHADER: &str = "
 struct Frame { view: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var design: texture_2d<f32>;
@@ -474,7 +474,7 @@ impl Gpu {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame"),
-            size: 96,
+            size: 144,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -735,7 +735,24 @@ impl Gpu {
             let material = model.material();
             uniform[19] = material.normal_strength;
             uniform[23] = material.roughness;
+            for place in [material.normal_place, material.roughness_place] {
+                let on = |b: bool| if b { 1.0 } else { 0.0 };
+                uniform.extend([
+                    place.scale,
+                    on(place.front),
+                    on(place.back),
+                    on(place.sleeve),
+                ]);
+            }
+            let rough = if model.has_roughness() {
+                material.roughness_strength
+            } else {
+                0.0
+            };
+            uniform.extend([rough, 0.0, 0.0, 0.0]);
         }
+        // Buffer selalu ditulis utuh agar sisa model sebelumnya tidak terbawa.
+        uniform.resize(36, 0.0);
         self.state
             .queue
             .write_buffer(&self.uniform, 0, &bytes(&uniform, f32::to_le_bytes));

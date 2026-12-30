@@ -32,6 +32,57 @@ pub struct Material {
     pub normal_strength: f32,
     /// 0 mengilap, 1 kusam.
     pub roughness: f32,
+    /// Ukuran motif dan bagian yang memakai peta normal.
+    #[serde(default, skip_serializing_if = "MapPlacement::is_default")]
+    pub normal_place: MapPlacement,
+    /// Ukuran motif dan bagian yang memakai peta roughness.
+    #[serde(default, skip_serializing_if = "MapPlacement::is_default")]
+    pub roughness_place: MapPlacement,
+    /// 0 hanya memakai `roughness`, 1 penuh mengikuti peta roughness.
+    #[serde(default)]
+    pub roughness_strength: f32,
+}
+
+/// Cara sebuah peta kain dipasang di model.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MapPlacement {
+    /// Ukuran motif; 1 berarti satu gambar menutup seluruh layout UV.
+    pub scale: f32,
+    pub front: bool,
+    pub back: bool,
+    pub sleeve: bool,
+}
+
+pub const MAP_SCALE: std::ops::RangeInclusive<f32> = 0.01..=4.0;
+pub const MAX_NORMAL_STRENGTH: f32 = 3.0;
+
+impl Default for MapPlacement {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            front: true,
+            back: true,
+            sleeve: true,
+        }
+    }
+}
+
+impl MapPlacement {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Material {
+    pub fn is_valid(&self) -> bool {
+        (0.0..=MAX_NORMAL_STRENGTH).contains(&self.normal_strength)
+            && (0.0..=1.0).contains(&self.roughness)
+            && (0.0..=1.0).contains(&self.roughness_strength)
+            && [self.normal_place, self.roughness_place]
+                .iter()
+                .all(|p| MAP_SCALE.contains(&p.scale))
+    }
 }
 
 impl Default for Material {
@@ -39,6 +90,9 @@ impl Default for Material {
         Self {
             normal_strength: 1.0,
             roughness: 0.5,
+            normal_place: MapPlacement::default(),
+            roughness_place: MapPlacement::default(),
+            roughness_strength: 0.0,
         }
     }
 }
@@ -219,8 +273,7 @@ impl StudioData {
         if self.template_version == 0 || self.template_name.len() > 512 {
             bail!("Rujukan template di project tidak valid");
         }
-        let m = self.material;
-        if !(0.0..=2.0).contains(&m.normal_strength) || !(0.0..=1.0).contains(&m.roughness) {
+        if !self.material.is_valid() {
             bail!("Pengaturan material di project tidak valid");
         }
         if let Some(c) = self.camera {

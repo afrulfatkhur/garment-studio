@@ -8,6 +8,7 @@ use garment_mesh::{
     cache, fbx,
     guide::{self, Guide},
     inspect::{self, Report},
+    region,
 };
 use std::{
     path::{Path, PathBuf},
@@ -20,27 +21,56 @@ const MAX_SIDE: u32 = 4096;
 const PREVIEW_SIDE: u32 = 2048;
 pub const MAX_FILE_BYTES: u64 = 400 << 20;
 
+/// Peta kain milik template.
+#[derive(Clone, Default)]
+pub struct Maps {
+    pub normal: Option<PathBuf>,
+    pub roughness: Option<PathBuf>,
+}
+
+/// Kekuatan tonjolan saat gambar abu-abu diubah menjadi peta normal.
+const HEIGHT_DEPTH: f32 = 4.0;
+
 const SHADER: &str = "
-struct Frame { view: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32> }
+struct Frame {
+    view: mat4x4<f32>, light: vec4<f32>, eye: vec4<f32>,
+    // (ukuran motif, depan, belakang, lengan)
+    normal_place: vec4<f32>, rough_place: vec4<f32>,
+    // x: kekuatan peta roughness
+    extra: vec4<f32>,
+}
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var design: texture_2d<f32>;
 @group(1) @binding(1) var design_sampler: sampler;
 @group(2) @binding(0) var bump: texture_2d<f32>;
 @group(2) @binding(1) var bump_sampler: sampler;
+@group(3) @binding(0) var rough: texture_2d<f32>;
+@group(3) @binding(1) var rough_sampler: sampler;
 struct Out {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) world: vec3<f32>,
+    @location(3) @interpolate(flat) region: u32,
 }
 @vertex fn vs(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>,
-              @location(2) uv: vec2<f32>) -> Out {
-    return Out(frame.view * vec4<f32>(position, 1.0), normal, uv, position);
+              @location(2) uv: vec2<f32>, @location(3) region: u32) -> Out {
+    return Out(frame.view * vec4<f32>(position, 1.0), normal, uv, position, region);
+}
+fn enabled(place: vec4<f32>, region: u32) -> f32 {
+    if region == 0u { return place.y; }
+    if region == 1u { return place.z; }
+    return place.w;
 }
 @fragment fn fs(in: Out) -> @location(0) vec4<f32> {
     let color = textureSample(design, design_sampler, in.uv).rgb;
-    let sampled = textureSample(bump, bump_sampler, in.uv).xyz * 2.0 - 1.0;
-    let tangent_normal = vec3<f32>(sampled.xy * frame.light.w, sampled.z);
+    let normal_uv = in.uv / frame.normal_place.x;
+    let sampled = textureSample(bump, bump_sampler, normal_uv).xyz * 2.0 - 1.0;
+    let strength = frame.light.w * enabled(frame.normal_place, in.region);
+    let tangent_normal = vec3<f32>(sampled.xy * strength, sampled.z);
+    let mapped = textureSample(rough, rough_sampler, in.uv / frame.rough_place.x).r;
+    let roughness = mix(
+        frame.eye.w, mapped, frame.extra.x * enabled(frame.rough_place, in.region));
     let view = normalize(frame.eye.xyz - in.world);
     var n = normalize(in.normal);
     if dot(n, view) < 0.0 {
@@ -73,7 +103,7 @@ struct Out {
     let shade = sky + 0.46 * key + 0.16 * fill * fill;
     let half = normalize(key_dir + view);
     // Kekasaran 0.5 sama dengan tampilan bawaan.
-    let sharp = pow(8.0, 0.5 - frame.eye.w);
+    let sharp = pow(8.0, 0.5 - roughness);
     let gloss = pow(max(dot(n, half), 0.0), 14.0 * sharp) * 0.022 * sharp;
     let rim = pow(1.0 - max(dot(n, view), 0.0), 3.0) * 0.03;
     return vec4<f32>(color * shade + vec3<f32>(gloss + rim), 1.0);
@@ -85,7 +115,13 @@ struct Loaded {
     report: Report,
     /// Mipmap peta normal; dibuang setelah diunggah ke GPU.
     bump: Vec<image::RgbaImage>,
+    rough: Vec<image::RgbaImage>,
+    /// Bagian pakaian tiap titik; lihat `garment_mesh::region`.
+    regions: Vec<u8>,
     has_normal: bool,
+    has_roughness: bool,
+    /// Peta normal dibuat dari gambar abu-abu.
+    converted: bool,
     bounds: ([f32; 3], [f32; 3]),
     from_cache: bool,
     millis: u128,
@@ -108,6 +144,7 @@ struct Mesh {
     count: u32,
     pipeline: wgpu::RenderPipeline,
     bump: wgpu::BindGroup,
+    rough: wgpu::BindGroup,
 }
 
 #[derive(Default)]
@@ -152,12 +189,43 @@ pub fn map_beside(path: &Path, suffix: &str) -> Option<PathBuf> {
         })
 }
 
-fn load(
-    path: PathBuf,
-    normal: Option<PathBuf>,
-    cached: Option<PathBuf>,
-    fit: Fit,
-) -> Result<Loaded, String> {
+/// Peta normal asli kebiruan; gambar lain dianggap peta tinggi.
+fn is_normal_map(image: &image::RgbaImage) -> bool {
+    let mut sum = [0u64; 3];
+    let mut count = 0u64;
+    let step = (image.width() * image.height() / 4096).max(1) as usize;
+    for p in image.pixels().step_by(step) {
+        for (total, value) in sum.iter_mut().zip(p.0) {
+            *total += u64::from(value);
+        }
+        count += 1;
+    }
+    let [r, g, b] = sum.map(|v| v / count.max(1));
+    b > 180 && r.abs_diff(128) < 50 && g.abs_diff(128) < 50
+}
+
+/// Terang dianggap menonjol. Tepi gambar menyambung ke sisi seberang agar bisa diulang.
+fn normal_from_height(image: &image::RgbaImage) -> image::RgbaImage {
+    let gray = image::imageops::grayscale(image);
+    let (w, h) = gray.dimensions();
+    let at = |x: u32, y: u32| f32::from(gray.get_pixel(x % w, y % h).0[0]) / 255.0;
+    image::RgbaImage::from_fn(w, h, |x, y| {
+        let dx = at(x + 1, y) - at(x + w - 1, y);
+        let dy = at(x, y + 1) - at(x, y + h - 1);
+        // v gambar ke bawah, +Y peta normal ke atas.
+        let n = [-dx * HEIGHT_DEPTH, dy * HEIGHT_DEPTH, 1.0];
+        let length = (n[0] * n[0] + n[1] * n[1] + 1.0).sqrt();
+        let byte = |v: f32| ((v / length * 0.5 + 0.5) * 255.0).round() as u8;
+        image::Rgba([byte(n[0]), byte(n[1]), byte(n[2]), 255])
+    })
+}
+
+fn open_map(path: &Path, label: &str) -> Result<image::RgbaImage, String> {
+    let image = image::open(path).map_err(|e| format!("{label} tidak bisa dibuka: {e}"))?;
+    Ok(shrink(image.to_rgba8()))
+}
+
+fn load(path: PathBuf, maps: Maps, cached: Option<PathBuf>, fit: Fit) -> Result<Loaded, String> {
     let start = Instant::now();
     let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
     if size > MAX_FILE_BYTES {
@@ -185,16 +253,31 @@ fn load(
     // Cache menyimpan hasil parser; penempatan pose diterapkan sesudahnya.
     fit.apply(&mut model);
     let mesh_millis = start.elapsed().as_millis();
-    let has_normal = normal.is_some();
-    let bump = match normal {
-        Some(p) => shrink(
-            image::open(&p)
-                .map_err(|e| format!("Peta normal tidak bisa dibuka: {e}"))?
-                .to_rgba8(),
-        ),
+    let has_normal = maps.normal.is_some();
+    let mut converted = false;
+    let bump = match &maps.normal {
+        Some(p) => {
+            let image = open_map(p, "Peta normal")?;
+            if is_normal_map(&image) {
+                image
+            } else {
+                converted = true;
+                normal_from_height(&image)
+            }
+        }
         None => image::RgbaImage::from_pixel(1, 1, image::Rgba([128, 128, 255, 255])),
     };
     let bump = box_mipmaps(bump);
+    let has_roughness = maps.roughness.is_some();
+    let rough = match &maps.roughness {
+        Some(p) => {
+            let gray = image::imageops::grayscale(&open_map(p, "Peta roughness")?);
+            image::DynamicImage::ImageLuma8(gray).into_rgba8()
+        }
+        None => image::RgbaImage::from_pixel(1, 1, image::Rgba([128, 128, 128, 255])),
+    };
+    let rough = box_mipmaps(rough);
+    let regions = region::regions(&model);
     let mut lo = [f32::MAX; 3];
     let mut hi = [f32::MIN; 3];
     for p in &model.positions {
@@ -215,7 +298,11 @@ fn load(
         model,
         report,
         bump,
+        rough,
+        regions,
         has_normal,
+        has_roughness,
+        converted,
         bounds: (lo, hi),
         from_cache,
         millis,
@@ -364,12 +451,12 @@ impl ModelView {
         &mut self,
         ctx: &egui::Context,
         path: PathBuf,
-        normal: Option<PathBuf>,
+        maps: Maps,
         cached: Option<PathBuf>,
         fit: Fit,
     ) {
         self.clear();
-        self.start(ctx, path, normal, cached, fit);
+        self.start(ctx, path, maps, cached, fit);
     }
 
     /// Ganti pose: model lama tetap tampil sampai yang baru siap. Desain, warna, material, dan
@@ -378,27 +465,27 @@ impl ModelView {
         &mut self,
         ctx: &egui::Context,
         path: PathBuf,
-        normal: Option<PathBuf>,
+        maps: Maps,
         cached: Option<PathBuf>,
         fit: Fit,
     ) {
         self.swapping = self.loaded.is_some();
         self.message = None;
-        self.start(ctx, path, normal, cached, fit);
+        self.start(ctx, path, maps, cached, fit);
     }
 
     fn start(
         &mut self,
         ctx: &egui::Context,
         path: PathBuf,
-        normal: Option<PathBuf>,
+        maps: Maps,
         cached: Option<PathBuf>,
         fit: Fit,
     ) {
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = send.send(load(path, normal, cached, fit));
+            let _ = send.send(load(path, maps, cached, fit));
             ctx.request_repaint();
         });
         self.loading = Some(receive);
@@ -456,6 +543,14 @@ impl ModelView {
 
     pub fn material(&self) -> Material {
         self.material
+    }
+
+    pub fn has_normal(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|l| l.has_normal)
+    }
+
+    pub fn has_roughness(&self) -> bool {
+        self.loaded.as_ref().is_some_and(|l| l.has_roughness)
     }
 
     pub fn set_material(&mut self, material: Material) {
@@ -520,9 +615,20 @@ impl ModelView {
             return false;
         };
         if self.mesh.is_none() && !loaded.bump.is_empty() {
+            // Peta kain berulang, jadi penyampelnya berbeda dari tekstur desain.
+            let repeat = state.device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("peta"),
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::FilterMode::Linear,
+                anisotropy_clamp: 8,
+                ..Default::default()
+            });
             let start = Instant::now();
             let model = &loaded.model;
-            let mut vertices = Vec::with_capacity(model.positions.len() * 32);
+            let mut vertices = Vec::with_capacity(model.positions.len() * 36);
             for i in 0..model.positions.len() {
                 let values = model.positions[i]
                     .iter()
@@ -531,6 +637,7 @@ impl ModelView {
                 for v in values {
                     vertices.extend(v.to_le_bytes());
                 }
+                vertices.extend(u32::from(loaded.regions[i]).to_le_bytes());
             }
             let indices: Vec<u8> = model.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
             let limit = state.device.limits().max_buffer_size;
@@ -540,6 +647,7 @@ impl ModelView {
             }
             let format = wgpu::TextureFormat::Rgba8Unorm;
             let bump = std::mem::take(&mut loaded.bump);
+            let rough = std::mem::take(&mut loaded.rough);
             let pipeline = self
                 .pipeline
                 .get_or_insert_with(|| pipeline(state, frame, texture_layout))
@@ -549,7 +657,8 @@ impl ModelView {
                 indices: buffer(state, &indices, wgpu::BufferUsages::INDEX),
                 count: model.indices.len() as u32,
                 pipeline,
-                bump: view3d::upload(state, texture_layout, sampler, &bump, format),
+                bump: view3d::upload(state, texture_layout, &repeat, &bump, format),
+                rough: view3d::upload(state, texture_layout, &repeat, &rough, format),
             });
             log::info!(
                 "Unggah mesh dan peta normal: {} ms, perkiraan {} MB di GPU",
@@ -622,6 +731,7 @@ impl ModelView {
         pass.set_bind_group(0, frame, &[]);
         pass.set_bind_group(1, design, &[]);
         pass.set_bind_group(2, &mesh.bump, &[]);
+        pass.set_bind_group(3, &mesh.rough, &[]);
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..mesh.count, 0, 0..1);
@@ -637,6 +747,9 @@ impl ModelView {
         }
         if self.loaded.as_ref().is_some_and(|l| !l.has_normal) {
             notes.push("Tanpa peta normal".into());
+        }
+        if self.loaded.as_ref().is_some_and(|l| l.converted) {
+            notes.push("Peta normal dibuat dari gambar abu-abu".into());
         }
         notes.extend(self.message.clone());
         notes
@@ -670,10 +783,12 @@ fn pipeline(
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: None,
-        bind_group_layouts: &[frame, texture, texture],
+        bind_group_layouts: &[frame, texture, texture, texture],
         push_constant_ranges: &[],
     });
-    let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
+    let attributes = wgpu::vertex_attr_array![
+        0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint32
+    ];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("model"),
         layout: Some(&layout),
@@ -682,7 +797,7 @@ fn pipeline(
             entry_point: Some("vs"),
             compilation_options: Default::default(),
             buffers: &[wgpu::VertexBufferLayout {
-                array_stride: 32,
+                array_stride: 36,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &attributes,
             }],
@@ -720,6 +835,7 @@ mod tests {
         view.set_material(Material {
             normal_strength: 1.5,
             roughness: 0.2,
+            ..Material::default()
         });
         let before = view.revision;
         view.clear();
@@ -756,6 +872,34 @@ mod tests {
         let out = guide_image(&[[[0.0, 0.25], [1.0, 0.25]]], 101);
         assert_eq!(out.get_pixel(50, 25).0, [20, 20, 20, 255]);
         assert_eq!(out.get_pixel(50, 75).0, [255; 4]);
+    }
+
+    #[test]
+    fn shaders_are_valid_wgsl() {
+        // Kesalahan shader baru muncul saat model dibuka; periksa di sini tanpa GPU.
+        for (name, source) in [("model", SHADER), ("garment", view3d::SHADER)] {
+            let module = naga::front::wgsl::parse_str(source)
+                .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
+            naga::valid::Validator::new(Default::default(), naga::valid::Capabilities::empty())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn grayscale_images_are_turned_into_normal_maps() {
+        let flat = image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 255]));
+        assert!(is_normal_map(&flat));
+        // Garis terang tegak: lereng kiri menghadap kiri, lereng kanan menghadap kanan.
+        let height = image::RgbaImage::from_fn(8, 8, |x, _| {
+            let v = if x == 4 { 255 } else { 40 };
+            image::Rgba([v, v, v, 255])
+        });
+        assert!(!is_normal_map(&height));
+        let normal = normal_from_height(&height);
+        assert!(normal.get_pixel(3, 2).0[0] < 100);
+        assert!(normal.get_pixel(5, 2).0[0] > 155);
+        assert_eq!(normal.get_pixel(1, 2).0, [128, 128, 255, 255]);
     }
 
     #[test]

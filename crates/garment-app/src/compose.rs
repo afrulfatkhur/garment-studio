@@ -29,6 +29,30 @@ pub struct Layer {
     pub center: [f32; 2],
     /// Tinggi, sebagai pecahan tinggi kanvas.
     pub height: f32,
+    /// Pengali lebar terhadap perbandingan asli gambar.
+    pub stretch: f32,
+    /// Putaran searah jarum jam, dalam derajat, di sekitar titik tengah.
+    pub angle: f32,
+    /// Dibalik mendatar dan tegak.
+    pub flip: [bool; 2],
+    /// Lebar dan tinggi berubah bersama.
+    pub locked: bool,
+}
+
+/// Batas ukuran satu gambar, sebagai kelipatan tinggi kanvas.
+const SIZE_LIMIT: std::ops::RangeInclusive<f32> = 0.01..=4.0;
+
+/// Putar `point` mengelilingi `center`; sudut positif searah jarum jam di layar.
+fn turn(point: [f32; 2], center: [f32; 2], degrees: f32) -> [f32; 2] {
+    let (s, c) = degrees.to_radians().sin_cos();
+    let (x, y) = (point[0] - center[0], point[1] - center[1]);
+    [center[0] + x * c - y * s, center[1] + x * s + y * c]
+}
+
+/// Empat sudut persegi setelah diputar, urut dari kiri atas searah jarum jam.
+pub fn corners([x, y, w, h]: [f32; 4], degrees: f32) -> [[f32; 2]; 4] {
+    let center = [x + w / 2.0, y + h / 2.0];
+    [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(|p| turn(p, center, degrees))
 }
 
 impl Layer {
@@ -41,13 +65,61 @@ impl Layer {
             shadow,
             center: [0.5, 0.5],
             height,
+            stretch: 1.0,
+            angle: 0.0,
+            flip: [false; 2],
+            locked: true,
         }
+    }
+
+    /// Lebar dibagi tinggi gambar aslinya.
+    fn aspect(&self) -> f32 {
+        self.image.width() as f32 / self.image.height().max(1) as f32
+    }
+
+    /// Ubah lebar dalam piksel kanvas; tinggi ikut bila rasionya dikunci.
+    pub fn set_width(&mut self, canvas: [u32; 2], width: f32) {
+        let [x, y, w, h] = self.rect(canvas);
+        if self.locked {
+            self.set_height(canvas, h * width / w.max(1.0));
+        } else {
+            let limit = |v: &f32| v * canvas[1] as f32;
+            let width = width.clamp(limit(SIZE_LIMIT.start()), limit(SIZE_LIMIT.end()));
+            self.stretch = width / (h * self.aspect()).max(f32::EPSILON);
+        }
+        // Titik kiri atas tetap di tempat, seperti di kotak W/H aplikasi gambar.
+        self.set_position(canvas, [x, y]);
+    }
+
+    /// Ubah tinggi dalam piksel kanvas; lebar ikut bila rasionya dikunci.
+    pub fn set_height(&mut self, canvas: [u32; 2], height: f32) {
+        let [x, y, w, _] = self.rect(canvas);
+        self.height = (height / canvas[1] as f32).clamp(*SIZE_LIMIT.start(), *SIZE_LIMIT.end());
+        if !self.locked {
+            let natural = self.height * canvas[1] as f32 * self.aspect();
+            self.stretch = w / natural.max(f32::EPSILON);
+        }
+        self.set_position(canvas, [x, y]);
+    }
+
+    /// Letakkan sudut kiri atas (sebelum diputar) di titik kanvas ini.
+    pub fn set_position(&mut self, canvas: [u32; 2], [x, y]: [f32; 2]) {
+        let [_, _, w, h] = self.rect(canvas);
+        self.center = [
+            (x + w / 2.0) / canvas[0] as f32,
+            (y + h / 2.0) / canvas[1] as f32,
+        ];
+    }
+
+    /// Kembali ke perbandingan asli, tanpa putaran dan balik.
+    pub fn reset_transform(&mut self) {
+        (self.stretch, self.angle, self.flip) = (1.0, 0.0, [false; 2]);
     }
 
     /// Persegi `[x, y, lebar, tinggi]` dalam piksel kanvas.
     pub fn rect(&self, canvas: [u32; 2]) -> [f32; 4] {
         let h = self.height * canvas[1] as f32;
-        let w = h * self.image.width() as f32 / self.image.height() as f32;
+        let w = h * self.aspect() * self.stretch;
         let x = self.center[0] * canvas[0] as f32 - w / 2.0;
         let y = self.center[1] * canvas[1] as f32 - h / 2.0;
         [x, y, w, h]
@@ -71,12 +143,19 @@ impl Layer {
     /// Apakah titik kanvas mengenai bagian yang tidak tembus.
     pub fn hit(&self, canvas: [u32; 2], point: [f32; 2]) -> bool {
         let [x, y, w, h] = self.rect(canvas);
-        let (u, v) = ((point[0] - x) / w, (point[1] - y) / h);
+        let point = turn(point, [x + w / 2.0, y + h / 2.0], -self.angle);
+        let (mut u, mut v) = ((point[0] - x) / w, (point[1] - y) / h);
         if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
             return false;
         }
-        let px = (u * self.image.width() as f32) as u32;
-        let py = (v * self.image.height() as f32) as u32;
+        if self.flip[0] {
+            u = 1.0 - u;
+        }
+        if self.flip[1] {
+            v = 1.0 - v;
+        }
+        let px = ((u * self.image.width() as f32) as u32).min(self.image.width() - 1);
+        let py = ((v * self.image.height() as f32) as u32).min(self.image.height() - 1);
         self.image.get_pixel(px, py).0[3] > 16
     }
 }
@@ -235,14 +314,78 @@ pub struct Scene {
     pub note: Note,
 }
 
-fn place(base: &mut RgbaImage, image: &RgbaImage, [x, y, w, h]: [f32; 4]) {
+/// Putar gambar; kanvasnya diperbesar agar sudutnya tidak terpotong. Warna dicampur dengan
+/// bobot alfa supaya tepi tidak menghitam.
+fn rotate(image: &RgbaImage, degrees: f32) -> RgbaImage {
+    let (w, h) = (image.width() as f32, image.height() as f32);
+    let (s, c) = degrees.to_radians().sin_cos();
+    // Pembulatan kecil agar putaran 90° tidak menambah satu piksel.
+    let size = |v: f32| (v - 1.0e-3).ceil().max(1.0) as u32;
+    let width = size(w * c.abs() + h * s.abs());
+    let height = size(w * s.abs() + h * c.abs());
+    RgbaImage::from_fn(width, height, |x, y| {
+        let at = [x as f32 + 0.5, y as f32 + 0.5];
+        let center = [width as f32 / 2.0, height as f32 / 2.0];
+        let [px, py] = turn(at, center, -degrees);
+        let fx = px - center[0] + w / 2.0 - 0.5;
+        let fy = py - center[1] + h / 2.0 - 0.5;
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (tx, ty) = (fx - x0, fy - y0);
+        let mut color = [0.0_f32; 3];
+        let mut alpha = 0.0_f32;
+        for (dx, dy, weight) in [
+            (0.0, 0.0, (1.0 - tx) * (1.0 - ty)),
+            (1.0, 0.0, tx * (1.0 - ty)),
+            (0.0, 1.0, (1.0 - tx) * ty),
+            (1.0, 1.0, tx * ty),
+        ] {
+            let (sx, sy) = (x0 + dx, y0 + dy);
+            if sx < 0.0 || sy < 0.0 || sx >= w || sy >= h {
+                continue;
+            }
+            let p = image.get_pixel(sx as u32, sy as u32).0;
+            let a = f32::from(p[3]) * weight;
+            for k in 0..3 {
+                color[k] += f32::from(p[k]) * a;
+            }
+            alpha += a;
+        }
+        if alpha <= 0.0 {
+            return Rgba([0; 4]);
+        }
+        let byte = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+        let [r, g, b] = color.map(|v| byte(v / alpha));
+        Rgba([r, g, b, byte(alpha)])
+    })
+}
+
+/// Tempel `image` seukuran `rect`, dibalik dan diputar mengelilingi tengahnya.
+fn place(
+    base: &mut RgbaImage,
+    image: &RgbaImage,
+    [x, y, w, h]: [f32; 4],
+    angle: f32,
+    flip: [bool; 2],
+) {
+    let center = [x + w / 2.0, y + h / 2.0];
     let (w, h) = (w.round().max(1.0) as u32, h.round().max(1.0) as u32);
     // Layer yang diperbesar jauh melewati kanvas tidak perlu dibuat utuh.
     if w > base.width() * 4 || h > base.height() * 4 {
         return;
     }
-    let sized = imageops::resize(image, w, h, imageops::FilterType::CatmullRom);
-    imageops::overlay(base, &sized, x.round() as i64, y.round() as i64);
+    let mut sized = imageops::resize(image, w, h, imageops::FilterType::CatmullRom);
+    if flip[0] {
+        imageops::flip_horizontal_in_place(&mut sized);
+    }
+    if flip[1] {
+        imageops::flip_vertical_in_place(&mut sized);
+    }
+    if angle != 0.0 {
+        sized = rotate(&sized, angle);
+    }
+    let left = (center[0] - sized.width() as f32 / 2.0).round() as i64;
+    let top = (center[1] - sized.height() as f32 / 2.0).round() as i64;
+    imageops::overlay(base, &sized, left, top);
 }
 
 /// Gambar akhir pada resolusi kanvas penuh.
@@ -260,9 +403,11 @@ pub fn compose(scene: &Scene) -> RgbaImage {
     };
     for layer in &scene.layers {
         if scene.shadow && layer.kind != Kind::Picture {
-            place(&mut base, &layer.shadow, layer.shadow_rect(scene.canvas));
+            let rect = layer.shadow_rect(scene.canvas);
+            place(&mut base, &layer.shadow, rect, layer.angle, layer.flip);
         }
-        place(&mut base, &layer.image, layer.rect(scene.canvas));
+        let rect = layer.rect(scene.canvas);
+        place(&mut base, &layer.image, rect, layer.angle, layer.flip);
     }
     if let Some(note) = scene.note.render(scene.canvas) {
         let x = (scene.note.position[0] * width as f32).round() as i64;
@@ -308,6 +453,51 @@ mod tests {
         assert!(noted.pixels().any(|p| p.0 == [215, 25, 40, 255]));
         scene.background = Background::Transparent;
         assert_eq!(compose(&scene).get_pixel(5, 5).0[3], 0);
+    }
+
+    #[test]
+    fn size_and_position_follow_the_typed_numbers() {
+        let canvas = [2000, 1000];
+        let mut layer = block(Kind::Top);
+        layer.set_position(canvas, [100.0, 50.0]);
+        layer.set_width(canvas, 300.0);
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
+        assert!(near(layer.rect(canvas), [100.0, 50.0, 300.0, 500.0]));
+        layer.locked = false;
+        layer.set_height(canvas, 200.0);
+        assert!(near(layer.rect(canvas), [100.0, 50.0, 300.0, 200.0]));
+        layer.set_width(canvas, 80.0);
+        assert!(near(layer.rect(canvas), [100.0, 50.0, 80.0, 200.0]));
+    }
+
+    #[test]
+    fn rotation_and_flip_reach_the_exported_picture() {
+        let mut image = RgbaImage::from_pixel(40, 10, Rgba([255, 0, 0, 255]));
+        for x in 20..40 {
+            for y in 0..10 {
+                image.put_pixel(x, y, Rgba([0, 0, 255, 255]));
+            }
+        }
+        let mut layer = Layer::new("garis".into(), Kind::Picture, image, 0.1);
+        layer.angle = 90.0;
+        let scene = |layer: &Layer| Scene {
+            canvas: [100, 100],
+            background: Background::Transparent,
+            layers: vec![layer.clone()],
+            shadow: false,
+            note: Note::default(),
+        };
+        // Mendatar 40×10 menjadi tegak 10×40; merah di atas.
+        let turned = compose(&scene(&layer));
+        assert_eq!(turned.get_pixel(50, 35).0, [255, 0, 0, 255]);
+        assert_eq!(turned.get_pixel(50, 65).0, [0, 0, 255, 255]);
+        assert_eq!(turned.get_pixel(35, 50).0[3], 0);
+        assert!(layer.hit([100, 100], [50.0, 35.0]) && !layer.hit([100, 100], [35.0, 50.0]));
+        layer.flip[0] = true;
+        assert_eq!(
+            compose(&scene(&layer)).get_pixel(50, 35).0,
+            [0, 0, 255, 255]
+        );
     }
 
     #[test]

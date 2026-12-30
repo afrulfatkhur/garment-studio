@@ -1,7 +1,7 @@
 //! Library template 3D, wizard impor FBX (admin), dan ruang kerja Studio 3D.
 use crate::{
     icons::Icon,
-    model::{self, ModelView},
+    model::{self, Maps, ModelView},
     poses::{self, PoseManager},
     theme, uvexport,
     view3d::{self, View3d},
@@ -9,7 +9,10 @@ use crate::{
 };
 use eframe::egui::{self, Color32, RichText};
 use garment_core::{
-    studio::{Artwork, Material, PoseKind, PoseRef, StudioData, MAX_ARTWORK, MAX_ARTWORK_SIDE},
+    studio::{
+        Artwork, MapPlacement, Material, PoseKind, PoseRef, StudioData, MAP_SCALE, MAX_ARTWORK,
+        MAX_ARTWORK_SIDE, MAX_NORMAL_STRENGTH,
+    },
     templates::{
         Asset, Category, Draft, GarmentTemplate, NewVersion, Permission, PoseSource, Role, Source,
         Status, TemplateStore, Version,
@@ -57,6 +60,7 @@ struct Wizard {
     pattern: Option<PathBuf>,
     thumbnail: Option<PathBuf>,
     color: [u8; 3],
+    material: Material,
     /// Admin sudah membaca peringatan validasi.
     accepted: bool,
     view: View3d,
@@ -81,6 +85,10 @@ impl Wizard {
             color: update
                 .and_then(GarmentTemplate::latest)
                 .map_or(DEFAULT_COLOR, |v| v.default_color),
+            material: update
+                .and_then(GarmentTemplate::latest)
+                .and_then(|v| v.material)
+                .unwrap_or_default(),
             accepted: false,
             view: View3d::default(),
             model: ModelView::default(),
@@ -92,8 +100,23 @@ impl Wizard {
         if let Some(path) = self.model_file.clone() {
             self.accepted = false;
             self.model
-                .load(ctx, path, self.normal.clone(), None, Fit::default());
+                .load(ctx, path, self.maps(), None, Fit::default());
             self.model.set_color(self.color);
+        }
+    }
+
+    fn maps(&self) -> Maps {
+        Maps {
+            normal: self.normal.clone(),
+            roughness: self.roughness.clone(),
+        }
+    }
+
+    /// Peta diganti: model dan kamera tetap di tempat.
+    fn reload_maps(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.model_file.clone() {
+            let maps = self.maps();
+            self.model.swap(ctx, path, maps, None, Fit::default());
         }
     }
 
@@ -133,6 +156,7 @@ impl Wizard {
             },
         ));
         Some(NewVersion {
+            material: self.material,
             default_color: self.color,
             triangles: report.triangles as u64,
             vertices: report.vertices as u64,
@@ -178,7 +202,7 @@ struct PoseOption {
 /// File yang dibutuhkan untuk menampilkan sebuah project.
 pub struct ModelSource {
     pub model: PathBuf,
-    pub normal: Option<PathBuf>,
+    pub maps: Maps,
     pub cache: PathBuf,
     pub fit: Fit,
 }
@@ -386,13 +410,15 @@ impl Studio {
         let version = template
             .latest()
             .ok_or_else(|| anyhow::anyhow!("Template tidak punya versi"))?;
-        self.request = Some(StudioData::new(
+        let mut data = StudioData::new(
             &template.id,
             version.number,
             &template.name,
             template.category,
             version.default_color,
-        ));
+        );
+        data.material = version.material.unwrap_or_default();
+        self.request = Some(data);
         Ok(())
     }
 
@@ -438,7 +464,10 @@ impl Studio {
             anyhow::bail!("Library tidak tersedia");
         };
         let (id, version) = (data.template_id.as_str(), data.template_version);
-        let normal = store.asset(id, version, Asset::Normal)?;
+        let maps = Maps {
+            normal: store.asset(id, version, Asset::Normal)?,
+            roughness: store.asset(id, version, Asset::Roughness)?,
+        };
         let cache = self.cache_file(id, version, pose);
         let (model, fit) = match pose {
             None => {
@@ -459,7 +488,7 @@ impl Studio {
         };
         Ok(ModelSource {
             model,
-            normal,
+            maps,
             cache,
             fit,
         })
@@ -495,7 +524,7 @@ impl Studio {
                 self.model.swap(
                     ctx,
                     source.model,
-                    source.normal,
+                    source.maps,
                     Some(source.cache),
                     source.fit,
                 );
@@ -539,7 +568,7 @@ impl Studio {
                     self.model.load(
                         ctx,
                         source.model,
-                        source.normal,
+                        source.maps,
                         Some(source.cache),
                         source.fit,
                     );
@@ -1262,15 +1291,9 @@ impl Studio {
                 widgets::muted(ui, format!("R{r} G{g} B{b} · atau klik palet"));
             });
         });
+        let (normal, roughness) = (self.model.has_normal(), self.model.has_roughness());
         widgets::section(ui, "Material", true, |ui| {
-            let m = &mut data.material;
-            ui.add(
-                egui::Slider::new(&mut m.normal_strength, 0.0..=2.0).text("Tekstur (peta normal)"),
-            );
-            ui.add(egui::Slider::new(&mut m.roughness, 0.0..=1.0).text("Kekasaran"));
-            if *m != Material::default() && ui.button("Kembalikan bawaan").clicked() {
-                *m = Material::default();
-            }
+            material_controls(ui, &mut data.material, normal, roughness);
             widgets::muted(ui, "Preset jenis kain belum tersedia.");
         });
     }
@@ -1575,15 +1598,26 @@ fn step(ui: &mut egui::Ui, wizard: &mut Wizard) {
                 &mut wizard.normal,
                 Asset::Normal.extensions(),
             ) {
-                wizard.load(ui.ctx());
+                wizard.reload_maps(ui.ctx());
             }
-            file_row(
+            if file_row(
                 ui,
                 "Peta roughness",
                 &mut wizard.roughness,
                 Asset::Roughness.extensions(),
-            );
-            widgets::muted(ui, "Roughness disimpan, belum dipakai di tampilan 3D.");
+            ) {
+                // Peta yang baru dipilih langsung terlihat.
+                wizard.material.roughness_strength =
+                    if wizard.roughness.is_some() { 1.0 } else { 0.0 };
+                wizard.reload_maps(ui.ctx());
+            }
+            let (normal, roughness) = (wizard.normal.is_some(), wizard.roughness.is_some());
+            if normal || roughness {
+                widgets::section(ui, "Atur peta kain", true, |ui| {
+                    material_controls(ui, &mut wizard.material, normal, roughness);
+                });
+                wizard.model.set_material(wizard.material);
+            }
             file_row(
                 ui,
                 "Base color",
@@ -1696,6 +1730,61 @@ fn step(ui: &mut egui::Ui, wizard: &mut Wizard) {
             }
             ui.label("Draft hanya terlihat oleh admin; Terbit terlihat oleh pengguna.");
         }
+    }
+}
+
+/// Ukuran motif dan bagian yang memakai satu peta.
+fn placement_controls(ui: &mut egui::Ui, place: &mut MapPlacement) {
+    let mut scale = place.scale * 100.0;
+    let slider = egui::Slider::new(
+        &mut scale,
+        MAP_SCALE.start() * 100.0..=MAP_SCALE.end() * 100.0,
+    )
+    .logarithmic(true)
+    .fixed_decimals(0)
+    .suffix("%")
+    .text("Ukuran motif");
+    if ui.add(slider).changed() {
+        place.scale = (scale / 100.0).clamp(*MAP_SCALE.start(), *MAP_SCALE.end());
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Aktif di");
+        ui.checkbox(&mut place.front, "Depan");
+        ui.checkbox(&mut place.back, "Belakang");
+        ui.checkbox(&mut place.sleeve, "Lengan");
+    });
+}
+
+fn percent(ui: &mut egui::Ui, value: &mut f32, max: f32, label: &str) {
+    let mut shown = *value * 100.0;
+    let slider = egui::Slider::new(&mut shown, 0.0..=max * 100.0)
+        .fixed_decimals(0)
+        .suffix("%")
+        .text(label);
+    if ui.add(slider).changed() {
+        *value = (shown / 100.0).clamp(0.0, max);
+    }
+}
+
+/// Pengaturan peta kain; dipakai saat impor template dan di project.
+fn material_controls(ui: &mut egui::Ui, m: &mut Material, normal: bool, roughness: bool) {
+    if normal {
+        widgets::title(ui, "Peta normal (tonjolan kain)");
+        percent(ui, &mut m.normal_strength, MAX_NORMAL_STRENGTH, "Ketebalan");
+        ui.push_id("normal", |ui| placement_controls(ui, &mut m.normal_place));
+        ui.add_space(4.0);
+    }
+    if roughness {
+        widgets::title(ui, "Peta roughness (kilap kain)");
+        percent(ui, &mut m.roughness_strength, 1.0, "Ketebalan");
+        ui.push_id("roughness", |ui| {
+            placement_controls(ui, &mut m.roughness_place)
+        });
+        ui.add_space(4.0);
+    }
+    percent(ui, &mut m.roughness, 1.0, "Kekasaran dasar");
+    if *m != Material::default() && ui.button("Kembalikan bawaan").clicked() {
+        *m = Material::default();
     }
 }
 

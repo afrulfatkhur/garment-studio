@@ -2,7 +2,10 @@
 
 use garment_core::{
     duplicate_file, load, rename_file,
-    studio::{Artwork, CameraState, Material, PoseKind, PoseRef, Preview, SavedView, StudioData},
+    studio::{
+        Artwork, CameraState, MapPlacement, Material, PoseKind, PoseRef, Preview, SavedView,
+        StudioData,
+    },
     summary,
     templates::Category,
     Autosaver, Recovery, Session,
@@ -23,6 +26,14 @@ fn data() -> StudioData {
     data.material = Material {
         normal_strength: 0.6,
         roughness: 0.8,
+        normal_place: MapPlacement {
+            scale: 0.05,
+            front: false,
+            back: true,
+            sleeve: true,
+        },
+        roughness_strength: 0.75,
+        ..Material::default()
     };
     data.camera = Some(CameraState {
         yaw: 3.1,
@@ -236,4 +247,17 @@ fn active_pose_survives_save_reopen_and_marks_the_project_changed() {
     let studio = reopened.project().studio.as_ref().unwrap();
     assert_eq!(studio.pose, Some(pose));
     assert_eq!(studio.schema, 2);
+}
+
+#[test]
+fn map_settings_out_of_range_are_not_saved() {
+    let mut material = Material::default();
+    assert!(material.is_valid());
+    material.normal_place.scale = 0.0;
+    assert!(!material.is_valid());
+    material.normal_place.scale = f32::NAN;
+    assert!(!material.is_valid());
+    // Project lama tanpa pengaturan peta tetap terbaca dengan bawaan.
+    let old: Material = serde_json::from_str(r#"{"normal_strength":1.5,"roughness":0.2}"#).unwrap();
+    assert!(old.normal_place.is_default() && old.roughness_strength == 0.0 && old.is_valid());
 }
