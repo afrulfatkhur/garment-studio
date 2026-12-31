@@ -8,7 +8,7 @@ use crate::{
     projects,
     shell::{self, Command},
     status_bar,
-    studio::{Go, Studio},
+    studio::{Canvases, Go, Studio},
     templates, theme,
     toolbar::{self, item},
     viewer::Viewer,
@@ -90,6 +90,68 @@ enum Action {
     ImportDesign,
     ExportGuide(bool),
     Undo(bool),
+}
+
+/// Menu klik kanan pada tampilan 2D dan 3D. Menyeret dengan tombol kanan tetap menggeser.
+fn canvas_menu(
+    studio: &mut Studio,
+    areas: Canvases,
+    data: &mut StudioData,
+    (undo, redo): (bool, bool),
+) -> Option<Action> {
+    let mut action = None;
+    let loaded = studio.can_fill(Go::Studio);
+    for (response, flat) in [(areas.flat, true), (areas.model, false)] {
+        let Some(response) = response else { continue };
+        response.context_menu(|ui| {
+            let mut entry = |ui: &mut egui::Ui, enabled: bool, label: &str, chosen: Action| {
+                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                    action = Some(chosen);
+                    ui.close_menu();
+                }
+            };
+            entry(ui, undo, "Urungkan (Ctrl+Z)", Action::Undo(true));
+            entry(ui, redo, "Ulangi (Ctrl+Y)", Action::Undo(false));
+            ui.separator();
+            if flat {
+                if ui.button("Paskan ke layar").clicked() {
+                    studio.fit_flat();
+                    ui.close_menu();
+                }
+                studio.sticker_menu(ui, data);
+            } else {
+                ui.menu_button("Sudut kamera", |ui| {
+                    for &(view, label) in crate::studio::LOOKS.iter() {
+                        if ui.button(label).clicked() {
+                            studio.look(Go::Studio, view);
+                            ui.close_menu();
+                        }
+                    }
+                });
+                if ui.button("Paskan ke layar").clicked() {
+                    studio.fit_model();
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            entry(ui, loaded, "Impor desain…", Action::ImportDesign);
+            entry(
+                ui,
+                loaded,
+                "Ekspor panduan UV (PDF)…",
+                Action::ExportGuide(true),
+            );
+            entry(
+                ui,
+                true,
+                "Ekspor gambar (JPEG/PNG)…",
+                Action::Switch(Next::Export),
+            );
+            ui.separator();
+            entry(ui, true, "Simpan (Ctrl+S)", Action::Save);
+        });
+    }
+    action
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1505,6 +1567,7 @@ impl App {
             return go.map(Self::go_to).or(tool);
         }
         let mut name = String::new();
+        let mut menu = None;
         let go = match &mut self.session {
             Some(s) => {
                 let id = s.project().id.clone();
@@ -1515,9 +1578,15 @@ impl App {
                         let go = self.studio.studio_dock(ctx, Some(data), &mut name);
                         // Perubahan dari dok langsung tampil pada frame ini.
                         self.studio.sync(ctx, &id, data);
-                        egui::CentralPanel::default()
+                        let areas = egui::CentralPanel::default()
                             .frame(canvas)
-                            .show(ctx, |ui| self.studio.canvas(ui, Some(data)));
+                            .show(ctx, |ui| self.studio.canvas(ui, Some(&mut *data)))
+                            .inner;
+                        let undo = self
+                            .history
+                            .get(&id)
+                            .map_or((false, false), |h| (h.can_undo(), h.can_redo()));
+                        menu = canvas_menu(&mut self.studio, areas, data, undo);
                         go
                     }
                     None => None,
@@ -1527,13 +1596,13 @@ impl App {
             }
             None => {
                 let go = self.studio.studio_dock(ctx, None, &mut name);
-                egui::CentralPanel::default()
-                    .frame(canvas)
-                    .show(ctx, |ui| self.studio.canvas(ui, None));
+                egui::CentralPanel::default().frame(canvas).show(ctx, |ui| {
+                    self.studio.canvas(ui, None);
+                });
                 go
             }
         };
-        go.map(Self::go_to).or(tool)
+        go.map(Self::go_to).or(menu).or(tool)
     }
 
     fn project_list(&mut self, ui: &mut egui::Ui) -> Option<Action> {

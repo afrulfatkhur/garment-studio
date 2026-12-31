@@ -46,3 +46,8 @@ Lihat `windows.md`. **Belum pernah diuji di Windows** dari sesi pengembangan ini
 - Impor model FBX oleh pengguna biasa, paket ekspor/impor template, installer, pembaruan online.
 - Panel celana: pembagian depan/belakang/lengan dibuat untuk atasan; belum diuji dengan model celana.
 - Sisi dalam manset memakai warna sisi dalam.
+
+## Klik kanan di kanvas
+
+Tampilan 2D dan 3D punya menu klik kanan: urungkan/ulangi, paskan ke layar, sudut kamera (3D), balik/pindah sisi/hapus stiker (2D, klik kanan pada stikernya), impor desain, ekspor, dan simpan.
+Menahan tombol kanan sambil menyeret tetap menggeser tampilan.

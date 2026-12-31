@@ -1440,26 +1440,29 @@ impl Studio {
         }
     }
 
-    pub fn canvas(&mut self, ui: &mut egui::Ui, mut data: Option<&mut StudioData>) {
+    /// Gambar kanvas; mengembalikan area 2D dan 3D untuk menu klik kanan.
+    pub fn canvas(&mut self, ui: &mut egui::Ui, mut data: Option<&mut StudioData>) -> Canvases {
         let editor = &mut self.sticker_editor;
         let stickers = data.as_deref_mut().map(|d| (&mut d.stickers, editor));
+        let mut areas = Canvases::default();
         match self.mode {
-            view3d::Mode::Pattern => self.view.flat(ui, &mut self.model, stickers),
-            view3d::Mode::Model => self.view.studio(ui, &mut self.model),
+            view3d::Mode::Pattern => areas.flat = self.view.flat(ui, &mut self.model, stickers),
+            view3d::Mode::Model => areas.model = self.view.studio(ui, &mut self.model),
             view3d::Mode::Split => {
-                egui::SidePanel::left("uv_split")
+                areas.flat = egui::SidePanel::left("uv_split")
                     .resizable(true)
                     .default_width(ui.available_width() * 0.5)
                     .width_range(220.0..=(ui.available_width() - 220.0).max(221.0))
                     .frame(egui::Frame::new())
-                    .show_inside(ui, |ui| self.view.flat(ui, &mut self.model, stickers));
-                self.view.studio(ui, &mut self.model);
+                    .show_inside(ui, |ui| self.view.flat(ui, &mut self.model, stickers))
+                    .inner;
+                areas.model = self.view.studio(ui, &mut self.model);
             }
         }
-        let Some(data) = data else { return };
+        let Some(data) = data else { return areas };
         // Tanpa model tidak ada kamera yang perlu dicatat.
         if self.model.empty() && !self.model.loading() {
-            return;
+            return areas;
         }
         // Catat setelah seretan selesai, agar tidak berubah tiap frame.
         if ui.input(|i| !i.pointer.any_down()) {
@@ -1469,6 +1472,48 @@ impl Studio {
                 }
             }
         }
+        areas
+    }
+
+    /// Paskan model 3D ke layar.
+    pub fn fit_model(&mut self) {
+        self.view.fit();
+    }
+
+    /// Paskan layout 2D ke layar.
+    pub fn fit_flat(&mut self) {
+        self.view.fit_flat();
+    }
+
+    /// Butir menu untuk stiker yang terpilih, bila ada.
+    pub fn sticker_menu(&mut self, ui: &mut egui::Ui, data: &mut StudioData) {
+        let Some(i) = self
+            .sticker_editor
+            .selected
+            .filter(|&i| i < data.stickers.len())
+        else {
+            return;
+        };
+        ui.separator();
+        if ui.button("Balik stiker").clicked() {
+            data.stickers[i].flip = !data.stickers[i].flip;
+            ui.close_menu();
+        }
+        let side = if data.stickers[i].inside {
+            "Pindah ke sisi luar"
+        } else {
+            "Pindah ke sisi dalam"
+        };
+        if ui.button(side).clicked() {
+            data.stickers[i].inside = !data.stickers[i].inside;
+            ui.close_menu();
+        }
+        if ui.button("Hapus stiker").clicked() {
+            data.stickers.remove(i);
+            self.sticker_editor.selected = None;
+            ui.close_menu();
+        }
+        data.update_schema();
     }
 
     // ---- Wizard impor -----------------------------------------------------
@@ -1629,7 +1674,9 @@ impl Studio {
             return;
         }
         match &mut self.wizard {
-            Some(wizard) => wizard.view.studio(ui, &mut wizard.model),
+            Some(wizard) => {
+                wizard.view.studio(ui, &mut wizard.model);
+            }
             None => widgets::empty_state(
                 ui,
                 Icon::ImportImage,
@@ -2062,6 +2109,13 @@ fn fabric_controls(
     if *material != plain && ui.button("Lepas semua pengaturan kain").clicked() {
         *material = plain;
     }
+}
+
+/// Area kanvas yang tampil pada frame ini.
+#[derive(Default)]
+pub struct Canvases {
+    pub flat: Option<egui::Response>,
+    pub model: Option<egui::Response>,
 }
 
 pub const LOOKS: [(View, &str); 9] = [

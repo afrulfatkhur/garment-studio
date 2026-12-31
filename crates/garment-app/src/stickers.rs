@@ -230,7 +230,8 @@ impl Editor {
             let c = stickers[found].center;
             Some(Drag::Move(found, [c[0] - x, c[1] - y]))
         };
-        if response.drag_started() || response.clicked() {
+        // Klik kanan juga memilih, agar menunya berlaku pada stiker di bawah kursor.
+        if response.drag_started() || response.clicked() || response.secondary_clicked() {
             let at = ui.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()));
             let found = at.and_then(|at| hit(stickers, self.selected, at));
             self.selected = found.map(|d| match d {

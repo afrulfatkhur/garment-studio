@@ -1057,9 +1057,9 @@ impl View3d {
         ui: &mut egui::Ui,
         model: &mut ModelView,
         stickers: Option<(&mut Vec<Sticker>, &mut Editor)>,
-    ) {
+    ) -> Option<egui::Response> {
         if !self.ready(ui) {
-            return;
+            return None;
         }
         let available = ui.available_size().max(egui::vec2(32.0, 32.0));
         let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
@@ -1139,11 +1139,17 @@ impl View3d {
                 muted,
             );
         }
+        Some(response)
     }
 
-    pub fn studio(&mut self, ui: &mut egui::Ui, model: &mut ModelView) {
+    /// Kembalikan tampilan 2D ke posisi pas di layar.
+    pub fn fit_flat(&mut self) {
+        (self.flat_zoom, self.flat_pan) = (0.0, egui::Vec2::ZERO);
+    }
+
+    pub fn studio(&mut self, ui: &mut egui::Ui, model: &mut ModelView) -> Option<egui::Response> {
         if !self.ready(ui) {
-            return;
+            return None;
         }
         let available = ui.available_size().max(egui::vec2(32.0, 32.0));
         let (rect, response) = ui.allocate_exact_size(available, egui::Sense::click_and_drag());
@@ -1156,7 +1162,7 @@ impl View3d {
             (rect.width() * ppp).round().clamp(1.0, 4096.0) as u32,
             (rect.height() * ppp).round().clamp(1.0, 4096.0) as u32,
         ];
-        let Some(gpu) = &mut self.gpu else { return };
+        let gpu = self.gpu.as_mut()?;
         let ready = model.prepare(
             ui.ctx(),
             &gpu.state,
@@ -1220,6 +1226,7 @@ impl View3d {
                 muted,
             );
         }
+        Some(response)
     }
 
     pub fn show(
