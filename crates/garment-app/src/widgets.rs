@@ -35,6 +35,37 @@ pub fn muted(ui: &mut egui::Ui, text: impl Into<String>) {
     ui.label(RichText::new(text).small().color(color));
 }
 
+/// Logo Garment Studio.
+pub const LOGO: &[u8] = include_bytes!("../assets/logo.png");
+
+/// Logo dalam kotak `size`. Diperkecil sekali per ukuran piksel agar tetap tajam.
+pub fn logo(ui: &mut egui::Ui, size: f32) {
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Garment Studio"));
+    let pixels = (size * ui.ctx().pixels_per_point()).round() as u32;
+    let id = egui::Id::new(("logo", pixels));
+    let cached: Option<egui::TextureHandle> = ui.data(|d| d.get_temp(id));
+    let texture = cached.or_else(|| {
+        let image = image::load_from_memory(LOGO).ok()?;
+        let filter = image::imageops::FilterType::Lanczos3;
+        let small = image.resize_exact(pixels, pixels, filter).to_rgba8();
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [pixels as usize, pixels as usize],
+            small.as_raw(),
+        );
+        let texture = ui
+            .ctx()
+            .load_texture(format!("logo-{pixels}"), color, Default::default());
+        ui.data_mut(|d| d.insert_temp(id, texture.clone()));
+        Some(texture)
+    });
+    if let Some(texture) = texture {
+        let uv = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+    }
+}
+
 /// Ikon tanpa interaksi.
 pub fn glyph(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::hover());

@@ -58,7 +58,10 @@ fn window(size: [f32; 2], build: Build) -> Result<()> {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(size)
-            .with_min_inner_size([1120.0, 720.0]),
+            .with_min_inner_size([1120.0, 720.0])
+            .with_icon(
+                eframe::icon_data::from_png_bytes(widgets::LOGO).map_err(anyhow::Error::from)?,
+            ),
         ..Default::default()
     };
     eframe::run_native(

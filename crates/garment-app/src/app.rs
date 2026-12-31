@@ -1106,16 +1106,7 @@ impl App {
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
                     ui.set_min_height(30.0);
-                    let p = theme::palette(ui);
-                    let (mark, _) =
-                        ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
-                    ui.painter().rect_filled(mark, 4, p.primary);
-                    crate::icons::paint(
-                        ui.painter(),
-                        mark.shrink(3.0),
-                        Icon::ViewFront,
-                        p.on_primary,
-                    );
+                    widgets::logo(ui, 26.0);
                     let mut entry = |ui: &mut egui::Ui, on: bool, label: &str, a: Action| {
                         let keys = match &a {
                             Action::Save => "Ctrl+S",

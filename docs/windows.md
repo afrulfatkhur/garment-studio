@@ -33,3 +33,12 @@ cargo build --release -p garment-app
 - [ ] Ekspor MP4; ganti pose (bila template punya pose).
 
 Kirim `garment-studio.log` bila ada yang gagal.
+
+## Installer
+
+`installer/garment-studio.nsi` (NSIS 3) membuat installer per pengguna: shortcut Desktop dan Start Menu, serta uninstaller. Data di `%APPDATA%\GarmentStudio` tidak dihapus saat uninstall.
+
+```powershell
+cargo build --release -p garment-app
+makensis -DEXE="$PWD\target\release\garment-app.exe" -DOUT="$PWD\GarmentStudio-Setup.exe" installer\garment-studio.nsi
+```

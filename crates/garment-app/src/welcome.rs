@@ -1,5 +1,5 @@
 //! Kerangka Welcome Screen: sidebar, header berwarna, dan kartu ringkasan.
-use crate::{icons, icons::Icon, theme};
+use crate::{icons, icons::Icon, theme, widgets};
 use eframe::egui::{
     self, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Stroke, StrokeKind,
 };
@@ -73,6 +73,8 @@ pub fn nav(ctx: &egui::Context, current: Item, counts: Counts) -> Option<Item> {
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.vertical_centered(|ui| {
+                widgets::logo(ui, 72.0);
+                ui.add_space(4.0);
                 let mut name = egui::text::LayoutJob::default();
                 for (text, color) in [("Garment", p.accent), ("Studio", p.text)] {
                     let font = FontId::new(20.0, theme::semibold());
