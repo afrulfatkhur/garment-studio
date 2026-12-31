@@ -15,7 +15,8 @@ use std::{
 const MANIFEST: &str = "template.json";
 const STAGING: &str = ".staging-";
 const MAX_MANIFEST: u64 = 1024 * 1024;
-const SCHEMA: u32 = 1;
+/// Skema tertinggi yang dipahami. Template biasa tetap ditulis sebagai skema 1.
+const SCHEMA: u32 = 2;
 /// ID pose bawaan, yaitu model utama versi itu.
 pub const DEFAULT_POSE: &str = "default";
 /// Preset pose lengan selain bawaan: (ID, label).
@@ -126,7 +127,7 @@ impl Asset {
 
     pub fn extensions(self) -> &'static [&'static str] {
         match self {
-            Self::Model => &["fbx"],
+            Self::Model => &["fbx", "glb"],
             Self::Normal | Self::Roughness | Self::BaseColor | Self::Thumbnail => {
                 &["png", "jpg", "jpeg"]
             }
@@ -161,9 +162,26 @@ pub struct Version {
     /// Pengaturan peta kain untuk project baru. Kosong berarti bawaan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material: Option<Material>,
+    /// Set UV model yang dipakai desain; 0 adalah set pertama.
+    #[serde(default, skip_serializing_if = "is_first")]
+    pub uv_set: u32,
+}
+
+fn is_first(set: &u32) -> bool {
+    *set == 0
 }
 
 impl Version {
+    /// Versi ini tidak bisa dibaca aplikasi yang hanya mengenal FBX dan set UV pertama.
+    fn needs_new_schema(&self) -> bool {
+        let glb = |name: &String| name.ends_with(".glb");
+        self.uv_set != 0
+            || self.assets.get(&Asset::Model).is_some_and(glb)
+            || self.poses.iter().any(|p| {
+                let PoseSource::Variant { model, .. } = &p.source;
+                glb(model)
+            })
+    }
     pub fn pose(&self, id: &str) -> Option<&Pose> {
         self.poses.iter().find(|p| p.id == id)
     }
@@ -188,7 +206,7 @@ pub struct Pose {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum PoseSource {
-    /// Model FBX tersendiri dengan layout UV yang sama. `scale` dan `offset` menempatkannya
+    /// Model FBX atau GLB tersendiri dengan layout UV yang sama. `scale` dan `offset` menempatkannya
     /// di ruang model bawaan.
     Variant {
         model: String,
@@ -200,7 +218,7 @@ pub enum PoseSource {
 }
 
 pub enum PoseModel {
-    /// File FBX baru.
+    /// File model baru.
     New(PathBuf),
     /// Pakai file pose ber-ID sama dari versi sebelumnya.
     Keep,
@@ -299,6 +317,7 @@ pub struct NewVersion {
     pub warnings: Vec<String>,
     pub assets: Vec<(Asset, Source)>,
     pub material: Material,
+    pub uv_set: u32,
 }
 
 fn kept(material: Material) -> Result<Option<Material>> {
@@ -367,7 +386,9 @@ fn put(folder: &Path, stem: &str, source: Source, allowed: &[&str]) -> Result<St
     Ok(name)
 }
 
-fn write_manifest(folder: &Path, template: &GarmentTemplate) -> Result<()> {
+fn write_manifest(folder: &Path, template: &mut GarmentTemplate) -> Result<()> {
+    let newer = template.versions.iter().any(Version::needs_new_schema);
+    template.schema = if newer { SCHEMA } else { 1 };
     template.validate()?;
     let data = serde_json::to_vec_pretty(template)?;
     if data.len() as u64 > MAX_MANIFEST {
@@ -510,8 +531,8 @@ impl TemplateStore {
             .tempdir_in(&self.root)?;
         let at = now();
         let assets = write_assets(&staging.path().join("versions/1"), content.assets)?;
-        let template = GarmentTemplate {
-            schema: SCHEMA,
+        let mut template = GarmentTemplate {
+            schema: 1,
             id: id.clone(),
             name: draft.name.trim().to_owned(),
             category: draft.category,
@@ -530,9 +551,10 @@ impl TemplateStore {
                 poses: Vec::new(),
                 default_pose_name: None,
                 material: kept(content.material)?,
+                uv_set: content.uv_set,
             }],
         };
-        write_manifest(staging.path(), &template)?;
+        write_manifest(staging.path(), &mut template)?;
         fs::rename(staging.path(), self.root.join(&id)).context("Template tidak bisa disimpan")?;
         Ok(template)
     }
@@ -568,8 +590,9 @@ impl TemplateStore {
             poses: Vec::new(),
             default_pose_name: None,
             material: kept(content.material)?,
+            uv_set: content.uv_set,
         });
-        write_manifest(&folder, &template)?;
+        write_manifest(&folder, &mut template)?;
         Ok(template)
     }
 
@@ -645,7 +668,7 @@ impl TemplateStore {
                     copy(model)?;
                     (model.clone(), thumbnail.clone())
                 }
-                (PoseModel::Keep, None) => bail!("Pose {} belum punya file FBX", pose.name),
+                (PoseModel::Keep, None) => bail!("Pose {} belum punya file model", pose.name),
             };
             let thumbnail = match pose.thumbnail {
                 Some(image) => Some(put(
@@ -690,7 +713,7 @@ impl TemplateStore {
             default_pose_name: (!name.is_empty() && name != "Default").then(|| name.to_owned()),
             ..base
         });
-        write_manifest(&folder, &template)?;
+        write_manifest(&folder, &mut template)?;
         Ok(template)
     }
 
@@ -704,7 +727,7 @@ impl TemplateStore {
         template.id = keep_id;
         template.versions = keep_versions;
         template.updated_at = now();
-        write_manifest(&folder, &template)
+        write_manifest(&folder, &mut template)
     }
 
     /// Hapus lewat `remove` (aplikasi memakai Recycle Bin).
@@ -733,6 +756,7 @@ mod tests {
     fn content(model: &[u8]) -> NewVersion {
         NewVersion {
             material: Default::default(),
+            uv_set: 0,
             default_color: [1, 2, 3],
             triangles: 1,
             vertices: 3,
@@ -882,5 +906,56 @@ mod tests {
         assert!(list.is_empty());
         assert_eq!(broken.len(), 1);
         assert!(store.get("../x").is_err());
+    }
+
+    fn manifest(store: &TemplateStore, id: &str) -> String {
+        fs::read_to_string(store.folder(id).unwrap().join(MANIFEST)).unwrap()
+    }
+
+    #[test]
+    fn only_glb_or_other_uv_sets_need_the_new_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TemplateStore::open(&dir.path().join("lib"), Role::Admin).unwrap();
+        let t = store
+            .create(draft("Kaos"), content(b"dasar"), Status::Published)
+            .unwrap();
+        assert_eq!(t.schema, 1);
+        assert!(!manifest(&store, &t.id).contains("uv_set"));
+        let glb = dir.path().join("down.glb");
+        fs::write(&glb, b"pose turun").unwrap();
+        let t = store
+            .publish_poses(&t.id, 1, "Default", vec![pose("down", PoseModel::New(glb))])
+            .unwrap();
+        assert_eq!(t.schema, 2);
+        assert!(store
+            .pose_model(&t.id, 2, "down")
+            .unwrap()
+            .ends_with("pose-down.glb"));
+
+        let mut second = content(b"glb");
+        second.assets = vec![(Asset::Model, Source::Bytes("glb", b"glb".to_vec()))];
+        let t = store
+            .create(draft("GLB"), second, Status::Published)
+            .unwrap();
+        assert_eq!(store.get(&t.id).unwrap().schema, 2);
+
+        let mut third = content(b"uv");
+        third.uv_set = 1;
+        let t = store.create(draft("UV"), third, Status::Published).unwrap();
+        let again = store.get(&t.id).unwrap();
+        assert_eq!((again.schema, again.latest().unwrap().uv_set), (2, 1));
+    }
+
+    #[test]
+    fn manifests_from_the_future_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TemplateStore::open(dir.path(), Role::Admin).unwrap();
+        let t = store
+            .create(draft("Kaos"), content(b"x"), Status::Published)
+            .unwrap();
+        let path = store.folder(&t.id).unwrap().join(MANIFEST);
+        let text = manifest(&store, &t.id).replace("\"schema\": 1", "\"schema\": 3");
+        fs::write(path, text).unwrap();
+        assert!(store.get(&t.id).is_err());
     }
 }

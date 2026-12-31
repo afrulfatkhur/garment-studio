@@ -4,6 +4,7 @@
 use crate::{
     fbx::{Facts, Model, Part},
     inspect::{Island, Report},
+    model::{MaterialInfo, Texture, TextureUse, UvSet},
     occlusion,
 };
 use std::{
@@ -15,7 +16,7 @@ use std::{
 };
 
 /// Naikkan bila hasil parser atau inspeksi berubah, agar cache lama tidak dipakai.
-const MAGIC: &[u8; 8] = b"GSMESH03";
+const MAGIC: &[u8; 8] = b"GSMESH04";
 const MAX_BYTES: u64 = 512 << 20;
 /// Cache bayangan celah; kuncinya isi geometri, jadi tidak bergantung pada nama file.
 const SHADOW_MAGIC: &[u8; 8] = b"GSSHAD01";
@@ -164,6 +165,43 @@ fn encode(source: Stamp, model: &Model, report: &Report, facts: &Facts) -> Vec<u
     w.0.extend(&model.vertex_material);
     w.f32s(model.size_cm.iter());
     w.u64(u64::from(model.mirrored));
+    w.u64(model.uv_sets.len() as u64);
+    for set in &model.uv_sets {
+        w.text(&set.name);
+        w.u64(set.uvs.len() as u64);
+        w.f32s(set.uvs.as_flattened().iter());
+        w.u64(set.outline.len() as u64);
+        w.f32s(set.outline.as_flattened().as_flattened().iter());
+    }
+    w.u64(model.material_info.len() as u64);
+    for info in &model.material_info {
+        w.f32s(
+            info.base_color
+                .iter()
+                .chain([&info.metallic, &info.roughness]),
+        );
+        for used in [
+            info.base_color_texture,
+            info.normal_texture,
+            info.metallic_roughness_texture,
+        ] {
+            w.u64(used.map_or(u64::MAX, |u| u64::from(u.texture)));
+            w.u64(used.map_or(0, |u| u64::from(u.uv_set)));
+        }
+    }
+    w.u64(model.textures.len() as u64);
+    for texture in &model.textures {
+        w.text(&texture.name);
+        w.text(&texture.mime);
+        w.u64(texture.bytes.len() as u64);
+        w.0.extend(&texture.bytes);
+        w.u64(u64::from(texture.size[0]));
+        w.u64(u64::from(texture.size[1]));
+    }
+    w.u64(model.notes.len() as u64);
+    for note in &model.notes {
+        w.text(note);
+    }
     w.u64(report.islands.len() as u64);
     for island in &report.islands {
         w.f32s(island.min.iter().chain(&island.max));
@@ -243,6 +281,56 @@ fn decode(data: &[u8], source: Stamp) -> Option<(Model, Report, Facts)> {
     model.vertex_material = r.take(n)?.to_vec();
     model.size_cm = r.floats::<3>(1)?[0];
     model.mirrored = r.u64()? != 0;
+    for _ in 0..r.count(24)? {
+        let name = r.text()?;
+        let n = r.count(8)?;
+        if n != count {
+            return None;
+        }
+        let uvs = r.floats(n)?;
+        let n = r.count(16)?;
+        let outline = r
+            .floats::<4>(n)?
+            .into_iter()
+            .map(|[a, b, c, d]| [[a, b], [c, d]])
+            .collect();
+        model.uv_sets.push(UvSet { name, uvs, outline });
+    }
+    for _ in 0..r.count(72)? {
+        let [a, b, c, d, metallic, roughness] = r.floats::<6>(1)?[0];
+        let mut used = [None; 3];
+        for slot in &mut used {
+            let (texture, uv_set) = (r.u64()?, r.u64()?);
+            *slot = u32::try_from(texture).ok().map(|texture| TextureUse {
+                texture,
+                uv_set: uv_set as u32,
+            });
+        }
+        model.material_info.push(MaterialInfo {
+            base_color: [a, b, c, d],
+            metallic,
+            roughness,
+            base_color_texture: used[0],
+            normal_texture: used[1],
+            metallic_roughness_texture: used[2],
+        });
+    }
+    for _ in 0..r.count(40)? {
+        let name = r.text()?;
+        let mime = r.text()?;
+        let n = r.count(1)?;
+        let bytes = r.take(n)?.to_vec();
+        let size = [r.u64()? as u32, r.u64()? as u32];
+        model.textures.push(Texture {
+            name,
+            mime,
+            bytes,
+            size,
+        });
+    }
+    for _ in 0..r.count(8)? {
+        model.notes.push(r.text()?);
+    }
     let mut islands = Vec::new();
     for _ in 0..r.count(24)? {
         let [a, b, c, d] = r.floats::<4>(1)?[0];

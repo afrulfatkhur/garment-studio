@@ -10,7 +10,7 @@ use garment_mesh::variant::Fit;
 use garment_mesh::{
     cache, fbx,
     guide::{self, Guide},
-    inner,
+    import, inner,
     inspect::{self, Report},
     panels, stitch,
 };
@@ -29,7 +29,10 @@ pub const MAX_FILE_BYTES: u64 = 400 << 20;
 /// Peta milik model itu sendiri (jahitan dan lipatan yang dipanggang pada layout UV).
 #[derive(Clone, Default)]
 pub struct Maps {
+    /// Peta pilihan admin; bila kosong, peta normal tertanam model yang dipakai.
     pub normal: Option<PathBuf>,
+    /// Set UV model yang dipakai desain.
+    pub uv_set: u32,
 }
 
 /// Kain dari library beserta lokasi filenya.
@@ -440,11 +443,11 @@ fn load(path: PathBuf, maps: Maps, cached: Option<PathBuf>, fit: Fit) -> Result<
     let stamp = cache::Stamp::of(&path).map_err(|e| e.to_string())?;
     let hit = cached.as_deref().and_then(|c| cache::load(c, stamp));
     let from_cache = hit.is_some();
-    let (mut model, report, facts) = match hit {
+    let (mut model, mut report, facts) = match hit {
         Some(found) => found,
         None => {
             let data = std::fs::read(&path).map_err(|e| e.to_string())?;
-            let (model, facts) = fbx::parse_with_facts(&data)?;
+            let (model, facts) = import::parse_with_facts(&data)?;
             drop(data);
             let report = inspect::inspect(&model);
             if let Some(c) = &cached {
@@ -456,23 +459,50 @@ fn load(path: PathBuf, maps: Maps, cached: Option<PathBuf>, fit: Fit) -> Result<
             (model, report, facts)
         }
     };
-    // Cache menyimpan hasil parser; penempatan pose diterapkan sesudahnya.
+    // Cache menyimpan hasil parser; pilihan set UV dan penempatan pose diterapkan sesudahnya.
+    let uv_set = maps.uv_set as usize;
+    model.use_uv_set(uv_set)?;
+    if uv_set > 0 {
+        report = inspect::inspect(&model);
+    }
     fit.apply(&mut model);
     let mesh_millis = start.elapsed().as_millis();
-    let has_normal = maps.normal.is_some();
     let mut converted = false;
-    let bump = match &maps.normal {
+    let mut found = match &maps.normal {
         Some(p) => {
             let image = open_map(p, "Peta normal")?;
-            if is_normal_map(&image) {
+            Some(if is_normal_map(&image) {
                 image
             } else {
                 converted = true;
                 normal_from_height(&image)
+            })
+        }
+        None => None,
+    };
+    if found.is_none() {
+        if let Some(texture) = model.embedded_normal(uv_set) {
+            match image::load_from_memory(&texture.bytes) {
+                Ok(image) => {
+                    let image = shrink(image.to_rgba8());
+                    if is_normal_map(&image) {
+                        found = Some(image);
+                    } else {
+                        report.warnings.push(format!(
+                            "Tekstur “{}” bukan peta normal yang wajar; tidak dipakai",
+                            texture.name
+                        ));
+                    }
+                }
+                Err(e) => report
+                    .warnings
+                    .push(format!("Peta normal tertanam gagal dibaca: {e}")),
             }
         }
-        None => image::RgbaImage::from_pixel(1, 1, image::Rgba([128, 128, 255, 255])),
-    };
+    }
+    let has_normal = found.is_some();
+    let bump = found
+        .unwrap_or_else(|| image::RgbaImage::from_pixel(1, 1, image::Rgba([128, 128, 255, 255])));
     let bump = box_mipmaps(bump);
     let stitches = stitch::detect(&model);
     let panels = panels::panels(&model, &stitches);
@@ -504,7 +534,7 @@ fn load(path: PathBuf, maps: Maps, cached: Option<PathBuf>, fit: Fit) -> Result<
     let millis = start.elapsed().as_millis();
     log::info!(
         "Model dimuat: mesh {mesh_millis} ms ({}), total {millis} ms, {} titik, {} segitiga",
-        if from_cache { "cache" } else { "FBX" },
+        if from_cache { "cache" } else { "file" },
         model.positions.len(),
         model.indices.len() / 3
     );

@@ -93,3 +93,29 @@ fn fit_keeps_physical_scale_and_collar_height() {
     let top = low.positions.iter().map(|p| p[1]).fold(f32::MIN, f32::max);
     assert!((top - HEIGHT_MM / 2.0).abs() < 1.0e-3);
 }
+
+/// Kain tebal: sisi dalam berbagi UV dengan sisi luar. Konverter boleh mengacak urutan segitiga.
+#[test]
+fn thick_cloth_does_not_depend_on_triangle_order() {
+    let mut thick = shirt(0.0);
+    let count = thick.positions.len() as u32;
+    for i in 0..count as usize {
+        let (p, n, uv) = (thick.positions[i], thick.normals[i], thick.uvs[i]);
+        thick.positions.push([p[0], p[1], p[2] - n[2] * 3.0]);
+        thick.normals.push([0.0, 0.0, -n[2]]);
+        thick.uvs.push(uv);
+    }
+    let outer = thick.indices.clone();
+    thick.indices.extend(
+        outer
+            .chunks(3)
+            .flat_map(|t| [t[0], t[2], t[1]].map(|i| i + count)),
+    );
+    let mut shuffled = shirt(0.0);
+    shuffled.positions = thick.positions.clone();
+    shuffled.normals = thick.normals.clone();
+    shuffled.uvs = thick.uvs.clone();
+    shuffled.indices = thick.indices.chunks(3).rev().flatten().copied().collect();
+    let result = compare(&thick, &shuffled);
+    assert!(result.usable(), "{:?}", result.errors);
+}

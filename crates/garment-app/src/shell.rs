@@ -71,7 +71,7 @@ pub struct Document {
 }
 
 /// Satu tab: nama, titik "belum disimpan", dan tombol tutup di dalam satu bidang.
-/// `dirty = None` berarti tab halaman (impor FBX): tanpa tombol tutup.
+/// `dirty = None` berarti tab halaman (impor model): tanpa tombol tutup.
 fn tab(ui: &mut egui::Ui, name: &str, dirty: Option<bool>, active: bool) -> (egui::Response, bool) {
     let closable = dirty.is_some();
     let dirty = dirty == Some(true);
@@ -307,7 +307,7 @@ pub fn commands(ui: &mut egui::Ui, on: &Enabled) -> Option<Command> {
         button(
             ui,
             Icon::ImportModel,
-            "Impor model FBX (admin)",
+            "Impor model FBX/GLB (admin)",
             true,
             Command::ImportModel,
         );

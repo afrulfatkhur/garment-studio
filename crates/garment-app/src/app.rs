@@ -1061,7 +1061,7 @@ impl App {
             None => match self.screen {
                 Screen::Home => "Beranda".into(),
                 Screen::Library => "Library Template".into(),
-                Screen::Wizard => "Impor FBX".into(),
+                Screen::Wizard => "Impor model".into(),
                 Screen::Studio => "Studio 3D".into(),
                 Screen::Projects => "Project Saya".into(),
                 Screen::Templates => "Pattern Library".into(),
@@ -1234,7 +1234,7 @@ impl App {
                         entry(ui, open, "Tutup project", Action::Switch(Next::Close));
                         ui.separator();
                         if admin {
-                            entry(ui, true, "Impor model FBX…", Action::Switch(Next::Import));
+                            entry(ui, true, "Impor model 3D…", Action::Switch(Next::Import));
                             entry(ui, designer, "Impor PDF pola…", Action::ImportPdf);
                         }
                         entry(ui, studio, "Impor desain…", Action::ImportDesign);
@@ -1268,7 +1268,7 @@ impl App {
                         entry(ui, true, "Studio 3D", Action::Switch(Next::Studio));
                         if admin {
                             entry(ui, true, "Library Kain", Action::Switch(Next::Fabrics));
-                            entry(ui, true, "Impor model FBX…", Action::Switch(Next::Import));
+                            entry(ui, true, "Impor model 3D…", Action::Switch(Next::Import));
                         }
                         ui.separator();
                         entry(

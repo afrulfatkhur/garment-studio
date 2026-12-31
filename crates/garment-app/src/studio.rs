@@ -1,4 +1,4 @@
-//! Library template 3D, wizard impor FBX (admin), dan ruang kerja Studio 3D.
+//! Library template 3D, wizard impor model (admin), dan ruang kerja Studio 3D.
 use crate::{
     icons::Icon,
     model::{self, Catalog, Maps, ModelView},
@@ -20,7 +20,7 @@ use garment_core::{
     },
 };
 use garment_mesh::inspect::Level;
-use garment_mesh::{camera::View, inspect, stitch, variant::Fit};
+use garment_mesh::{camera::View, import, inspect, stitch, variant::Fit};
 use rfd::FileDialog;
 use std::{
     collections::HashMap,
@@ -31,7 +31,7 @@ const THUMBNAIL_SIDE: usize = 384;
 const DEFAULT_COLOR: [u8; 3] = [235, 235, 235];
 
 const STEPS: [&str; 7] = [
-    "1 · Model FBX",
+    "1 · Model 3D",
     "2 · Aset pendukung",
     "3 · Periksa mesh & UV",
     "4 · Data pola",
@@ -62,6 +62,8 @@ struct Wizard {
     thumbnail: Option<PathBuf>,
     color: [u8; 3],
     material: Material,
+    /// Set UV yang dipakai desain.
+    uv_set: u32,
     /// Admin sudah membaca peringatan validasi.
     accepted: bool,
     view: View3d,
@@ -89,6 +91,9 @@ impl Wizard {
                 .and_then(GarmentTemplate::latest)
                 .and_then(|v| v.material.clone())
                 .unwrap_or_default(),
+            uv_set: update
+                .and_then(GarmentTemplate::latest)
+                .map_or(0, |v| v.uv_set),
             accepted: false,
             view: View3d::default(),
             model: ModelView::default(),
@@ -108,6 +113,7 @@ impl Wizard {
     fn maps(&self) -> Maps {
         Maps {
             normal: self.normal.clone(),
+            uv_set: self.uv_set,
         }
     }
 
@@ -123,7 +129,7 @@ impl Wizard {
     fn blocked(&self, step: usize) -> Option<&'static str> {
         match step {
             0 if self.name.trim().is_empty() => Some("Isi nama template"),
-            0 if self.model_file.is_none() => Some("Pilih file FBX"),
+            0 if self.model_file.is_none() => Some("Pilih file model"),
             0 | 1 if self.model.loading() => Some("Model masih dimuat"),
             0 | 1 if self.model.model().is_none() => Some("Model belum berhasil dibaca"),
             2 if !self.accepted && self.model.report().is_some_and(|r| !r.warnings.is_empty()) => {
@@ -146,6 +152,21 @@ impl Wizard {
                 assets.push((asset, Source::File(path.clone())));
             }
         }
+        // Peta normal tertanam yang lolos pemeriksaan disimpan sebagai aset template, agar
+        // berlaku untuk semua pose seperti peta yang dipilih terpisah.
+        if self.normal.is_none() && self.model.has_normal() {
+            if let Some(texture) = model.embedded_normal(self.uv_set as usize) {
+                let extension = if texture.mime == "image/jpeg" {
+                    "jpg"
+                } else {
+                    "png"
+                };
+                assets.push((
+                    Asset::Normal,
+                    Source::Bytes(extension, texture.bytes.clone()),
+                ));
+            }
+        }
         assets.push((
             Asset::Thumbnail,
             match &self.thumbnail {
@@ -155,6 +176,7 @@ impl Wizard {
         ));
         Some(NewVersion {
             material: self.material.clone(),
+            uv_set: self.uv_set,
             default_color: self.color,
             triangles: report.triangles as u64,
             vertices: report.vertices as u64,
@@ -386,7 +408,7 @@ impl Studio {
         self.message.take()
     }
 
-    /// Layar admin (impor FBX atau kelola pose) sedang terbuka.
+    /// Layar admin (impor model atau kelola pose) sedang terbuka.
     pub fn wizard_open(&self) -> bool {
         self.wizard.is_some() || self.poses.is_some()
     }
@@ -395,7 +417,7 @@ impl Studio {
         if self.poses.is_some() {
             "Kelola Pose"
         } else {
-            "Impor FBX"
+            "Impor model"
         }
     }
 
@@ -555,6 +577,7 @@ impl Studio {
         let (id, version) = (data.template_id.as_str(), data.template_version);
         let maps = Maps {
             normal: store.asset(id, version, Asset::Normal)?,
+            uv_set: store.get(id)?.version(version).map_or(0, |v| v.uv_set),
         };
         let cache = self.cache_file(id, version, pose);
         let (model, fit) = match pose {
@@ -714,8 +737,13 @@ impl Studio {
                 .ok_or_else(|| anyhow::anyhow!("Versi tidak punya model"))?;
             Ok(std::fs::read(path)?)
         };
+        let uv_set = |version| {
+            let found = store.get(&data.template_id).ok()?;
+            Some(found.version(version)?.uv_set)
+        };
+        let same_uv = uv_set(data.template_version) == uv_set(to);
         match (read(data.template_version), read(to)) {
-            (Ok(a), Ok(b)) if a == b => {
+            (Ok(a), Ok(b)) if a == b && same_uv => {
                 data.template_version = to;
                 data.set_pose(None);
                 self.message = Some(format!(
@@ -991,7 +1019,8 @@ impl Studio {
                         ui.selectable_value(&mut self.category, Some(c), c.label());
                     }
                 });
-            if self.admin() && widgets::primary(ui, Icon::ImportImage, "Impor FBX", true).clicked()
+            if self.admin()
+                && widgets::primary(ui, Icon::ImportImage, "Impor model", true).clicked()
             {
                 self.start_import();
                 go = Some(Go::Wizard);
@@ -1022,7 +1051,7 @@ impl Studio {
             let hint = if !self.entries.is_empty() {
                 "Ubah pencarian atau kategori."
             } else if self.admin() {
-                "Impor model FBX untuk membuat template pertama."
+                "Impor model FBX atau GLB untuk membuat template pertama."
             } else {
                 "Belum ada template yang diterbitkan admin."
             };
@@ -1703,7 +1732,7 @@ impl Studio {
                     if wizard.update.is_some() {
                         "Versi model baru"
                     } else {
-                        "Impor FBX"
+                        "Impor model"
                     },
                 );
                 for (i, label) in STEPS.iter().enumerate() {
@@ -1834,7 +1863,7 @@ impl Studio {
                 ui,
                 Icon::ImportImage,
                 "Tidak ada impor berjalan",
-                "Gunakan tombol Impor FBX.",
+                "Gunakan tombol Impor model.",
             ),
         }
     }
@@ -1906,11 +1935,21 @@ fn file_row(
 fn step(ui: &mut egui::Ui, wizard: &mut Wizard) {
     match wizard.step {
         0 => {
-            if file_row(ui, "Model FBX (biner)", &mut wizard.model_file, &["fbx"]) {
+            if file_row(
+                ui,
+                "Model 3D (FBX biner atau GLB)",
+                &mut wizard.model_file,
+                &import::EXTENSIONS,
+            ) {
                 wizard.error = None;
                 if let Some(path) = &wizard.model_file {
-                    // Peta yang diekspor CLO di sebelah model langsung diusulkan.
-                    wizard.normal = model::map_beside(path, "_normal");
+                    wizard.uv_set = 0;
+                    // Peta yang diekspor CLO di sebelah FBX langsung diusulkan. GLB
+                    // membawa petanya sendiri di dalam file.
+                    let glb = path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("glb"));
+                    wizard.normal = (!glb).then(|| model::map_beside(path, "_normal")).flatten();
                     if wizard.name.is_empty() {
                         wizard.name = path
                             .file_stem()
@@ -1948,7 +1987,10 @@ fn step(ui: &mut egui::Ui, wizard: &mut Wizard) {
                 "Hanya peta bawaan file 3D. Motif kain tidak ditempel di sini, tetapi diimpor \
                  di Library Kain.",
             );
-            if wizard.normal.is_some() {
+            if wizard.normal.is_none() && wizard.model.has_normal() {
+                widgets::muted(ui, "Memakai peta normal yang tertanam di dalam model.");
+            }
+            if wizard.model.has_normal() {
                 percent(
                     ui,
                     &mut wizard.material.normal_strength,
@@ -2018,8 +2060,29 @@ fn step(ui: &mut egui::Ui, wizard: &mut Wizard) {
         }
         3 => {
             widgets::title(ui, "Mode A · panduan UV");
+            let sets: Vec<String> = wizard.model.model().map_or_else(Vec::new, |m| {
+                (0..m.uv_set_count()).map(|i| m.uv_set_name(i)).collect()
+            });
+            if sets.len() > 1 {
+                ui.label("Set UV untuk desain");
+                let before = wizard.uv_set;
+                egui::ComboBox::from_id_salt("wizard_uv_set")
+                    .selected_text(sets.get(before as usize).cloned().unwrap_or_default())
+                    .show_ui(ui, |ui| {
+                        for (i, name) in sets.iter().enumerate() {
+                            ui.selectable_value(&mut wizard.uv_set, i as u32, name);
+                        }
+                    });
+                if wizard.uv_set != before {
+                    wizard.accepted = false;
+                    wizard.reload_maps(ui.ctx());
+                }
+            }
+            if let Some(model) = wizard.model.model() {
+                uv_preview(ui, &model.outline);
+            }
             ui.label(
-                "Desain mengikuti layout UV dari FBX. Ini bukan pola potong dan tidak \
+                "Desain mengikuti layout UV dari model. Ini bukan pola potong dan tidak \
                  menyimpan ukuran produksi atau kampuh.",
             );
             ui.add_space(6.0);

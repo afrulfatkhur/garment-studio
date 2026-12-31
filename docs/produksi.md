@@ -69,3 +69,16 @@ Menahan tombol kanan sambil menyeret tetap menggeser tampilan.
 | Ctrl+E / Ctrl+Shift+E | Ekspor panduan UV (PDF) / ekspor gambar |
 
 Shortcut tidak berjalan saat mengetik di kolom isian.
+
+## Model FBX dan GLB
+
+Admin bisa mengimpor FBX biner atau GLB (glTF 2.0, satu file) untuk template dan pose lengan.
+
+- GLB: jangan aktifkan kompresi Draco atau meshopt; tekstur harus PNG/JPG.
+- Peta normal yang tertanam di GLB dipakai otomatis. Base color, metallic, dan roughness tetap
+  tersimpan di dalam file model, tetapi belum ditampilkan.
+- Bila model punya lebih dari satu set UV, admin memilihnya di langkah "Data pola".
+- Template GLB (atau yang memakai set UV selain yang pertama) tidak bisa dibuka aplikasi versi lama.
+- Bandingkan dua ekspor baju yang sama:
+  `cargo run --release -p garment-mesh --example compare_models -- baju.fbx baju.glb`
+

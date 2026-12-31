@@ -6,7 +6,10 @@ rust-version = "1.89"
 
 [dependencies]
 garment-pattern = { path = "../garment-pattern" }
+gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
 miniz_oxide = "0.8"
+# Hanya untuk memeriksa tekstur tertanam GLB.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

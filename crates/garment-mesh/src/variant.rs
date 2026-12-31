@@ -94,9 +94,11 @@ fn same_corners(a: &Model, b: &Model) -> bool {
 }
 
 /// Sisi badan yang ditunjuk tiap piksel UV: `[kiri/kanan, depan/belakang]`, 0 bila tidak jelas.
-/// `None` bila piksel tidak dipakai.
+/// `None` bila piksel tidak dipakai. Kain tebal memakai UV yang sama di sisi luar dan dalam;
+/// yang dicatat selalu permukaan terjauh dari sumbu badan, apa pun urutan segitiganya.
 fn placement(model: &Model) -> Vec<Option<[i8; 2]>> {
     let mut grid = vec![None; GRID * GRID];
+    let mut reach = vec![f32::MIN; GRID * GRID];
     let (lo, hi) = bounds(model);
     let middle = (lo[0] + hi[0]) * 0.5;
     let margin = HEIGHT_MM * 0.02;
@@ -117,6 +119,13 @@ fn placement(model: &Model) -> Vec<Option<[i8; 2]>> {
             .sum::<f32>()
             / 3.0;
         let value = Some([sign(x - middle, margin), sign(z, 0.3)]);
+        let depth = tri
+            .iter()
+            .map(|&i| model.positions[i as usize][2])
+            .sum::<f32>()
+            / 3.0
+            - (lo[2] + hi[2]) * 0.5;
+        let radius = (x - middle).hypot(depth);
         let [a, b, c] = points;
         let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
         if area.abs() < 1.0e-12 {
@@ -134,7 +143,11 @@ fn placement(model: &Model) -> Vec<Option<[i8; 2]>> {
                     ((v[0] - u[0]) * (p[1] - u[1]) - (v[1] - u[1]) * (p[0] - u[0])) / area
                 };
                 if edge(a, b) >= 0.0 && edge(b, c) >= 0.0 && edge(c, a) >= 0.0 {
-                    grid[py * GRID + px] = value;
+                    let at = py * GRID + px;
+                    if radius > reach[at] {
+                        reach[at] = radius;
+                        grid[at] = value;
+                    }
                 }
             }
         }
@@ -214,6 +227,10 @@ pub fn compare(base: &Model, variant: &Model) -> Compatibility {
         result
             .warnings
             .push("Jumlah material berbeda dengan model bawaan.".into());
+    } else if base.materials != variant.materials {
+        result.warnings.push(
+            "Nama material berbeda; warna dan kain per panel bisa tidak sama di pose ini.".into(),
+        );
     }
     if !result.same_mesh && result.errors.is_empty() {
         result

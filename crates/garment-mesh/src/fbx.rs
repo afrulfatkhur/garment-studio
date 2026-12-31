@@ -4,46 +4,20 @@
 //! Hasilnya dipusatkan, sumbu Y ke atas, diskalakan ke `HEIGHT_MM`; ukuran asli dicatat.
 //! Masukan dianggap tidak tepercaya: setiap panjang dan indeks diperiksa.
 
-use crate::transform::{self, Matrix};
+pub use crate::model::{Model, Part, HEIGHT_MM, NO_MATERIAL};
+use crate::{
+    model::{self, UvSet, MAX_UV_SETS},
+    transform::{self, Matrix},
+};
 use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasherDefault, Hasher},
 };
 
-pub const HEIGHT_MM: f32 = 700.0;
 const MAGIC: &[u8] = b"Kaydara FBX Binary  \x00";
 /// Batas satu larik setelah dibuka, agar file rusak tidak menghabiskan memori.
 const MAX_ARRAY_BYTES: usize = 256 << 20;
 const MAX_DEPTH: usize = 16;
-
-#[derive(Debug, Default)]
-pub struct Model {
-    pub positions: Vec<[f32; 3]>,
-    pub normals: Vec<[f32; 3]>,
-    /// Koordinat tekstur dengan v ke bawah (baris pertama gambar = 0).
-    pub uvs: Vec<[f32; 2]>,
-    pub indices: Vec<u32>,
-    /// Garis tepi pulau UV, untuk panduan desain.
-    pub outline: Vec<[[f32; 2]; 2]>,
-    pub parts: Vec<Part>,
-    /// Nama material yang terpasang pada mesh; nama kembar diberi nomor agar tetap terpisah.
-    pub materials: Vec<String>,
-    /// Indeks `materials` tiap titik, atau `NO_MATERIAL`.
-    pub vertex_material: Vec<u8>,
-    /// Ukuran asli lebar, tinggi, tebal menurut satuan file.
-    pub size_cm: [f32; 3],
-    /// Ada transformasi yang mencerminkan mesh (urutan segitiga sudah dibalik).
-    pub mirrored: bool,
-}
-
-pub const NO_MATERIAL: u8 = u8::MAX;
-
-#[derive(Debug, Clone)]
-pub struct Part {
-    pub name: String,
-    pub vertices: usize,
-    pub triangles: usize,
-}
 
 pub(crate) enum Prop {
     Text(Vec<u8>),
@@ -292,7 +266,14 @@ impl Hasher for IndexHasher {
 type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<IndexHasher>>;
 
 /// `slots` memetakan nomor material lokal mesh ke indeks `Model::materials`.
-fn geometry(node: &Node, matrix: &Matrix, slots: &[u8], model: &mut Model) -> Result<bool, String> {
+fn geometry(
+    node: &Node,
+    matrix: &Matrix,
+    slots: &[u8],
+    set_count: usize,
+    model: &mut Model,
+    extra: &mut [Vec<[f32; 2]>],
+) -> Result<bool, String> {
     let (Some(points), Some(corners)) = (node.floats("Vertices"), node.ints("PolygonVertexIndex"))
     else {
         return Ok(false);
@@ -303,9 +284,12 @@ fn geometry(node: &Node, matrix: &Matrix, slots: &[u8], model: &mut Model) -> Re
         .child("LayerElementNormal")
         .and_then(|n| Layer::of(n, "Normals", "NormalsIndex"))
         .ok_or("Model tidak punya normal yang bisa dibaca")?;
-    let uvs = node
-        .child("LayerElementUV")
-        .and_then(|n| Layer::of(n, "UV", "UVIndex"))
+    let layers: Vec<Layer> = uv_nodes(node)
+        .take(MAX_UV_SETS)
+        .filter_map(|n| Layer::of(n, "UV", "UVIndex"))
+        .collect();
+    let uvs = layers
+        .first()
         .ok_or("Model tidak punya UV; desain tidak bisa ditempel")?;
     let vertex_count = points.len() / 3;
     // Satu nilai per poligon, atau satu nilai untuk seluruh mesh.
@@ -317,11 +301,11 @@ fn geometry(node: &Node, matrix: &Matrix, slots: &[u8], model: &mut Model) -> Re
         slots.get(local).copied().unwrap_or(NO_MATERIAL)
     };
     let mut polygon_index = 0;
-    let mut unique: FastMap<(usize, usize, usize, u8), u32> =
+    let mut unique: FastMap<(usize, usize, usize, u8, [usize; MAX_UV_SETS - 1]), u32> =
         FastMap::with_capacity_and_hasher(vertex_count, Default::default());
     let mut edges: Edges = FastMap::with_capacity_and_hasher(vertex_count * 2, Default::default());
     // Titik yang posisi, normal, dan UV-nya persis sama digabung walau indeks sumbernya beda.
-    let mut welded: FastMap<[u32; 9], u32> =
+    let mut welded: FastMap<[u32; 9 + 2 * (MAX_UV_SETS - 1)], u32> =
         FastMap::with_capacity_and_hasher(vertex_count, Default::default());
     let mut polygon: Vec<(u32, (usize, usize))> = Vec::new();
     for (corner, &raw) in corners.iter().enumerate() {
@@ -331,7 +315,12 @@ fn geometry(node: &Node, matrix: &Matrix, slots: &[u8], model: &mut Model) -> Re
         let n = normals.slot(corner, vertex).ok_or(BROKEN)?;
         let t = uvs.slot(corner, vertex).ok_or(BROKEN)?;
         let material = slot_of(polygon_index);
-        let id = match unique.get(&(vertex, n, t, material)) {
+        // Indeks set UV tambahan; nol bila file hanya punya satu set.
+        let mut others = [0usize; MAX_UV_SETS - 1];
+        for (other, layer) in others.iter_mut().zip(layers.iter().skip(1)) {
+            *other = layer.slot(corner, vertex).ok_or(BROKEN)?;
+        }
+        let id = match unique.get(&(vertex, n, t, material, others)) {
             Some(&id) => id,
             None => {
                 let from = vertex.checked_mul(3).ok_or(BROKEN)?;
@@ -350,7 +339,21 @@ fn geometry(node: &Node, matrix: &Matrix, slots: &[u8], model: &mut Model) -> Re
                 }
                 let next = u32::try_from(model.positions.len()).map_err(|_| BROKEN)?;
                 let uv = [u, 1.0 - v];
-                let key = [
+                // Mesh yang tidak punya set itu memakai set pertama.
+                let mut more = [[0.0f32; 2]; MAX_UV_SETS - 1];
+                for (k, value) in more.iter_mut().enumerate().take(set_count - 1) {
+                    *value = match layers.get(k + 1) {
+                        Some(layer) => {
+                            let [u, v]: [f32; 2] = layer.get(others[k]).ok_or(BROKEN)?;
+                            [u, 1.0 - v]
+                        }
+                        None => uv,
+                    };
+                }
+                if !more.as_flattened().iter().all(|x| x.is_finite()) {
+                    return Err(BROKEN.into());
+                }
+                let base = [
                     position[0],
                     position[1],
                     position[2],
@@ -360,16 +363,22 @@ fn geometry(node: &Node, matrix: &Matrix, slots: &[u8], model: &mut Model) -> Re
                     uv[0],
                     uv[1],
                     f32::from(material),
-                ]
-                .map(f32::to_bits);
+                ];
+                let mut key = [0u32; 9 + 2 * (MAX_UV_SETS - 1)];
+                for (k, v) in key.iter_mut().zip(base.iter().chain(more.as_flattened())) {
+                    *k = v.to_bits();
+                }
                 let id = *welded.entry(key).or_insert(next);
                 if id == next {
                     model.positions.push(position);
                     model.normals.push(normal);
                     model.uvs.push(uv);
                     model.vertex_material.push(material);
+                    for (set, &value) in extra.iter_mut().zip(&more) {
+                        set.push(value);
+                    }
                 }
-                unique.insert((vertex, n, t, material), id);
+                unique.insert((vertex, n, t, material, others), id);
                 id
             }
         };
@@ -403,6 +412,13 @@ fn geometry(node: &Node, matrix: &Matrix, slots: &[u8], model: &mut Model) -> Re
         .extend(open.iter().map(|e| e.map(|i| model.uvs[i as usize])));
     model.mirrored |= mirrored;
     Ok(true)
+}
+
+fn uv_nodes(geometry: &Node) -> impl Iterator<Item = &Node> {
+    geometry
+        .children
+        .iter()
+        .filter(|c| c.name == b"LayerElementUV")
 }
 
 /// `Properties70` sebuah objek: nama → nilai angka.
@@ -578,6 +594,20 @@ fn build(top: &[Node]) -> Result<Model, String> {
         materials: names,
         ..Model::default()
     };
+    let geometries = || objects.children.iter().filter(|c| c.name == b"Geometry");
+    let set_count = geometries()
+        .map(|g| uv_nodes(g).count())
+        .max()
+        .unwrap_or(1)
+        .clamp(1, MAX_UV_SETS);
+    let set_names: Vec<String> = geometries()
+        .max_by_key(|g| uv_nodes(g).count())
+        .into_iter()
+        .flat_map(uv_nodes)
+        .take(set_count)
+        .map(|n| String::from_utf8_lossy(n.text("Name").unwrap_or_default()).into_owned())
+        .collect();
+    let mut extra = vec![Vec::new(); set_count - 1];
     for child in &objects.children {
         if child.name != b"Geometry" {
             continue;
@@ -603,7 +633,7 @@ fn build(top: &[Node]) -> Result<Model, String> {
                     .unwrap_or(NO_MATERIAL)
             })
             .collect();
-        if geometry(child, &matrix, &slots, &mut model)? {
+        if geometry(child, &matrix, &slots, set_count, &mut model, &mut extra)? {
             model.parts.push(Part {
                 name,
                 vertices: model.positions.len() - vertices,
@@ -636,26 +666,21 @@ fn build(top: &[Node]) -> Result<Model, String> {
     if model.indices.is_empty() {
         return Err("Tidak ada mesh di dalam file FBX".into());
     }
-    let mut lo = [f32::MAX; 3];
-    let mut hi = [f32::MIN; 3];
-    for p in &model.positions {
-        for k in 0..3 {
-            lo[k] = lo[k].min(p[k]);
-            hi[k] = hi[k].max(p[k]);
-        }
-    }
-    if hi[1] - lo[1] <= f32::EPSILON {
-        return Err("Ukuran model tidak masuk akal".into());
-    }
-    if !lo.iter().chain(&hi).all(|v| v.is_finite()) {
-        return Err("Ukuran model tidak masuk akal".into());
-    }
-    model.size_cm = std::array::from_fn(|k| (hi[k] - lo[k]) * unit_cm);
-    let scale = HEIGHT_MM / (hi[1] - lo[1]);
-    for p in &mut model.positions {
-        for k in 0..3 {
-            p[k] = (p[k] - (lo[k] + hi[k]) * 0.5) * scale;
-        }
+    model::finish(&mut model, unit_cm)?;
+    if !extra.is_empty() {
+        let first = UvSet {
+            name: set_names.first().cloned().unwrap_or_default(),
+            uvs: model.uvs.clone(),
+            outline: model.outline.clone(),
+        };
+        let others = extra.into_iter().zip(set_names.into_iter().skip(1));
+        model.uv_sets = std::iter::once(first)
+            .chain(others.map(|(uvs, name)| UvSet {
+                name,
+                outline: model::outline_of(&model.indices, &uvs),
+                uvs,
+            }))
+            .collect();
     }
     Ok(model)
 }

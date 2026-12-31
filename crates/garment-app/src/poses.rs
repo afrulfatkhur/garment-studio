@@ -1,4 +1,4 @@
-//! Manajer pose (admin): pilih FBX per preset, periksa UV, pratinjau, lalu terbitkan sebagai
+//! Manajer pose (admin): pilih model per preset, periksa UV, pratinjau, lalu terbitkan sebagai
 //! versi template baru.
 use crate::{
     icons::Icon,
@@ -13,7 +13,7 @@ use garment_core::templates::{
     Asset, GarmentTemplate, PoseInput, PoseModel, PoseSource, Source, TemplateStore, POSE_PRESETS,
 };
 use garment_mesh::{
-    fbx, inspect, rig,
+    fbx, import, inspect,
     variant::{self, Compatibility, Fit},
 };
 use rfd::FileDialog;
@@ -89,13 +89,21 @@ pub struct PoseManager {
 }
 
 /// Baca, bandingkan, dan buat thumbnail; dijalankan di thread latar.
-fn check(base: Base, base_path: PathBuf, path: PathBuf, color: [u8; 3]) -> Result<Checked, String> {
+fn check(
+    base: Base,
+    base_path: PathBuf,
+    path: PathBuf,
+    color: [u8; 3],
+    uv_set: u32,
+) -> Result<Checked, String> {
     let read = |p: &Path| -> Result<fbx::Model, String> {
         let size = std::fs::metadata(p).map_err(|e| e.to_string())?.len();
         if size > crate::model::MAX_FILE_BYTES {
             return Err("File model terlalu besar (maksimum 400 MB)".into());
         }
-        fbx::parse(&std::fs::read(p).map_err(|e| e.to_string())?)
+        let mut model = import::parse(&std::fs::read(p).map_err(|e| e.to_string())?)?;
+        model.use_uv_set(uv_set as usize)?;
+        Ok(model)
     };
     let base = base
         .get_or_init(|| read(&base_path))
@@ -137,7 +145,7 @@ impl PoseManager {
                     return Err("File model terlalu besar".into());
                 }
                 let data = std::fs::read(&path).map_err(|e| e.to_string())?;
-                Ok(rig::read(&data)?.map(|r| r.bones.len()))
+                import::bone_count(&data)
             };
             let _ = result.set(read());
         });
@@ -174,6 +182,7 @@ impl PoseManager {
             material: version.material.clone().unwrap_or_default(),
             maps: Maps {
                 normal: store.asset(id, version.number, Asset::Normal)?,
+                uv_set: version.uv_set,
             },
             base_path,
             base: Arc::default(),
@@ -212,8 +221,9 @@ impl PoseManager {
         let (send, receive) = mpsc::channel();
         let (base, base_path) = (self.base.clone(), self.base_path.clone());
         let (file, color, repaint) = (path.clone(), self.color, ctx.clone());
+        let uv_set = self.maps.uv_set;
         std::thread::spawn(move || {
-            let _ = send.send(check(base, base_path, file, color));
+            let _ = send.send(check(base, base_path, file, color, uv_set));
             repaint.request_repaint();
         });
         self.slots[index].file = Some(File {
@@ -334,7 +344,7 @@ impl PoseManager {
                 widgets::muted(ui, format!("{} · dari versi {}", self.name, self.version));
                 widgets::muted(
                     ui,
-                    "Ekspor tiap pose dari CLO3D sebagai FBX dengan pola dan UV yang sama.",
+                    "Ekspor tiap pose dari CLO3D sebagai FBX atau GLB dengan pola dan UV yang sama.",
                 );
                 ui.separator();
                 egui::ScrollArea::vertical()
@@ -421,8 +431,9 @@ fn slot_ui(
     let mut remove = false;
     widgets::section(ui, slot.label, true, |ui| {
         ui.horizontal(|ui| {
-            if ui.button("Pilih FBX…").clicked() {
-                if let Some(path) = FileDialog::new().add_filter("FBX", &["fbx"]).pick_file() {
+            if ui.button("Pilih model…").clicked() {
+                let dialog = FileDialog::new().add_filter("Model 3D", &import::EXTENSIONS);
+                if let Some(path) = dialog.pick_file() {
                     *pick = Some((index, path));
                 }
             }
@@ -515,10 +526,12 @@ fn slot_ui(
 fn rig_note(ui: &mut egui::Ui, report: Option<&Result<Option<usize>, String>>) {
     let text = match report {
         None => "Rangka: memeriksa…".to_owned(),
-        Some(Ok(None)) => "Rangka: tidak ada. Pose ditambah lewat satu FBX per pose.".to_owned(),
+        Some(Ok(None)) => {
+            "Rangka: tidak ada. Pose ditambah lewat satu file model per pose.".to_owned()
+        }
         Some(Ok(Some(bones))) => format!(
             "Rangka: {bones} tulang terbaca. Menggerakkan tulang belum didukung; tetap pakai satu \
-             FBX per pose."
+             file model per pose."
         ),
         Some(Err(e)) => format!("Rangka tidak terbaca: {e}"),
     };

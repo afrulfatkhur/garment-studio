@@ -186,6 +186,7 @@ pub fn inspect(model: &Model) -> Report {
     if model.mirrored {
         warnings.push("Ada node berskala negatif (mesh tercermin)".into());
     }
+    warnings.extend(model.notes.iter().cloned());
     if model.indices.len() / 3 > 2_000_000 {
         warnings.push("Lebih dari 2 juta segitiga; berat untuk GPU lama".into());
     }
@@ -331,6 +332,28 @@ pub fn checklist(model: &Model, report: &Report, facts: Option<&Facts>) -> Vec<C
             },
         ),
     ];
+    if model.uv_set_count() > 1 {
+        let names: Vec<String> = (0..model.uv_set_count())
+            .map(|i| model.uv_set_name(i))
+            .collect();
+        list.push(check("Set UV", Level::Ok, names.join(", ")));
+    }
+    if !model.textures.is_empty() {
+        let unread = model.textures.iter().filter(|t| t.size == [0, 0]).count();
+        let detail: Vec<String> = model
+            .textures
+            .iter()
+            .map(|t| match t.size {
+                [0, 0] => format!("{} (gagal dibaca)", t.name),
+                [w, h] => format!("{} {w}×{h}", t.name),
+            })
+            .collect();
+        list.push(check(
+            "Tekstur tertanam",
+            warn_if(unread > 0),
+            detail.join(", "),
+        ));
+    }
     match facts {
         Some(facts) => {
             list.push(check(
@@ -342,19 +365,22 @@ pub fn checklist(model: &Model, report: &Report, facts: Option<&Facts>) -> Vec<C
                     "Tidak ada di file; dihitung saat render".into()
                 },
             ));
-            list.push(if facts.textures.is_empty() {
-                check("Referensi tekstur", Level::Ok, "Tidak ada di file".into())
-            } else {
-                // Hanya nama yang tercatat di FBX; file gambarnya tidak dibuka.
-                check(
-                    "Referensi tekstur",
-                    Level::Unverified,
-                    format!(
-                        "{} — hanya referensi; file teksturnya tidak dibaca",
-                        facts.textures.join(", ")
-                    ),
-                )
-            });
+            // Tekstur tertanam sudah punya barisnya sendiri.
+            if model.textures.is_empty() {
+                list.push(if facts.textures.is_empty() {
+                    check("Referensi tekstur", Level::Ok, "Tidak ada di file".into())
+                } else {
+                    // Hanya nama yang tercatat di FBX; file gambarnya tidak dibuka.
+                    check(
+                        "Referensi tekstur",
+                        Level::Unverified,
+                        format!(
+                            "{} — hanya referensi; file teksturnya tidak dibaca",
+                            facts.textures.join(", ")
+                        ),
+                    )
+                });
+            }
         }
         None => {
             for label in ["Tangen", "Referensi tekstur"] {
