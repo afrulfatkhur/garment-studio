@@ -62,5 +62,10 @@ Menahan tombol kanan sambil menyeret tetap menggeser tampilan.
 | Ctrl+C / Ctrl+V / Ctrl+D | Salin / tempel / duplikat stiker (tampilan 2D) |
 | Delete / Esc | Hapus stiker / batal pilih |
 | F4 | Tampilkan atau sembunyikan panel properti |
+| F / R | Paskan ke layar / atur ulang kamera |
+| 1 – 4 | Depan, belakang, samping kiri, samping kanan |
+| 5 – 9 | 3/4 depan kiri, depan kanan, belakang kiri, belakang kanan, atas |
+| Ctrl+I / Ctrl+Shift+I | Impor atau ganti desain / lepas desain |
+| Ctrl+E / Ctrl+Shift+E | Ekspor panduan UV (PDF) / ekspor gambar |
 
 Shortcut tidak berjalan saat mengetik di kolom isian.

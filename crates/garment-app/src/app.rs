@@ -124,6 +124,8 @@ fn canvas_menu(
     for (response, flat) in [(areas.flat, true), (areas.model, false)] {
         let Some(response) = response else { continue };
         response.context_menu(|ui| {
+            // Cukup lebar agar label terpanjang dan shortcutnya tetap satu baris.
+            ui.set_min_width(290.0);
             let mut entry = |ui: &mut egui::Ui, on, label: &str, keys: &str, chosen: Action| {
                 if widgets::menu_item(ui, on, label, keys) {
                     action = Some(chosen);
@@ -133,27 +135,27 @@ fn canvas_menu(
             entry(ui, redo, "Ulangi", "Ctrl+Y", Action::Undo(false));
             ui.separator();
             if flat {
-                if widgets::menu_item(ui, true, "Paskan ke layar", "") {
+                if widgets::menu_item(ui, true, "Paskan ke layar", "F") {
                     studio.fit_flat();
                 }
                 studio.sticker_menu(ui, data);
             } else {
-                if widgets::menu_item(ui, true, "Paskan model ke layar", "") {
+                if widgets::menu_item(ui, true, "Paskan model ke layar", "F") {
                     studio.fit_model();
                 }
-                if widgets::menu_item(ui, true, "Atur ulang kamera", "") {
+                if widgets::menu_item(ui, true, "Atur ulang kamera", "R") {
                     studio.reset_camera();
                 }
                 ui.separator();
                 let (main, more) = crate::studio::LOOKS.split_at(4);
-                for &(view, label) in main {
-                    if widgets::menu_item(ui, true, label, "") {
+                for (&(view, label), key) in main.iter().zip(1..) {
+                    if widgets::menu_item(ui, true, label, &key.to_string()) {
                         studio.look(Go::Studio, view);
                     }
                 }
                 ui.menu_button("Sudut 3/4 dan atas", |ui| {
-                    for &(view, label) in more {
-                        if widgets::menu_item(ui, true, label, "") {
+                    for (&(view, label), key) in more.iter().zip(main.len() + 1..) {
+                        if widgets::menu_item(ui, true, label, &key.to_string()) {
                             studio.look(Go::Studio, view);
                         }
                     }
@@ -165,22 +167,24 @@ fn canvas_menu(
             } else {
                 "Impor desain…"
             };
-            entry(ui, loaded, design, "", Action::ImportDesign);
-            if data.artwork.is_some() && widgets::menu_item(ui, true, "Lepas desain", "") {
+            entry(ui, loaded, design, "Ctrl+I", Action::ImportDesign);
+            if data.artwork.is_some()
+                && widgets::menu_item(ui, true, "Lepas desain", "Ctrl+Shift+I")
+            {
                 data.artwork = None;
             }
             entry(
                 ui,
                 loaded,
                 "Ekspor panduan UV (PDF)…",
-                "",
+                "Ctrl+E",
                 Action::ExportGuide(true),
             );
             entry(
                 ui,
                 true,
                 "Ekspor gambar (JPEG/PNG)…",
-                "",
+                "Ctrl+Shift+E",
                 Action::Switch(Next::Export),
             );
             ui.separator();
@@ -909,6 +913,67 @@ impl App {
         self.studio.sticker_keys(ctx, data);
     }
 
+    /// Shortcut butir menu klik kanan di Studio 3D.
+    fn studio_shortcuts(&mut self, ctx: &egui::Context) -> Result<()> {
+        use egui::{Key, Modifiers};
+        let blocked = self.screen != Screen::Studio
+            || !self.studio_open()
+            || self.ask.is_some()
+            || self.gate.is_some()
+            || self.settings_open
+            || self.new_project_open
+            || ctx.wants_keyboard_input();
+        if blocked {
+            return Ok(());
+        }
+        let key = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
+        let command = Modifiers::COMMAND;
+        let shift = command | Modifiers::SHIFT;
+        let loaded = self.studio.can_fill(Go::Studio);
+        // Shift diperiksa dulu karena `consume_key` mengabaikan shift tambahan.
+        if key(shift, Key::E) {
+            return self.act(ctx, Action::Switch(Next::Export));
+        }
+        if key(command, Key::E) && loaded {
+            return self.act(ctx, Action::ExportGuide(true));
+        }
+        if key(shift, Key::I) {
+            let data = self
+                .session
+                .as_mut()
+                .and_then(|s| s.project_mut().studio.as_mut());
+            if let Some(data) = data {
+                data.artwork = None;
+            }
+        } else if key(command, Key::I) && loaded {
+            return self.act(ctx, Action::ImportDesign);
+        }
+        if key(Modifiers::NONE, Key::F) {
+            self.studio.fit_model();
+            self.studio.fit_flat();
+        }
+        if key(Modifiers::NONE, Key::R) {
+            self.studio.reset_camera();
+        }
+        let numbers = [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+            Key::Num7,
+            Key::Num8,
+            Key::Num9,
+        ];
+        for (number, (view, _)) in numbers.into_iter().zip(crate::studio::LOOKS) {
+            if key(Modifiers::NONE, number) {
+                self.studio.look(Go::Studio, view);
+            }
+        }
+        Ok(())
+    }
+
     fn save_state(&self, ui: &mut egui::Ui) {
         let Some(session) = &self.session else { return };
         let p = theme::palette(ui);
@@ -1117,6 +1182,9 @@ impl App {
                             }
                             Action::Undo(true) => "Ctrl+Z",
                             Action::Undo(false) => "Ctrl+Y",
+                            Action::ImportDesign => "Ctrl+I",
+                            Action::ExportGuide(true) => "Ctrl+E",
+                            Action::Switch(Next::Export) => "Ctrl+Shift+E",
                             _ => "",
                         };
                         if widgets::menu_item(ui, on, label, keys) {
@@ -2174,6 +2242,8 @@ impl eframe::App for App {
         let r = self.close_queued(ctx);
         self.report(r);
         self.sticker_shortcuts(ctx);
+        let r = self.studio_shortcuts(ctx);
+        self.report(r);
         self.record_history(ctx);
         let r = self.modal(ctx);
         self.report(r);

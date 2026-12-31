@@ -13,6 +13,8 @@ use std::{
 };
 
 const INDEX: &str = "library.json";
+/// Di folder kain bawaan: sidik gambar yang terakhir dipasang aplikasi.
+const STAMP: &str = "bawaan.txt";
 const MAX_IMAGE_BYTES: u64 = 100 << 20;
 const MAX_NAME: usize = 80;
 
@@ -39,6 +41,14 @@ pub const BUILTIN: [(&str, &[u8]); 10] = [
     builtin!("Benzema"),
     builtin!("Cotton"),
 ];
+
+/// FNV-1a: cukup untuk mengenali file yang sudah diganti, dan sama di semua build.
+fn fingerprint(bytes: &[u8]) -> String {
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
 
 fn builtin_id(file: &str) -> String {
     format!("bawaan-{}", file.trim_end_matches('-').to_lowercase())
@@ -134,8 +144,9 @@ impl Fabrics {
         fs::rename(&partial, self.root.join(INDEX)).context("Daftar kain tidak bisa disimpan")
     }
 
-    /// Pasang kain bawaan ke library. Gambarnya selalu disamakan dengan yang ada di aplikasi;
-    /// nama, pengaturan, dan status arsip yang sudah diubah admin dibiarkan.
+    /// Pasang kain bawaan ke library. Gambar yang sudah diganti di folder data dibiarkan, begitu
+    /// juga nama, pengaturan, dan status arsip yang diubah admin. Gambar yang belum disentuh
+    /// ikut diperbarui bersama aplikasi; hapus filenya untuk kembali ke bawaan.
     /// Bagian dari aplikasi, jadi tidak memerlukan peran admin.
     pub fn install_builtin(&self) -> Result<()> {
         let mut index = self.index()?;
@@ -144,10 +155,21 @@ impl Fabrics {
             let id = builtin_id(file);
             let folder = self.root.join(&id);
             let target = folder.join("normal.jpeg");
-            if fs::read(&target).ok().as_deref() != Some(bytes) {
-                fs::create_dir_all(&folder)?;
-                fs::write(&target, bytes)
-                    .with_context(|| format!("Kain bawaan {file} tidak bisa disalin"))?;
+            let stamp = folder.join(STAMP);
+            let current = fs::read(&target).ok();
+            let installed = fs::read_to_string(&stamp).ok();
+            let untouched = current
+                .as_deref()
+                .is_none_or(|c| c == bytes || installed == Some(fingerprint(c)));
+            if untouched {
+                let failed = || format!("Kain bawaan {file} tidak bisa disalin");
+                if current.as_deref() != Some(bytes) {
+                    fs::create_dir_all(&folder)?;
+                    fs::write(&target, bytes).with_context(failed)?;
+                }
+                if installed != Some(fingerprint(bytes)) {
+                    fs::write(&stamp, fingerprint(bytes)).with_context(failed)?;
+                }
             }
             if !index.fabrics.iter().any(|f| f.id == id) {
                 index.fabrics.push(Fabric {

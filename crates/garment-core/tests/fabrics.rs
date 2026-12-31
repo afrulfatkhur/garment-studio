@@ -97,5 +97,30 @@ fn builtin_fabrics_are_installed_once_and_keep_admin_changes() {
     assert_eq!(again.len(), BUILTIN.len());
     assert_eq!(again[0].name, "Rabbit 160 gsm");
     assert!(again[1].archived);
-    assert_eq!(std::fs::read(image).unwrap(), BUILTIN[0].1);
+    // Gambar yang diganti pengguna tidak ditimpa.
+    assert_eq!(std::fs::read(&image).unwrap(), b"lama");
+
+    // Dihapus: kembali ke bawaan.
+    std::fs::remove_file(&image).unwrap();
+    user.install_builtin().unwrap();
+    assert_eq!(std::fs::read(&image).unwrap(), BUILTIN[0].1);
+}
+
+#[test]
+fn untouched_builtin_images_follow_the_application() {
+    let folder = tempfile::tempdir().unwrap();
+    let user = Fabrics::new(folder.path(), Role::User);
+    user.install_builtin().unwrap();
+    let first = &user.all().unwrap()[0];
+    let image = user.files(first).0.unwrap();
+    // Tiru pemasangan versi aplikasi lama: gambar dan sidiknya cocok satu sama lain.
+    std::fs::write(&image, b"versi lama").unwrap();
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in b"versi lama" {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    std::fs::write(image.with_file_name("bawaan.txt"), format!("{hash:016x}")).unwrap();
+
+    user.install_builtin().unwrap();
+    assert_eq!(std::fs::read(&image).unwrap(), BUILTIN[0].1);
 }
