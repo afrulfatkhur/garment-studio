@@ -49,5 +49,18 @@ Lihat `windows.md`. **Belum pernah diuji di Windows** dari sesi pengembangan ini
 
 ## Klik kanan di kanvas
 
-Tampilan 2D dan 3D punya menu klik kanan: urungkan/ulangi, paskan ke layar, sudut kamera (3D), balik/pindah sisi/hapus stiker (2D, klik kanan pada stikernya), impor desain, ekspor, dan simpan.
+Tampilan 2D dan 3D punya menu klik kanan: urungkan/ulangi, paskan ke layar, sudut kamera (3D), salin/tempel/duplikat/balik/pindah sisi/hapus stiker (2D, klik kanan pada stikernya), ganti atau lepas desain, ekspor, dan simpan. Tab project, kartu template di Library, dan kartu kain di Library Kain juga punya menu klik kanan.
 Menahan tombol kanan sambil menyeret tetap menggeser tampilan.
+
+## Shortcut
+
+| Tombol | Aksi |
+|---|---|
+| Ctrl+N / Ctrl+O | Project 3D baru / buka project |
+| Ctrl+S / Ctrl+Shift+S | Simpan / simpan sebagai |
+| Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z | Urungkan / ulangi |
+| Ctrl+C / Ctrl+V / Ctrl+D | Salin / tempel / duplikat stiker (tampilan 2D) |
+| Delete / Esc | Hapus stiker / batal pilih |
+| F4 | Tampilkan atau sembunyikan panel properti |
+
+Shortcut tidak berjalan saat mengetik di kolom isian.

@@ -20,7 +20,7 @@ impl Size {
     pub const fn metrics(self) -> (f32, f32) {
         match self {
             Size::Tool => (32.0, 20.0),
-            Size::Bar => (26.0, 17.0),
+            Size::Bar => (30.0, 18.0),
             Size::Small => (22.0, 14.0),
         }
     }
@@ -208,6 +208,16 @@ pub fn badge(ui: &mut egui::Ui, icon: Icon, text: &str, color: Color32) -> egui:
         }
     })
     .response
+}
+
+/// Butir menu teks dengan shortcut di kanan; menutup menu bila diklik.
+pub fn menu_item(ui: &mut egui::Ui, enabled: bool, label: &str, shortcut: &str) -> bool {
+    let button = egui::Button::new(label).shortcut_text(shortcut);
+    let clicked = ui.add_enabled(enabled, button).clicked();
+    if clicked {
+        ui.close_menu();
+    }
+    clicked
 }
 
 /// Bagian dok yang bisa dilipat.

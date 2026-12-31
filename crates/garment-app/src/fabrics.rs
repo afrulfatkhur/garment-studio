@@ -240,61 +240,106 @@ impl FabricScreen {
             let texture = preview.and_then(|p| self.thumbnail(ui.ctx(), p));
             let is_default = default.as_deref() == Some(fabric.id.as_str()) && !fabric.archived;
             let mut change = None;
-            widgets::card(ui, |ui| {
-                ui.set_width(ui.available_width().min(620.0));
-                ui.horizontal(|ui| {
-                    let size = egui::vec2(72.0, 72.0);
-                    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 2, Color32::from_gray(128));
-                    if let Some(texture) = &texture {
-                        let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
-                        ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&fabric.name).family(theme::semibold()));
-                        let mut facts = vec![format!("motif {:.0}%", fabric.scale * 100.0)];
-                        if roughness.is_some() {
-                            facts.push("ada peta roughness".into());
+            let mut duplicate = false;
+            let mut edit = false;
+            let builder = egui::UiBuilder::new()
+                .id_salt(&fabric.id)
+                .sense(egui::Sense::click());
+            let card = ui.scope_builder(builder, |ui| {
+                widgets::card(ui, |ui| {
+                    ui.set_width(ui.available_width().min(620.0));
+                    ui.horizontal(|ui| {
+                        let size = egui::vec2(72.0, 72.0);
+                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 2, Color32::from_gray(128));
+                        if let Some(texture) = &texture {
+                            let uv =
+                                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+                            ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
                         }
-                        if is_default {
-                            facts.push("bawaan project baru".into());
-                        }
-                        if fabric.archived {
-                            facts.push("diarsipkan".into());
-                        }
-                        widgets::muted(ui, facts.join(" · "));
-                        ui.horizontal(|ui| {
-                            if ui.button("Ubah").clicked() {
-                                self.editing = Some(fabric.clone());
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&fabric.name).family(theme::semibold()));
+                            let mut facts = vec![format!("motif {:.0}%", fabric.scale * 100.0)];
+                            if roughness.is_some() {
+                                facts.push("ada peta roughness".into());
                             }
-                            if !fabric.archived {
-                                let label = if is_default {
-                                    "Lepas dari bawaan"
-                                } else {
-                                    "Jadikan bawaan"
-                                };
-                                if ui.button(label).clicked() {
-                                    let id = (!is_default).then_some(fabric.id.as_str());
-                                    change = Some(studio.fabrics().set_default(id));
+                            if is_default {
+                                facts.push("bawaan project baru".into());
+                            }
+                            if fabric.archived {
+                                facts.push("diarsipkan".into());
+                            }
+                            widgets::muted(ui, facts.join(" · "));
+                            ui.horizontal(|ui| {
+                                if ui.button("Ubah").clicked() {
+                                    self.editing = Some(fabric.clone());
                                 }
-                            }
-                            let label = if fabric.archived {
-                                "Aktifkan lagi"
-                            } else {
-                                "Arsipkan"
-                            };
-                            if ui
-                                .button(label)
-                                .on_hover_text("Project yang sudah memakainya tetap terbuka")
-                                .clicked()
-                            {
-                                let archive = !fabric.archived;
-                                change = Some(studio.fabrics().set_archived(&fabric.id, archive));
-                            }
+                                if !fabric.archived {
+                                    let label = if is_default {
+                                        "Lepas dari bawaan"
+                                    } else {
+                                        "Jadikan bawaan"
+                                    };
+                                    if ui.button(label).clicked() {
+                                        let id = (!is_default).then_some(fabric.id.as_str());
+                                        change = Some(studio.fabrics().set_default(id));
+                                    }
+                                }
+                                let label = if fabric.archived {
+                                    "Aktifkan lagi"
+                                } else {
+                                    "Arsipkan"
+                                };
+                                if ui
+                                    .button(label)
+                                    .on_hover_text("Project yang sudah memakainya tetap terbuka")
+                                    .clicked()
+                                {
+                                    let archive = !fabric.archived;
+                                    change =
+                                        Some(studio.fabrics().set_archived(&fabric.id, archive));
+                                }
+                            });
                         });
                     });
-                });
+                })
             });
+            card.response.context_menu(|ui| {
+                edit = widgets::menu_item(ui, true, "Ubah…", "");
+                duplicate = widgets::menu_item(ui, true, "Duplikat", "");
+                let label = if is_default {
+                    "Lepas dari bawaan"
+                } else {
+                    "Jadikan bawaan"
+                };
+                if widgets::menu_item(ui, !fabric.archived, label, "") {
+                    let id = (!is_default).then_some(fabric.id.as_str());
+                    change = Some(studio.fabrics().set_default(id));
+                }
+                let label = if fabric.archived {
+                    "Aktifkan lagi"
+                } else {
+                    "Arsipkan"
+                };
+                if widgets::menu_item(ui, true, label, "") {
+                    change = Some(studio.fabrics().set_archived(&fabric.id, !fabric.archived));
+                }
+            });
+            if edit {
+                self.editing = Some(fabric.clone());
+            }
+            if duplicate {
+                let (normal, roughness) = studio.fabrics().files(&fabric);
+                let copy = NewFabric {
+                    name: format!("{} (salinan)", fabric.name),
+                    normal,
+                    roughness,
+                    scale: fabric.scale,
+                    strength: fabric.strength,
+                    gloss: fabric.gloss,
+                };
+                change = Some(studio.fabrics().add(copy).map(|_| ()));
+            }
             match change {
                 Some(Ok(())) => studio.reload_fabrics(),
                 Some(Err(e)) => self.message = Some(Err(format!("{e:#}"))),

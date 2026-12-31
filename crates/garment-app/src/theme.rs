@@ -40,50 +40,52 @@ const fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
+/// Terang: netral dingin dengan aksen oranye benang.
 pub const LIGHT: Palette = Palette {
-    bg: rgb(0xE9EAEC),
-    toolbar: rgb(0xF4F4F4),
-    surface: rgb(0xFAFAFA),
-    canvas: rgb(0xD4D4D4),
+    bg: rgb(0xECEDEF),
+    toolbar: rgb(0xF6F6F7),
+    surface: rgb(0xFFFFFF),
+    canvas: rgb(0xD6D8DB),
     piece: rgb(0xFFFFFF),
-    text: rgb(0x242424),
-    muted: rgb(0x5E5E5E),
-    border: rgb(0xC8C8C8),
-    accent: rgb(0x3B82F6),
-    primary: rgb(0x2563EB),
+    text: rgb(0x1F2226),
+    muted: rgb(0x555A62),
+    border: rgb(0xD3D5D9),
+    accent: rgb(0xB85209),
+    primary: rgb(0xA84704),
     on_primary: rgb(0xFFFFFF),
-    selected: rgb(0xDCEBFA),
-    on_selected: rgb(0x174EA6),
-    hover: rgb(0xE6E7E9),
-    pressed: rgb(0xD4D6DA),
+    selected: rgb(0xFBE5D3),
+    on_selected: rgb(0x7F3503),
+    hover: rgb(0xE8E9EC),
+    pressed: rgb(0xDADCE0),
     success: rgb(0x15803D),
-    warning: rgb(0xB45309),
-    error: rgb(0xC81E1E),
+    warning: rgb(0x9A4A07),
+    error: rgb(0xB91C1C),
     grid: rgb(0xCBCFD5),
-    faint: rgb(0x6B7280),
+    faint: rgb(0x6B7079),
 };
 
+/// Gelap (utama): arang bertingkat, garis tipis, satu aksen.
 pub const DARK: Palette = Palette {
-    bg: rgb(0x252525),
-    toolbar: rgb(0x303030),
-    surface: rgb(0x2B2B2B),
-    canvas: rgb(0x1E1E1E),
-    piece: rgb(0x2B2B2B),
-    text: rgb(0xEAEAEA),
-    muted: rgb(0xA8A8A8),
-    border: rgb(0x454545),
-    accent: rgb(0x60A5FA),
-    primary: rgb(0x60A5FA),
-    on_primary: rgb(0x10151C),
-    selected: rgb(0x3B4655),
-    on_selected: rgb(0xBFDBFE),
-    hover: rgb(0x3A3A3A),
-    pressed: rgb(0x474747),
+    bg: rgb(0x1B1C1F),
+    toolbar: rgb(0x222327),
+    surface: rgb(0x26282C),
+    canvas: rgb(0x141517),
+    piece: rgb(0x2D2F34),
+    text: rgb(0xE8E9EB),
+    muted: rgb(0xA4A9B1),
+    border: rgb(0x383B41),
+    accent: rgb(0xF28C45),
+    primary: rgb(0xF28C45),
+    on_primary: rgb(0x1C1108),
+    selected: rgb(0x40301F),
+    on_selected: rgb(0xFFD2AA),
+    hover: rgb(0x33363C),
+    pressed: rgb(0x41454C),
     success: rgb(0x4ADE80),
     warning: rgb(0xFBBF24),
-    error: rgb(0xF88B8B),
-    grid: rgb(0x2C2C2C),
-    faint: rgb(0x8A8A8A),
+    error: rgb(0xF79090),
+    grid: rgb(0x2A2C30),
+    faint: rgb(0x8B9098),
 };
 
 pub fn of(dark: bool) -> &'static Palette {
@@ -138,14 +140,14 @@ fn visuals(p: &Palette, dark: bool) -> egui::Visuals {
     }
     v.faint_bg_color = p.hover;
     v.window_stroke = egui::Stroke::new(1.0_f32, p.border);
-    v.window_corner_radius = egui::CornerRadius::same(4);
-    v.menu_corner_radius = egui::CornerRadius::same(3);
+    v.window_corner_radius = egui::CornerRadius::same(6);
+    v.menu_corner_radius = egui::CornerRadius::same(5);
     v.selection.bg_fill = p.selected;
     v.selection.stroke = egui::Stroke::new(1.0_f32, p.on_selected);
     v.hyperlink_color = p.accent;
     v.warn_fg_color = p.warning;
     v.error_fg_color = p.error;
-    let radius = egui::CornerRadius::same(2);
+    let radius = egui::CornerRadius::same(4);
     let w = &mut v.widgets;
     for (state, fill, weak, border) in [
         (&mut w.noninteractive, p.surface, p.surface, p.border),
@@ -171,12 +173,13 @@ pub fn install(ctx: &egui::Context) {
         ctx.style_mut_of(theme, |s| {
             s.visuals = visuals(of(dark), dark);
             s.spacing.item_spacing = egui::vec2(6.0, 4.0);
-            s.spacing.button_padding = egui::vec2(8.0, 3.0);
-            s.spacing.interact_size = egui::vec2(32.0, 24.0);
+            s.spacing.button_padding = egui::vec2(9.0, 4.0);
+            s.spacing.interact_size = egui::vec2(32.0, 26.0);
             s.spacing.indent = 12.0;
             s.spacing.icon_width = 14.0;
             s.spacing.window_margin = egui::Margin::same(14);
-            s.spacing.menu_margin = egui::Margin::same(4);
+            s.spacing.menu_margin = egui::Margin::same(6);
+            s.spacing.menu_width = 250.0;
             s.text_styles = [
                 (TextStyle::Heading, FontId::new(17.0, semibold())),
                 (TextStyle::Body, FontId::proportional(13.0)),

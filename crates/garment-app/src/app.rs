@@ -6,7 +6,7 @@ use crate::{
     gate::{Gate, Outcome},
     icons::Icon,
     projects,
-    shell::{self, Command},
+    shell::{self, Command, TabCommand},
     status_bar,
     studio::{Canvases, Go, Studio},
     templates, theme,
@@ -61,6 +61,8 @@ enum Ask {
     Delete,
     Discard(Box<Pending>),
     LeaveDesigner(Next),
+    /// Ganti nama project pada tab aktif.
+    RenameTab(String),
     Rename(PathBuf, String),
     DeleteFile(PathBuf),
     Backup(PathBuf, String),
@@ -90,6 +92,24 @@ enum Action {
     ImportDesign,
     ExportGuide(bool),
     Undo(bool),
+    TabMenu(u64, shell::TabCommand),
+}
+
+/// Buka folder yang memuat file project.
+fn reveal(path: &Path) -> Result<()> {
+    let mut command = if cfg!(windows) {
+        let mut argument = std::ffi::OsString::from("/select,");
+        argument.push(path);
+        let mut c = std::process::Command::new("explorer");
+        c.arg(argument);
+        c
+    } else {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(path.parent().unwrap_or(path));
+        c
+    };
+    command.spawn().context("Folder tidak bisa dibuka")?;
+    Ok(())
 }
 
 /// Menu klik kanan pada tampilan 2D dan 3D. Menyeret dengan tombol kanan tetap menggeser.
@@ -104,51 +124,67 @@ fn canvas_menu(
     for (response, flat) in [(areas.flat, true), (areas.model, false)] {
         let Some(response) = response else { continue };
         response.context_menu(|ui| {
-            let mut entry = |ui: &mut egui::Ui, enabled: bool, label: &str, chosen: Action| {
-                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            let mut entry = |ui: &mut egui::Ui, on, label: &str, keys: &str, chosen: Action| {
+                if widgets::menu_item(ui, on, label, keys) {
                     action = Some(chosen);
-                    ui.close_menu();
                 }
             };
-            entry(ui, undo, "Urungkan (Ctrl+Z)", Action::Undo(true));
-            entry(ui, redo, "Ulangi (Ctrl+Y)", Action::Undo(false));
+            entry(ui, undo, "Urungkan", "Ctrl+Z", Action::Undo(true));
+            entry(ui, redo, "Ulangi", "Ctrl+Y", Action::Undo(false));
             ui.separator();
             if flat {
-                if ui.button("Paskan ke layar").clicked() {
+                if widgets::menu_item(ui, true, "Paskan ke layar", "") {
                     studio.fit_flat();
-                    ui.close_menu();
                 }
                 studio.sticker_menu(ui, data);
             } else {
-                ui.menu_button("Sudut kamera", |ui| {
-                    for &(view, label) in crate::studio::LOOKS.iter() {
-                        if ui.button(label).clicked() {
+                if widgets::menu_item(ui, true, "Paskan model ke layar", "") {
+                    studio.fit_model();
+                }
+                if widgets::menu_item(ui, true, "Atur ulang kamera", "") {
+                    studio.reset_camera();
+                }
+                ui.separator();
+                let (main, more) = crate::studio::LOOKS.split_at(4);
+                for &(view, label) in main {
+                    if widgets::menu_item(ui, true, label, "") {
+                        studio.look(Go::Studio, view);
+                    }
+                }
+                ui.menu_button("Sudut 3/4 dan atas", |ui| {
+                    for &(view, label) in more {
+                        if widgets::menu_item(ui, true, label, "") {
                             studio.look(Go::Studio, view);
-                            ui.close_menu();
                         }
                     }
                 });
-                if ui.button("Paskan ke layar").clicked() {
-                    studio.fit_model();
-                    ui.close_menu();
-                }
             }
             ui.separator();
-            entry(ui, loaded, "Impor desain…", Action::ImportDesign);
+            let design = if data.artwork.is_some() {
+                "Ganti desain…"
+            } else {
+                "Impor desain…"
+            };
+            entry(ui, loaded, design, "", Action::ImportDesign);
+            if data.artwork.is_some() && widgets::menu_item(ui, true, "Lepas desain", "") {
+                data.artwork = None;
+            }
             entry(
                 ui,
                 loaded,
                 "Ekspor panduan UV (PDF)…",
+                "",
                 Action::ExportGuide(true),
             );
             entry(
                 ui,
                 true,
                 "Ekspor gambar (JPEG/PNG)…",
+                "",
                 Action::Switch(Next::Export),
             );
             ui.separator();
-            entry(ui, true, "Simpan (Ctrl+S)", Action::Save);
+            entry(ui, true, "Simpan", "Ctrl+S", Action::Save);
         });
     }
     action
@@ -206,6 +242,9 @@ pub struct App {
     save_failed: bool,
     theme_file: PathBuf,
     settings_open: bool,
+    panel_open: bool,
+    /// Tab yang masih antre ditutup ("Tutup semua" / "Tutup yang lain").
+    closing: Vec<u64>,
     templates: templates::Filter,
     recent_query: String,
     recent_by_name: bool,
@@ -253,6 +292,8 @@ impl App {
             last_error: None,
             save_failed: false,
             settings_open: false,
+            panel_open: true,
+            closing: Vec::new(),
             templates: templates::Filter::default(),
             recent_query: String::new(),
             recent_by_name: false,
@@ -696,6 +737,7 @@ impl App {
                     self.act(ctx, Action::Switch(Next::Close))?;
                 }
             }
+            Action::TabMenu(key, command) => self.tab_command(ctx, key, command)?,
             Action::ImportPdf => {
                 if self.session.is_none() && self.screen == Screen::Designer {
                     if let Some(admin) = &mut self.admin {
@@ -800,6 +842,71 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    fn tab_command(&mut self, ctx: &egui::Context, key: u64, command: TabCommand) -> Result<()> {
+        match command {
+            TabCommand::Close => return self.act(ctx, Action::CloseTab(key)),
+            // Ditutup satu per satu agar tiap project yang berubah tetap ditanyakan.
+            TabCommand::CloseOthers => {
+                self.closing = self.order.iter().copied().filter(|&k| k != key).collect();
+                return Ok(());
+            }
+            TabCommand::CloseAll => {
+                self.closing = self.order.clone();
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.act(ctx, Action::Tab(key))?;
+        if self.ask.is_some() {
+            return Ok(());
+        }
+        match command {
+            TabCommand::Save => self.act(ctx, Action::Save)?,
+            TabCommand::SaveAs => self.act(ctx, Action::SaveAs)?,
+            TabCommand::Duplicate => self.act(ctx, Action::Duplicate)?,
+            TabCommand::Rename => {
+                if let Some(s) = &self.session {
+                    self.ask = Some(Ask::RenameTab(s.project().name.clone()));
+                }
+            }
+            TabCommand::Reveal => {
+                if let Some(path) = self.session.as_ref().and_then(Session::path) {
+                    reveal(path)?;
+                }
+            }
+            TabCommand::Close | TabCommand::CloseOthers | TabCommand::CloseAll => {}
+        }
+        Ok(())
+    }
+
+    fn close_queued(&mut self, ctx: &egui::Context) -> Result<()> {
+        if self.ask.is_some() {
+            return Ok(());
+        }
+        match self.closing.pop() {
+            Some(key) if self.order.contains(&key) => {
+                ctx.request_repaint();
+                self.act(ctx, Action::CloseTab(key))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Shortcut stiker pada tampilan 2D: salin, tempel, duplikat, hapus, batal pilih.
+    fn sticker_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.screen != Screen::Studio || self.ask.is_some() || ctx.wants_keyboard_input() {
+            return;
+        }
+        let Some(data) = self
+            .session
+            .as_mut()
+            .and_then(|s| s.project_mut().studio.as_mut())
+        else {
+            return;
+        };
+        self.studio.sticker_keys(ctx, data);
     }
 
     fn save_state(&self, ui: &mut egui::Ui) {
@@ -985,6 +1092,7 @@ impl App {
 
     fn menu(&mut self, ctx: &egui::Context) -> Option<Action> {
         let mut action = None;
+        let (screens, documents) = self.tab_list();
         let open = self.session.is_some();
         let admin = self.admin.is_some();
         let studio = self.three_d() == Some(Go::Studio) && self.studio.can_fill(Go::Studio);
@@ -997,10 +1105,31 @@ impl App {
             .frame(toolbar::frame(ctx))
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
+                    ui.set_min_height(30.0);
+                    let p = theme::palette(ui);
+                    let (mark, _) =
+                        ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                    ui.painter().rect_filled(mark, 4, p.primary);
+                    crate::icons::paint(
+                        ui.painter(),
+                        mark.shrink(3.0),
+                        Icon::ViewFront,
+                        p.on_primary,
+                    );
                     let mut entry = |ui: &mut egui::Ui, on: bool, label: &str, a: Action| {
-                        if ui.add_enabled(on, egui::Button::new(label)).clicked() {
+                        let keys = match &a {
+                            Action::Save => "Ctrl+S",
+                            Action::SaveAs => "Ctrl+Shift+S",
+                            Action::Browse => "Ctrl+O",
+                            Action::Switch(Next::Library) if label.starts_with("Project") => {
+                                "Ctrl+N"
+                            }
+                            Action::Undo(true) => "Ctrl+Z",
+                            Action::Undo(false) => "Ctrl+Y",
+                            _ => "",
+                        };
+                        if widgets::menu_item(ui, on, label, keys) {
                             action = Some(a);
-                            ui.close_menu();
                         }
                     };
                     ui.menu_button("Berkas", |ui| {
@@ -1044,8 +1173,8 @@ impl App {
                         entry(ui, true, "Keluar", Action::Switch(Next::Quit));
                     });
                     ui.menu_button("Edit", |ui| {
-                        entry(ui, undo, "Urungkan (Ctrl+Z)", Action::Undo(true));
-                        entry(ui, redo, "Ulangi (Ctrl+Y)", Action::Undo(false));
+                        entry(ui, undo, "Urungkan", Action::Undo(true));
+                        entry(ui, redo, "Ulangi", Action::Undo(false));
                     });
                     ui.menu_button("Template", |ui| {
                         entry(ui, true, "Library Template", Action::Switch(Next::Library));
@@ -1098,6 +1227,23 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.theme_switch(ui);
                         widgets::muted(ui, if admin { "Mode admin" } else { "Mode pengguna" });
+                        ui.separator();
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            egui::ScrollArea::horizontal().show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    if let Some(tab) = shell::tabs(ui, &screens, &documents) {
+                                        action = Some(match tab {
+                                            shell::Tab::Document(key) => Action::Tab(key),
+                                            shell::Tab::NewDocument => {
+                                                Action::Switch(Next::Library)
+                                            }
+                                            shell::Tab::Screen(_) => Action::Switch(Next::Wizard),
+                                            shell::Tab::Menu(key, c) => Action::TabMenu(key, c),
+                                        });
+                                    }
+                                });
+                            });
+                        });
                     });
                 });
             });
@@ -1113,30 +1259,8 @@ impl App {
         action
     }
 
-    fn standard_bar(&self, ctx: &egui::Context) -> Option<Action> {
-        let (can_delete, _) = self.delete_tip();
-        let command = shell::standard_bar(
-            ctx,
-            self.session.is_some(),
-            can_delete,
-            self.admin.is_some(),
-        )?;
-        Some(match command {
-            Command::Home => Action::Switch(Next::Home),
-            Command::Library => Action::Switch(Next::Library),
-            Command::Export => Action::Switch(Next::Export),
-            Command::New => Action::Switch(Next::Library),
-            Command::Open => Action::Browse,
-            Command::Save => Action::Save,
-            Command::SaveAs => Action::SaveAs,
-            Command::Duplicate => Action::Duplicate,
-            Command::Delete => Action::Ask(Ask::Delete),
-            Command::Close => Action::Switch(Next::Close),
-            Command::ImportModel => Action::Switch(Next::Import),
-        })
-    }
-
-    fn tabs(&self, ctx: &egui::Context) -> Option<Action> {
+    #[allow(clippy::type_complexity)]
+    fn tab_list(&self) -> (Vec<(Screen, String, bool)>, Vec<shell::Document>) {
         // Tab halaman tidak ada lagi; yang tersisa hanya pekerjaan yang sedang terbuka.
         let mut screens = Vec::new();
         if self.studio.wizard_open() {
@@ -1158,78 +1282,120 @@ impl App {
                 } else {
                     name
                 };
-                let mark = if session.is_dirty() { "*" } else { "" };
-                let shown = active && self.screen == Screen::Studio;
-                Some((key, format!("{name}{mark}"), shown))
+                Some(shell::Document {
+                    key,
+                    name: name.to_owned(),
+                    dirty: session.is_dirty(),
+                    active: active && self.screen == Screen::Studio,
+                    saved_to_disk: session.path().is_some(),
+                })
             })
             .collect();
-        if screens.is_empty() && documents.is_empty() {
+        (screens, documents)
+    }
+
+    /// Toolbar tunggal: perintah berkas di kiri, kontrol layar aktif sesudahnya.
+    fn toolbar(&mut self, ctx: &egui::Context) -> Option<Action> {
+        if self.welcome_shown() {
             return None;
         }
-        Some(match shell::tabs(ctx, &screens, &documents)? {
-            shell::Tab::Document(key) => Action::Tab(key),
-            shell::Tab::CloseDocument(key) => Action::CloseTab(key),
-            shell::Tab::NewDocument => Action::Switch(Next::Library),
-            shell::Tab::Screen(_) => Action::Switch(Next::Wizard),
-        })
+        let (undo, redo) = self.can_undo();
+        let three_d = self.three_d();
+        let on = shell::Enabled {
+            project: self.session.is_some(),
+            undo,
+            redo,
+            design: three_d == Some(Go::Studio) && self.studio.can_fill(Go::Studio),
+            admin: self.admin.is_some(),
+        };
+        let mut action = None;
+        egui::TopBottomPanel::top("toolbar")
+            .frame(toolbar::frame(ctx))
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.set_min_height(30.0);
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if let Some(command) = shell::commands(ui, &on) {
+                        action = Some(match command {
+                            Command::Home => Action::Switch(Next::Home),
+                            Command::Library | Command::New => Action::Switch(Next::Library),
+                            Command::Open => Action::Browse,
+                            Command::Save => Action::Save,
+                            Command::SaveAs => Action::SaveAs,
+                            Command::Undo => Action::Undo(true),
+                            Command::Redo => Action::Undo(false),
+                            Command::ImportDesign => Action::ImportDesign,
+                            Command::ImportModel => Action::Switch(Next::Import),
+                            Command::Export => Action::Switch(Next::Export),
+                        });
+                    }
+                    ui.separator();
+                    action = self.context_controls(ui).or(action.take());
+                    if three_d == Some(Go::Studio) {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let open = self.panel_open;
+                            let tip = "Tampilkan / sembunyikan panel properti (F4)";
+                            if widgets::icon_button(ui, Icon::Panel, tip, true, open).clicked() {
+                                self.panel_open = !open;
+                            }
+                        });
+                    }
+                });
+            });
+        action
     }
 
     fn welcome_shown(&self) -> bool {
         matches!(self.screen, Screen::Home | Screen::Projects) && !self.pattern_open()
     }
 
-    /// Toolbar properti untuk layar selain Pattern Designer.
-    fn context_bar(&mut self, ctx: &egui::Context) -> Option<Action> {
+    /// Kontrol layar aktif di toolbar.
+    fn context_controls(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let mut action = None;
-        if self.welcome_shown() {
+        if let Some(at) = self.three_d() {
+            self.studio.property_bar(ui, at);
             return None;
         }
-        toolbar::context_bar(ctx, |ui| {
-            if let Some(at) = self.three_d() {
-                self.studio.property_bar(ui, at);
-                return;
-            }
+        // Library sudah berjudul di kanvasnya sendiri.
+        if self.screen != Screen::Library || self.pattern_open() {
             let title = RichText::new(self.page_title()).family(theme::semibold());
             ui.add(egui::Label::new(title).truncate());
-            if let Some(pattern) = self
-                .session
-                .as_ref()
-                .filter(|_| self.pattern_open())
-                .and_then(|s| s.project().pattern.as_ref())
-            {
+        }
+        if let Some(pattern) = self
+            .session
+            .as_ref()
+            .filter(|_| self.pattern_open())
+            .and_then(|s| s.project().pattern.as_ref())
+        {
+            ui.separator();
+            self.viewer.controls(ui, pattern);
+        } else if !self.pattern_open() && self.screen == Screen::Templates {
+            if let Some(pattern) = &self.preview {
+                ui.separator();
+                let back = widgets::button(ui, Icon::Back, "Kembali ke library").clicked();
+                if widgets::primary(ui, Icon::New, "Pakai pola ini", true).clicked() {
+                    let chosen = Box::new(pattern.clone());
+                    action = Some(Action::Switch(Next::FromTemplate(chosen)));
+                }
                 ui.separator();
                 self.viewer.controls(ui, pattern);
-            } else if !self.pattern_open() && self.screen == Screen::Templates {
-                if let Some(pattern) = &self.preview {
-                    ui.separator();
-                    let back = widgets::button(ui, Icon::Back, "Kembali ke library").clicked();
-                    if widgets::primary(ui, Icon::New, "Pakai pola ini", true).clicked() {
-                        let chosen = Box::new(pattern.clone());
-                        action = Some(Action::Switch(Next::FromTemplate(chosen)));
-                    }
-                    ui.separator();
-                    self.viewer.controls(ui, pattern);
-                    if back {
-                        self.preview = None;
-                    }
+                if back {
+                    self.preview = None;
                 }
             }
-        });
+        }
         action
     }
 
-    /// Kotak alat kiri untuk kanvas 3D.
-    fn rail_3d(&mut self, ctx: &egui::Context, at: Go) -> Option<Action> {
+    /// Kotak alat kiri untuk kanvas 3D: hanya alat kamera.
+    fn rail_3d(&mut self, ctx: &egui::Context, at: Go) {
         #[derive(Clone, Copy)]
         enum Pick {
             Orbit,
             Pan,
-            Design,
-            Guide,
             Look(View),
         }
-        let studio = at == Go::Studio && self.studio.can_fill(Go::Studio);
-        let mut tools = vec![vec![
+        let tools = [vec![
             item(Icon::Orbit, "Putar model (seret)", Pick::Orbit).active(!self.pan_3d),
             item(Icon::Pan, "Geser (seret)", Pick::Pan).active(self.pan_3d),
             toolbar::menu(
@@ -1241,25 +1407,13 @@ impl App {
                     .collect(),
             ),
         ]];
-        if studio {
-            tools.push(vec![
-                item(Icon::ImportImage, "Impor desain", Pick::Design),
-                item(Icon::Save, "Ekspor panduan UV (PDF)", Pick::Guide),
-            ]);
-        }
-        let picked = toolbar::rail(ctx, &tools)?;
-        match picked {
-            Pick::Orbit | Pick::Pan => {
-                self.pan_3d = matches!(picked, Pick::Pan);
+        match toolbar::rail(ctx, &tools) {
+            Some(pick @ (Pick::Orbit | Pick::Pan)) => {
+                self.pan_3d = matches!(pick, Pick::Pan);
                 self.studio.set_pan(self.pan_3d);
-                None
             }
-            Pick::Look(view) => {
-                self.studio.look(at, view);
-                None
-            }
-            Pick::Design => Some(Action::ImportDesign),
-            Pick::Guide => Some(Action::ExportGuide(true)),
+            Some(Pick::Look(view)) => self.studio.look(at, view),
+            None => {}
         }
     }
 
@@ -1409,7 +1563,10 @@ impl App {
         } else if self.screen == Screen::Templates && self.preview.is_some() {
             self.viewer.rail(ctx, false);
         }
-        self.palette(ctx);
+        // Palet hanya berguna bila ada komponen pola yang bisa diwarnai.
+        if pattern_open {
+            self.palette(ctx);
+        }
         if !pattern_open && self.screen == Screen::Library {
             go = self.studio.library_dock(ctx);
         }
@@ -1555,7 +1712,7 @@ impl App {
     }
 
     fn central_3d(&mut self, ctx: &egui::Context, at: Go) -> Option<Action> {
-        let tool = self.rail_3d(ctx, at);
+        self.rail_3d(ctx, at);
         self.palette(ctx);
         let dark = ctx.style().visuals.dark_mode;
         let canvas = egui::Frame::new().fill(theme::of(dark).canvas);
@@ -1564,7 +1721,7 @@ impl App {
             egui::CentralPanel::default()
                 .frame(canvas)
                 .show(ctx, |ui| self.studio.wizard_canvas(ui));
-            return go.map(Self::go_to).or(tool);
+            return go.map(Self::go_to);
         }
         let mut name = String::new();
         let mut menu = None;
@@ -1575,7 +1732,11 @@ impl App {
                 let go = match s.project_mut().studio.as_mut() {
                     Some(data) => {
                         self.studio.sync(ctx, &id, data);
-                        let go = self.studio.studio_dock(ctx, Some(data), &mut name);
+                        let go = if self.panel_open {
+                            self.studio.studio_dock(ctx, Some(data), &mut name)
+                        } else {
+                            None
+                        };
                         // Perubahan dari dok langsung tampil pada frame ini.
                         self.studio.sync(ctx, &id, data);
                         let areas = egui::CentralPanel::default()
@@ -1602,7 +1763,7 @@ impl App {
                 go
             }
         };
-        go.map(Self::go_to).or(menu).or(tool)
+        go.map(Self::go_to).or(menu)
     }
 
     fn project_list(&mut self, ui: &mut egui::Ui) -> Option<Action> {
@@ -1654,7 +1815,6 @@ impl App {
     fn welcome(&mut self, ctx: &egui::Context) -> Option<Action> {
         use welcome::Item;
         let start = self.screen == Screen::Home;
-        welcome::header(ctx);
         let current = if start { Item::Start } else { Item::Projects };
         let nav = welcome::nav(ctx, current).and_then(|item| match item {
             Item::Start => Some(Action::Switch(Next::Home)),
@@ -1805,11 +1965,11 @@ impl App {
     fn modal(&mut self, ctx: &egui::Context) -> Result<()> {
         let Some(ask) = &self.ask else { return Ok(()) };
         let mut name = match ask {
-            Ask::Rename(_, name) => Some(name.clone()),
+            Ask::Rename(_, name) | Ask::RenameTab(name) => Some(name.clone()),
             _ => None,
         };
         let (text, buttons): (String, &[&str]) = match ask {
-            Ask::Rename(..) => ("Nama project".into(), &["Ubah nama", "Batal"]),
+            Ask::Rename(..) | Ask::RenameTab(_) => ("Nama project".into(), &["Ubah nama", "Batal"]),
             Ask::DeleteFile(path) => (
                 format!(
                     "Pindahkan {} ke Recycle Bin? File cadangan .bak tetap ada.",
@@ -1871,7 +2031,9 @@ impl App {
                 }
             });
         });
-        if let (Some(Ask::Rename(_, kept)), Some(name)) = (&mut self.ask, name) {
+        if let (Some(Ask::Rename(_, kept) | Ask::RenameTab(kept)), Some(name)) =
+            (&mut self.ask, name)
+        {
             *kept = name;
         }
         let Some(choice) = choice else { return Ok(()) };
@@ -1879,7 +2041,14 @@ impl App {
             return Ok(());
         };
         match (ask, choice) {
-            (_, "Batal") => {}
+            (_, "Batal") => self.closing.clear(),
+            (Ask::RenameTab(name), _) => {
+                if let Some(s) = &mut self.session {
+                    if !name.trim().is_empty() {
+                        s.rename(name.trim());
+                    }
+                }
+            }
             (Ask::Rename(path, name), _) => {
                 let open = self.session.as_ref().and_then(Session::path) == Some(&path);
                 if open {
@@ -1920,6 +2089,8 @@ impl App {
             (Ask::Close(next), "Simpan") => {
                 if self.try_save(false)? {
                     self.go(ctx, next)?;
+                } else {
+                    self.closing.clear();
                 }
             }
             (Ask::Close(next), _) => self.go(ctx, next)?,
@@ -1969,30 +2140,38 @@ impl eframe::App for App {
         }
         let menu = self.menu(ctx);
         self.gate(ctx);
-        let standard = self.standard_bar(ctx);
         self.status_bar(ctx);
         let designer =
             self.session.is_none() && self.screen == Screen::Designer && self.admin.is_some();
         // Seperti Ctrl+Z: ketukan cepat tetap terbaca walau satu frame berjalan lambat.
-        let shortcut = |key| {
-            !ctx.wants_keyboard_input()
-                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key))
+        let shortcut = |modifiers, key| {
+            !ctx.wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(modifiers, key))
         };
-        let open_shortcut = shortcut(egui::Key::O);
+        let command = egui::Modifiers::COMMAND;
+        let open_shortcut = shortcut(command, egui::Key::O);
+        let new_shortcut = shortcut(command, egui::Key::N);
+        // Shift diperiksa dulu karena `consume_key` mengabaikan shift tambahan.
+        let save_as_shortcut =
+            !designer && shortcut(command | egui::Modifiers::SHIFT, egui::Key::S);
         // Di Pattern Designer, Ctrl+S dibaca oleh editornya sendiri.
-        let save_shortcut = !designer && shortcut(egui::Key::S);
-        let mut action = if save_shortcut {
+        let save_shortcut = !designer && shortcut(command, egui::Key::S);
+        if shortcut(egui::Modifiers::NONE, egui::Key::F4) {
+            self.panel_open = !self.panel_open;
+        }
+        let mut action = if save_as_shortcut {
+            Some(Action::SaveAs)
+        } else if save_shortcut {
             Some(Action::Save)
         } else {
             open_shortcut
                 .then_some(Action::Browse)
+                .or_else(|| new_shortcut.then_some(Action::Switch(Next::Library)))
                 .or_else(|| self.undo_shortcut(ctx))
                 .or(menu)
-                .or(standard)
         };
+        let bar = self.toolbar(ctx);
+        action = bar.or(action);
         if designer {
-            let tabs = self.tabs(ctx);
-            action = tabs.or(action);
             if let Some(admin) = &mut self.admin {
                 match admin.show(ctx, &self.library) {
                     Ok(Some(message)) => self.message = message,
@@ -2001,15 +2180,15 @@ impl eframe::App for App {
                 }
             }
         } else {
-            let bar = self.context_bar(ctx);
-            let tabs = self.tabs(ctx);
-            let next = self.central(ctx);
-            action = next.or(tabs).or(bar).or(action);
+            action = self.central(ctx).or(action);
         }
         if let Some(a) = action {
             let r = self.act(ctx, a);
             self.report(r);
         }
+        let r = self.close_queued(ctx);
+        self.report(r);
+        self.sticker_shortcuts(ctx);
         self.record_history(ctx);
         let r = self.modal(ctx);
         self.report(r);

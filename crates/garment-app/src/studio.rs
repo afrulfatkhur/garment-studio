@@ -11,8 +11,8 @@ use eframe::egui::{self, Color32, RichText};
 use garment_core::{
     fabrics::Fabrics,
     studio::{
-        Artwork, FabricLayer, Material, PoseKind, PoseRef, StudioData, MAP_SCALE, MAX_ARTWORK,
-        MAX_ARTWORK_SIDE, MAX_NORMAL_STRENGTH,
+        Artwork, FabricLayer, Material, PoseKind, PoseRef, Sticker, StudioData, MAP_SCALE,
+        MAX_ARTWORK, MAX_ARTWORK_SIDE, MAX_NORMAL_STRENGTH, MAX_STICKERS,
     },
     templates::{
         Asset, Category, Draft, GarmentTemplate, NewVersion, Permission, PoseSource, Role, Source,
@@ -262,6 +262,8 @@ pub struct Studio {
     model: ModelView,
     fabrics: Fabrics,
     catalog: Catalog,
+    /// Stiker yang disalin (Ctrl+C).
+    copied: Option<Sticker>,
     sticker_editor: stickers::Editor,
     /// Tampilan Studio: 2D (UV), keduanya, atau 3D.
     mode: view3d::Mode,
@@ -304,6 +306,7 @@ impl Studio {
         Self {
             fabrics,
             catalog,
+            copied: None,
             sticker_editor: Default::default(),
             store,
             entries: Vec::new(),
@@ -810,6 +813,85 @@ impl Studio {
         go
     }
 
+    fn start_version(&mut self, entry: &GarmentTemplate) -> Option<Go> {
+        self.wizard = Some(Wizard::new(Some(entry)));
+        Some(Go::Wizard)
+    }
+
+    fn manage_poses(&mut self, entry: &GarmentTemplate) -> Option<Go> {
+        let store = self.store.as_ref().ok()?;
+        match PoseManager::open(store, entry) {
+            Ok(manager) => {
+                self.poses = Some(manager);
+                Some(Go::Wizard)
+            }
+            Err(e) => {
+                self.message = Some(format!("Pose tidak bisa dibuka: {e:#}"));
+                None
+            }
+        }
+    }
+
+    /// Simpan detail yang diedit (`details`) dan/atau ubah status template.
+    fn update_template(&mut self, id: &str, details: bool, status: Option<Status>) {
+        let (Ok(store), edit) = (&self.store, &self.edit) else {
+            return;
+        };
+        let result = store.update(id, |t| {
+            if let Some(edit) = edit.as_ref().filter(|e| details && e.id == id) {
+                t.name = edit.name.trim().to_owned();
+                t.category = edit.category;
+                t.description = edit.description.trim().to_owned();
+            }
+            if let Some(status) = status {
+                t.status = status;
+            }
+        });
+        self.message = Some(match result {
+            Ok(()) => "Template diperbarui".into(),
+            Err(e) => format!("{e:#}"),
+        });
+        self.stale = true;
+    }
+
+    /// Menu klik kanan pada kartu template.
+    fn card_menu(&mut self, response: &egui::Response, entry: &GarmentTemplate) -> Option<Go> {
+        let mut go = None;
+        response.context_menu(|ui| {
+            self.selected = Some(entry.id.clone());
+            if widgets::menu_item(ui, true, "Project baru dari template ini", "") {
+                match self.new_project(&entry.id) {
+                    Ok(()) => go = Some(Go::Studio),
+                    Err(e) => self.message = Some(format!("{e:#}")),
+                }
+            }
+            if !self.admin() {
+                return;
+            }
+            ui.separator();
+            let idle = self.wizard.is_none() && self.poses.is_none();
+            if widgets::menu_item(ui, idle, "Versi model baru…", "") {
+                go = self.start_version(entry);
+            }
+            if widgets::menu_item(ui, idle, "Kelola pose lengan…", "") {
+                go = self.manage_poses(entry);
+            }
+            let publish = entry.status != Status::Published;
+            if publish && widgets::menu_item(ui, true, "Terbitkan", "") {
+                self.update_template(&entry.id, false, Some(Status::Published));
+            }
+            let archive = entry.status != Status::Archived;
+            if archive && widgets::menu_item(ui, true, "Arsipkan", "") {
+                self.update_template(&entry.id, false, Some(Status::Archived));
+            }
+            ui.separator();
+            if widgets::menu_item(ui, true, "Hapus template…", "") {
+                self.confirm_delete = Some(entry.id.clone());
+            }
+        });
+        go
+    }
+
     fn manage(&mut self, ui: &mut egui::Ui, entry: &GarmentTemplate) -> Option<Go> {
         let mut go = None;
         if self.edit.as_ref().is_none_or(|e| e.id != entry.id) {
@@ -857,8 +939,7 @@ impl Studio {
                 .on_disabled_hover_text("Selesaikan atau batalkan impor yang sedang berjalan")
                 .clicked()
             {
-                self.wizard = Some(Wizard::new(Some(entry)));
-                go = Some(Go::Wizard);
+                go = self.start_version(entry);
             }
             if entry.latest().is_some_and(|v| !v.poses.is_empty()) {
                 widgets::muted(
@@ -874,38 +955,14 @@ impl Studio {
                 .on_disabled_hover_text("Selesaikan atau batalkan impor yang sedang berjalan")
                 .clicked()
             {
-                if let Ok(store) = &self.store {
-                    match PoseManager::open(store, entry) {
-                        Ok(manager) => {
-                            self.poses = Some(manager);
-                            go = Some(Go::Wizard);
-                        }
-                        Err(e) => self.message = Some(format!("Pose tidak bisa dibuka: {e:#}")),
-                    }
-                }
+                go = self.manage_poses(entry);
             }
             if widgets::danger(ui, Icon::Trash, "Hapus template…").clicked() {
                 self.confirm_delete = Some(entry.id.clone());
             }
         });
         if save || status.is_some() {
-            if let (Ok(store), Some(edit)) = (&self.store, &self.edit) {
-                let result = store.update(&entry.id, |t| {
-                    if save {
-                        t.name = edit.name.trim().to_owned();
-                        t.category = edit.category;
-                        t.description = edit.description.trim().to_owned();
-                    }
-                    if let Some(status) = status {
-                        t.status = status;
-                    }
-                });
-                self.message = Some(match result {
-                    Ok(()) => "Template diperbarui".into(),
-                    Err(e) => format!("{e:#}"),
-                });
-                self.stale = true;
-            }
+            self.update_template(&entry.id, save, status);
         }
         go
     }
@@ -1024,6 +1081,9 @@ impl Studio {
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &entry.name));
         if response.clicked() {
             self.selected = Some(entry.id.clone());
+        }
+        if let Some(next) = self.card_menu(&response, entry) {
+            return Some(next);
         }
         if response.double_clicked() {
             match self.new_project(&entry.id) {
@@ -1249,7 +1309,7 @@ impl Studio {
         let mut chosen = None;
         let mut upgrade = None;
         let active = data.pose.as_ref().map(|p| p.id.as_str());
-        widgets::section(ui, "Pose lengan", true, |ui| {
+        widgets::section(ui, "Pose lengan", false, |ui| {
             if let Some(warning) = &attached.pose_warning {
                 let color = theme::palette(ui).warning;
                 widgets::note(ui, Icon::Warning, warning, color);
@@ -1334,7 +1394,7 @@ impl Studio {
         widgets::section(ui, "Desain", true, |ui| {
             ui.add_enabled_ui(ready, |ui| {
                 ui.horizontal(|ui| {
-                    if widgets::button(ui, Icon::Save, "1 · Panduan UV (PDF)").clicked() {
+                    if widgets::button(ui, Icon::ExportImage, "1 · Panduan UV (PDF)").clicked() {
                         self.export_guide(true);
                     }
                     if ui.button("PNG").clicked() {
@@ -1370,7 +1430,7 @@ impl Studio {
                 "Ukuran halaman PDF adalah perkiraan dari model 3D, bukan pola potong produksi.",
             );
         });
-        widgets::section(ui, "Warna dasar kain", true, |ui| {
+        widgets::section(ui, "Warna dasar kain", false, |ui| {
             ui.horizontal(|ui| {
                 ui.color_edit_button_srgb(&mut data.color);
                 let [r, g, b] = data.color;
@@ -1379,7 +1439,7 @@ impl Studio {
         });
         let has_normal = self.model.has_normal();
         let panels = self.model.panels().to_vec();
-        widgets::section(ui, "Kain", true, |ui| {
+        widgets::section(ui, "Kain", false, |ui| {
             load_swatch(ui.ctx(), &self.catalog, &mut self.swatches);
             fabric_controls(
                 ui,
@@ -1390,7 +1450,7 @@ impl Studio {
             );
         });
         let mode = self.mode;
-        widgets::section(ui, "Stiker sablon", true, |ui| {
+        widgets::section(ui, "Stiker sablon", false, |ui| {
             if mode == view3d::Mode::Model {
                 let count = data.stickers.len();
                 widgets::muted(
@@ -1420,7 +1480,7 @@ impl Studio {
             });
         });
         data.update_schema();
-        widgets::section(ui, "Sisi dalam", true, |ui| {
+        widgets::section(ui, "Sisi dalam", false, |ui| {
             ui.horizontal(|ui| {
                 let mut color = data.material.inner.unwrap_or([255; 3]);
                 if ui.color_edit_button_srgb(&mut color).changed() {
@@ -1434,7 +1494,7 @@ impl Studio {
         });
         let stitches = self.model.stitches().to_vec();
         if !self.model.empty() {
-            widgets::section(ui, "Warna Jahitan", true, |ui| {
+            widgets::section(ui, "Warna Jahitan", false, |ui| {
                 stitch_controls(ui, &mut data.material, &stitches);
             });
         }
@@ -1485,33 +1545,116 @@ impl Studio {
         self.view.fit_flat();
     }
 
-    /// Butir menu untuk stiker yang terpilih, bila ada.
-    pub fn sticker_menu(&mut self, ui: &mut egui::Ui, data: &mut StudioData) {
-        let Some(i) = self
-            .sticker_editor
+    pub fn reset_camera(&mut self) {
+        self.view.reset();
+    }
+
+    fn selected_sticker(&self, data: &StudioData) -> Option<usize> {
+        self.sticker_editor
             .selected
             .filter(|&i| i < data.stickers.len())
-        else {
+    }
+
+    fn copy_sticker(&mut self, ctx: &egui::Context, data: &StudioData) {
+        if let Some(i) = self.selected_sticker(data) {
+            self.copied = Some(data.stickers[i].clone());
+            // egui hanya mengirim "tempel" bila clipboard berisi teks.
+            ctx.copy_text("Stiker Garment Studio".into());
+        }
+    }
+
+    fn paste_sticker(&mut self, data: &mut StudioData) {
+        let Some(sticker) = self.copied.clone() else {
             return;
         };
+        self.add_sticker(data, sticker);
+    }
+
+    /// Tambahkan salinan stiker, digeser sedikit agar terlihat.
+    fn add_sticker(&mut self, data: &mut StudioData, mut sticker: Sticker) {
+        if data.stickers.len() >= MAX_STICKERS {
+            self.message = Some(format!("Maksimum {MAX_STICKERS} stiker"));
+            return;
+        }
+        sticker.center = sticker.center.map(|v| (v + 0.03).min(1.0));
+        data.stickers.push(sticker);
+        self.sticker_editor.selected = Some(data.stickers.len() - 1);
+        data.update_schema();
+    }
+
+    fn remove_sticker(&mut self, data: &mut StudioData) {
+        if let Some(i) = self.selected_sticker(data) {
+            data.stickers.remove(i);
+            self.sticker_editor.selected = None;
+            data.update_schema();
+        }
+    }
+
+    /// Shortcut saat layout 2D terlihat.
+    pub fn sticker_keys(&mut self, ctx: &egui::Context, data: &mut StudioData) {
+        if self.mode == view3d::Mode::Model {
+            return;
+        }
+        let (copy, paste, duplicate, delete, cancel) = ctx.input_mut(|i| {
+            (
+                i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
+                i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::D),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Delete),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if copy {
+            self.copy_sticker(ctx, data);
+        }
+        if paste {
+            self.paste_sticker(data);
+        }
+        if duplicate {
+            if let Some(i) = self.selected_sticker(data) {
+                let sticker = data.stickers[i].clone();
+                self.add_sticker(data, sticker);
+            }
+        }
+        if delete {
+            self.remove_sticker(data);
+        }
+        if cancel {
+            self.sticker_editor.selected = None;
+        }
+    }
+
+    /// Butir menu untuk stiker yang terpilih, bila ada.
+    pub fn sticker_menu(&mut self, ui: &mut egui::Ui, data: &mut StudioData) {
+        let selected = self.selected_sticker(data);
+        if selected.is_none() && self.copied.is_none() {
+            return;
+        }
         ui.separator();
-        if ui.button("Balik stiker").clicked() {
+        if self.copied.is_some() && widgets::menu_item(ui, true, "Tempel stiker", "Ctrl+V") {
+            self.paste_sticker(data);
+        }
+        let Some(i) = selected else { return };
+        if widgets::menu_item(ui, true, "Salin stiker", "Ctrl+C") {
+            self.copy_sticker(ui.ctx(), data);
+        }
+        if widgets::menu_item(ui, true, "Duplikat stiker", "Ctrl+D") {
+            let sticker = data.stickers[i].clone();
+            self.add_sticker(data, sticker);
+        }
+        if widgets::menu_item(ui, true, "Balik stiker", "") {
             data.stickers[i].flip = !data.stickers[i].flip;
-            ui.close_menu();
         }
         let side = if data.stickers[i].inside {
             "Pindah ke sisi luar"
         } else {
             "Pindah ke sisi dalam"
         };
-        if ui.button(side).clicked() {
+        if widgets::menu_item(ui, true, side, "") {
             data.stickers[i].inside = !data.stickers[i].inside;
-            ui.close_menu();
         }
-        if ui.button("Hapus stiker").clicked() {
-            data.stickers.remove(i);
-            self.sticker_editor.selected = None;
-            ui.close_menu();
+        if widgets::menu_item(ui, true, "Hapus stiker", "Delete") {
+            self.remove_sticker(data);
         }
         data.update_schema();
     }

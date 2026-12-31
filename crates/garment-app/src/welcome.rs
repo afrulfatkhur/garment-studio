@@ -1,6 +1,6 @@
-//! Kerangka Welcome Screen: header, navigasi kiri, dan tombol utama.
+//! Kerangka Welcome Screen: navigasi kiri dan tombol utama.
 use crate::{icons, icons::Icon, theme};
-use eframe::egui::{self, vec2, Color32, Rect, RichText, Sense};
+use eframe::egui::{self, vec2, Color32, Rect, Sense};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Item {
@@ -11,34 +11,6 @@ pub enum Item {
     Patterns,
     PatternProject,
     About,
-}
-
-pub fn header(ctx: &egui::Context) {
-    let p = theme::of(ctx.style().visuals.dark_mode);
-    egui::TopBottomPanel::top("welcome_header")
-        .frame(
-            egui::Frame::new()
-                .fill(p.toolbar)
-                .inner_margin(egui::Margin::symmetric(20, 12)),
-        )
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-                ui.painter().rect_filled(rect, 4, p.primary);
-                icons::paint(ui.painter(), rect.shrink(6.0), Icon::Library, p.on_primary);
-                ui.add_space(6.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let name = RichText::new("Garment Studio").family(theme::semibold());
-                    ui.label(name.size(20.0));
-                    ui.label(RichText::new("Mockup garmen 3D").small().color(p.muted));
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let version = format!("Versi {}", env!("CARGO_PKG_VERSION"));
-                    ui.label(RichText::new(version).small().color(p.muted));
-                });
-            });
-        });
 }
 
 fn nav_row(ui: &mut egui::Ui, icon: Icon, label: &str, active: bool) -> bool {
