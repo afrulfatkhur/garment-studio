@@ -112,6 +112,35 @@ fn reveal(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Tab dokumen di atas ruang kerja; dibuat setelah panel samping agar selebar kanvas.
+fn document_tabs(
+    ctx: &egui::Context,
+    screens: &[(Screen, String, bool)],
+    documents: &[shell::Document],
+) -> Option<Action> {
+    if screens.is_empty() && documents.is_empty() {
+        return None;
+    }
+    let mut action = None;
+    egui::TopBottomPanel::top("tabs")
+        .frame(toolbar::frame(ctx).inner_margin(egui::Margin::symmetric(2, 0)))
+        .show(ctx, |ui| {
+            egui::ScrollArea::horizontal().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(tab) = shell::tabs(ui, screens, documents) {
+                        action = Some(match tab {
+                            shell::Tab::Document(key) => Action::Tab(key),
+                            shell::Tab::NewDocument => Action::Switch(Next::Library),
+                            shell::Tab::Screen(_) => Action::Switch(Next::Wizard),
+                            shell::Tab::Menu(key, c) => Action::TabMenu(key, c),
+                        });
+                    }
+                });
+            });
+        });
+    action
+}
+
 /// Menu klik kanan pada tampilan 2D dan 3D. Menyeret dengan tombol kanan tetap menggeser.
 fn canvas_menu(
     studio: &mut Studio,
@@ -1157,7 +1186,6 @@ impl App {
 
     fn menu(&mut self, ctx: &egui::Context) -> Option<Action> {
         let mut action = None;
-        let (screens, documents) = self.tab_list();
         let open = self.session.is_some();
         let admin = self.admin.is_some();
         let studio = self.three_d() == Some(Go::Studio) && self.studio.can_fill(Go::Studio);
@@ -1170,8 +1198,8 @@ impl App {
             .frame(toolbar::frame(ctx))
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
-                    ui.set_min_height(30.0);
-                    widgets::logo(ui, 26.0);
+                    ui.set_min_height(22.0);
+                    widgets::logo(ui, 18.0);
                     let mut entry = |ui: &mut egui::Ui, on: bool, label: &str, a: Action| {
                         let keys = match &a {
                             Action::Save => "Ctrl+S",
@@ -1286,23 +1314,6 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.theme_switch(ui);
                         widgets::muted(ui, if admin { "Mode admin" } else { "Mode pengguna" });
-                        ui.separator();
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            egui::ScrollArea::horizontal().show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    if let Some(tab) = shell::tabs(ui, &screens, &documents) {
-                                        action = Some(match tab {
-                                            shell::Tab::Document(key) => Action::Tab(key),
-                                            shell::Tab::NewDocument => {
-                                                Action::Switch(Next::Library)
-                                            }
-                                            shell::Tab::Screen(_) => Action::Switch(Next::Wizard),
-                                            shell::Tab::Menu(key, c) => Action::TabMenu(key, c),
-                                        });
-                                    }
-                                });
-                            });
-                        });
                     });
                 });
             });
@@ -1316,6 +1327,11 @@ impl App {
             self.set_admin(false);
         }
         action
+    }
+
+    fn tab_strip(&self, ctx: &egui::Context) -> Option<Action> {
+        let (screens, documents) = self.tab_list();
+        document_tabs(ctx, &screens, &documents)
     }
 
     #[allow(clippy::type_complexity)]
@@ -1353,7 +1369,7 @@ impl App {
         (screens, documents)
     }
 
-    /// Toolbar tunggal: perintah berkas di kiri, kontrol layar aktif sesudahnya.
+    /// Toolbar standar (berkas, edit, impor/ekspor) lalu property bar milik layar aktif.
     fn toolbar(&mut self, ctx: &egui::Context) -> Option<Action> {
         if self.welcome_shown() {
             return None;
@@ -1372,8 +1388,8 @@ impl App {
             .frame(toolbar::frame(ctx))
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.set_min_height(30.0);
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.set_min_height(24.0);
+                    ui.spacing_mut().item_spacing.x = 1.0;
                     if let Some(command) = shell::commands(ui, &on) {
                         action = Some(match command {
                             Command::Home => Action::Switch(Next::Home),
@@ -1388,20 +1404,18 @@ impl App {
                             Command::Export => Action::Switch(Next::Export),
                         });
                     }
-                    ui.separator();
-                    action = self.context_controls(ui).or(action.take());
                     if three_d == Some(Go::Studio) {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let open = self.panel_open;
-                            let tip = "Tampilkan / sembunyikan panel properti (F4)";
-                            if widgets::icon_button(ui, Icon::Panel, tip, true, open).clicked() {
-                                self.panel_open = !open;
-                            }
-                        });
+                        ui.separator();
+                        let open = self.panel_open;
+                        let tip = "Tampilkan / sembunyikan docker properti (F4)";
+                        if widgets::icon_button(ui, Icon::Panel, tip, true, open).clicked() {
+                            self.panel_open = !open;
+                        }
                     }
                 });
             });
-        action
+        let property = toolbar::context_bar(ctx, |ui| self.context_controls(ui));
+        property.or(action)
     }
 
     fn welcome_shown(&self) -> bool {
@@ -1596,12 +1610,13 @@ impl App {
         if let Some(at) = self.three_d() {
             return self.central_3d(ctx, at);
         }
+        let tab = self.tab_strip(ctx);
         if self.welcome_shown() {
-            return self.welcome(ctx);
+            return self.welcome(ctx).or(tab);
         }
         if self.screen == Screen::Fabrics && self.admin.is_some() {
             self.fabric_screen.show(ctx, &mut self.studio);
-            return None;
+            return tab;
         }
         if self.screen == Screen::Export {
             let mut open: Vec<(u64, &Session)> =
@@ -1613,7 +1628,7 @@ impl App {
                 .filter_map(|(_, s)| Some((s.project().name.clone(), s.project().studio.as_ref()?)))
                 .collect();
             self.export.show(ctx, &self.studio, &projects);
-            return None;
+            return tab;
         }
         let mut go = None;
         let pattern_open = self.pattern_open();
@@ -1767,7 +1782,7 @@ impl App {
             .studio
             .take_request()
             .map(|data| Action::Switch(Next::NewStudio(Box::new(data))));
-        request.or(action).or(go.map(Self::go_to))
+        request.or(action).or(go.map(Self::go_to)).or(tab)
     }
 
     fn central_3d(&mut self, ctx: &egui::Context, at: Go) -> Option<Action> {
@@ -1777,13 +1792,17 @@ impl App {
         let canvas = egui::Frame::new().fill(theme::of(dark).canvas);
         if at == Go::Wizard {
             let go = self.studio.wizard_dock(ctx);
+            let tab = self.tab_strip(ctx);
             egui::CentralPanel::default()
                 .frame(canvas)
                 .show(ctx, |ui| self.studio.wizard_canvas(ui));
-            return go.map(Self::go_to);
+            return go.map(Self::go_to).or(tab);
         }
         let mut name = String::new();
         let mut menu = None;
+        let mut tab = None;
+        // Daftar tab diambil sebelum sesi dipinjam.
+        let (screens, documents) = self.tab_list();
         let go = match &mut self.session {
             Some(s) => {
                 let id = s.project().id.clone();
@@ -1798,6 +1817,7 @@ impl App {
                         };
                         // Perubahan dari dok langsung tampil pada frame ini.
                         self.studio.sync(ctx, &id, data);
+                        tab = document_tabs(ctx, &screens, &documents);
                         let areas = egui::CentralPanel::default()
                             .frame(canvas)
                             .show(ctx, |ui| self.studio.canvas(ui, Some(&mut *data)))
@@ -1816,13 +1836,14 @@ impl App {
             }
             None => {
                 let go = self.studio.studio_dock(ctx, None, &mut name);
+                tab = document_tabs(ctx, &screens, &documents);
                 egui::CentralPanel::default().frame(canvas).show(ctx, |ui| {
                     self.studio.canvas(ui, None);
                 });
                 go
             }
         };
-        go.map(Self::go_to).or(menu)
+        go.map(Self::go_to).or(menu).or(tab)
     }
 
     fn project_list(&mut self, ui: &mut egui::Ui) -> Option<Action> {
@@ -1875,12 +1896,10 @@ impl App {
         use welcome::Item;
         let start = self.screen == Screen::Home;
         let current = if start { Item::Start } else { Item::Projects };
-        let (templates, fabrics) = self.studio.totals();
+        let (templates, _) = self.studio.totals();
         let counts = welcome::Counts {
             projects: self.recent.list().map_or(0, |list| list.len()),
             templates,
-            fabrics,
-            recovery: self.pending.len(),
         };
         let nav = welcome::nav(ctx, current, counts).and_then(|item| match item {
             Item::Start => Some(Action::Switch(Next::Home)),
@@ -1902,7 +1921,7 @@ impl App {
                     .auto_shrink(false)
                     .show(ui, |ui| {
                         if start {
-                            self.dashboard(ui, counts)
+                            self.dashboard(ui)
                         } else {
                             self.project_list(ui)
                         }
@@ -1913,12 +1932,12 @@ impl App {
         nav.or(page)
     }
 
-    fn dashboard(&mut self, ui: &mut egui::Ui, counts: welcome::Counts) -> Option<Action> {
-        let mut action = welcome::hero(ui, counts).map(|pick| match pick {
-            welcome::Pick::NewProject | welcome::Pick::Library => Action::Switch(Next::Library),
-            welcome::Pick::Projects => Action::Switch(Next::Projects),
+    fn dashboard(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let mut action = welcome::start(ui).map(|pick| match pick {
+            welcome::Pick::NewProject => Action::Switch(Next::Library),
+            welcome::Pick::Open => Action::Browse,
         });
-        ui.add_space(12.0);
+        ui.add_space(10.0);
         if !self.pending.is_empty() {
             widgets::title(ui, "Pemulihan");
             widgets::muted(ui, "Pekerjaan yang belum disimpan dari sesi sebelumnya.");

@@ -82,7 +82,7 @@ fn tab(ui: &mut egui::Ui, name: &str, dirty: Option<bool>, active: bool) -> (egu
     job.wrap = egui::text::TextWrapping::truncate_at_width(150.0);
     let galley = ui.fonts(|f| f.layout_job(job));
     let extra = if closable { 44.0 } else { 20.0 };
-    let size = egui::vec2(galley.size().x + extra, 28.0);
+    let size = egui::vec2(galley.size().x + extra, 22.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let close_rect = egui::Rect::from_center_size(
         rect.right_center() - egui::vec2(13.0, 0.0),
@@ -101,15 +101,13 @@ fn tab(ui: &mut egui::Ui, name: &str, dirty: Option<bool>, active: bool) -> (egu
         Color32::TRANSPARENT
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, 4, fill);
-    if active {
-        let line = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 2.0));
-        painter.rect_filled(line, 1, p.accent);
-    }
+    // Tab persegi bergaris tepi; yang aktif menyatu dengan ruang kerja di bawahnya.
+    let edge = Stroke::new(1.0_f32, p.border);
+    painter.rect(rect, 0, fill, edge, StrokeKind::Inside);
     let at = egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y / 2.0);
     painter.galley(at, galley, color);
     if over_close {
-        painter.rect_filled(close_rect, 4, p.pressed);
+        painter.rect_filled(close_rect, 2, p.pressed);
     }
     if dirty && !over_close {
         painter.circle_filled(close_rect.center(), 3.5, p.accent);

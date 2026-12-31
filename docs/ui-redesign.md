@@ -1,5 +1,12 @@
 # Redesain antarmuka
 
+## Gaya terkini: seperti aplikasi desain vektor (menggantikan gaya pink)
+
+Abu-abu netral, sudut hampir siku, sorotan biru pucat. Dari atas: menu, toolbar standar, property
+bar, lalu toolbox kiri, tab dokumen, kanvas, docker "Properti", dan palet warna. Bagian di bawah
+ini yang menyebut aksen pink, kartu ringkasan, atau tab di menu bar sudah tidak berlaku.
+Penggaris hanya ada di Pattern Designer (satuan mm); tampilan UV tidak punya ukuran fisik pasti.
+
 ## Sistem desain
 
 - Token warna, spasi, dan radius hanya di `theme.rs`. Terang (bawaan): panel putih membulat di atas abu muda dengan aksen soft pink; gelap tetap tersedia.

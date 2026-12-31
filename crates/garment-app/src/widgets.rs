@@ -19,8 +19,8 @@ pub enum Size {
 impl Size {
     pub const fn metrics(self) -> (f32, f32) {
         match self {
-            Size::Tool => (32.0, 20.0),
-            Size::Bar => (30.0, 18.0),
+            Size::Tool => (28.0, 18.0),
+            Size::Bar => (24.0, 16.0),
             Size::Small => (22.0, 14.0),
         }
     }
@@ -218,7 +218,7 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
         .fill(p.surface)
         .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(10)
+        .corner_radius(2)
         .inner_margin(12)
         .show(ui, add)
         .inner
@@ -251,15 +251,74 @@ pub fn menu_item(ui: &mut egui::Ui, enabled: bool, label: &str, shortcut: &str) 
     clicked
 }
 
-/// Bagian dok yang bisa dilipat, ditampilkan sebagai kartu.
+/// Bilah judul selebar dok. `open = None` berarti judul docker yang tidak bisa dilipat.
+fn header_bar(ui: &mut egui::Ui, title: &str, open: Option<bool>) -> egui::Response {
+    let p = palette(ui);
+    let sense = match open {
+        Some(_) => Sense::click(),
+        None => Sense::hover(),
+    };
+    let size = vec2(ui.available_width(), 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let hot = open.is_some() && (response.hovered() || response.has_focus());
+    let fill = if hot { p.hover } else { p.header };
+    let edge = Stroke::new(1.0_f32, p.border);
+    ui.painter().rect(rect, 0, fill, edge, StrokeKind::Inside);
+    let mut x = rect.left() + 6.0;
+    if let Some(open) = open {
+        let c = egui::pos2(x + 4.0, rect.center().y);
+        let points = if open {
+            [vec2(-4.0, -2.0), vec2(4.0, -2.0), vec2(0.0, 3.0)]
+        } else {
+            [vec2(-2.0, -4.0), vec2(3.0, 0.0), vec2(-2.0, 4.0)]
+        };
+        ui.painter().add(egui::Shape::convex_polygon(
+            points.iter().map(|&v| c + v).collect(),
+            p.muted,
+            Stroke::NONE,
+        ));
+        x += 14.0;
+    }
+    ui.painter().text(
+        egui::pos2(x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::new(12.5, theme::semibold()),
+        p.text,
+    );
+    response
+}
+
+/// Judul docker di puncak dok kanan.
+pub fn docker_title(ui: &mut egui::Ui, title: &str) {
+    header_bar(ui, title, None);
+}
+
+/// Bagian dok yang bisa dilipat: bilah judul rata selebar dok, isinya di bawahnya.
 pub fn section(ui: &mut egui::Ui, title: &str, open: bool, add: impl FnOnce(&mut egui::Ui)) {
-    card(ui, |ui| {
-        ui.set_width(ui.available_width());
-        egui::CollapsingHeader::new(RichText::new(title).family(theme::semibold()))
-            .default_open(open)
-            .show(ui, add);
+    let id = ui.make_persistent_id(title);
+    let mut state =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
+    let response = header_bar(ui, title, Some(state.is_open()));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::CollapsingHeader,
+            true,
+            state.is_open(),
+            title,
+        )
     });
-    ui.add_space(2.0);
+    if response.clicked() {
+        state.toggle(ui);
+    }
+    state.show_body_unindented(ui, |ui| {
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                add(ui)
+            });
+    });
 }
 
 pub fn empty_state(ui: &mut egui::Ui, icon: Icon, title_text: &str, hint: &str) {

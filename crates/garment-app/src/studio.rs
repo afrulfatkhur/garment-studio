@@ -1301,6 +1301,7 @@ impl Studio {
                     }
                     return;
                 };
+                widgets::docker_title(ui, "Properti");
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .show(ui, |ui| self.project_panel(ui, data, name));

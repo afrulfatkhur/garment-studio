@@ -34,58 +34,62 @@ pub struct Palette {
     pub error: Color32,
     pub grid: Color32,
     pub faint: Color32,
+    /// Bilah judul bagian dok.
+    pub header: Color32,
 }
 
 const fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-/// Terang (bawaan): panel putih di atas abu muda, aksen soft pink.
+/// Terang (bawaan): abu-abu netral seperti aplikasi desain vektor, sorotan biru pucat.
 pub const LIGHT: Palette = Palette {
-    bg: rgb(0xF4F5F8),
-    toolbar: rgb(0xFFFFFF),
-    surface: rgb(0xFFFFFF),
-    canvas: rgb(0xE9EAEF),
+    bg: rgb(0xF0F0F0),
+    toolbar: rgb(0xF0F0F0),
+    surface: rgb(0xFAFAFA),
+    canvas: rgb(0xE0E0E0),
     piece: rgb(0xFFFFFF),
-    text: rgb(0x24222B),
-    muted: rgb(0x5F5D6B),
-    border: rgb(0xE6E4EA),
-    accent: rgb(0xBE3A73),
-    primary: rgb(0xF7B3CC),
-    on_primary: rgb(0x42102A),
-    selected: rgb(0xFCE3EC),
-    on_selected: rgb(0x8C1D50),
-    hover: rgb(0xF8EDF2),
-    pressed: rgb(0xF1DCE5),
-    success: rgb(0x15803D),
-    warning: rgb(0x9A4A07),
-    error: rgb(0xB91C1C),
-    grid: rgb(0xCBCFD5),
-    faint: rgb(0x716E7C),
+    text: rgb(0x1F1F1F),
+    muted: rgb(0x4A4A4A),
+    border: rgb(0xC6C6C6),
+    accent: rgb(0x1F6FB2),
+    primary: rgb(0xD6E8F8),
+    on_primary: rgb(0x0B3D66),
+    selected: rgb(0xCCE4F7),
+    on_selected: rgb(0x0B3D66),
+    hover: rgb(0xE3EFFA),
+    pressed: rgb(0xBDD9F2),
+    success: rgb(0x146C36),
+    warning: rgb(0x8A4500),
+    error: rgb(0xB3261E),
+    grid: rgb(0xCCCCCC),
+    faint: rgb(0x6E6E6E),
+    header: rgb(0xE2E2E2),
 };
 
-/// Gelap: arang keunguan dengan aksen pink yang sama.
+/// Gelap: abu-abu netral tanpa rona.
 pub const DARK: Palette = Palette {
-    bg: rgb(0x1C1A1F),
-    toolbar: rgb(0x242127),
-    surface: rgb(0x29262D),
-    canvas: rgb(0x161418),
-    piece: rgb(0x302D35),
-    text: rgb(0xEEEAF0),
-    muted: rgb(0xADA7B5),
-    border: rgb(0x3B3741),
-    accent: rgb(0xF4A6C3),
-    primary: rgb(0xF4A6C3),
-    on_primary: rgb(0x3D0F26),
-    selected: rgb(0x44293A),
-    on_selected: rgb(0xFFD3E3),
-    hover: rgb(0x36323B),
-    pressed: rgb(0x444049),
-    success: rgb(0x4ADE80),
-    warning: rgb(0xFBBF24),
+    bg: rgb(0x2B2B2B),
+    toolbar: rgb(0x2B2B2B),
+    surface: rgb(0x333333),
+    canvas: rgb(0x1E1E1E),
+    piece: rgb(0x3A3A3A),
+    text: rgb(0xEAEAEA),
+    muted: rgb(0xB8B8B8),
+    border: rgb(0x4A4A4A),
+    accent: rgb(0x6CB2EE),
+    primary: rgb(0x6CB2EE),
+    on_primary: rgb(0x0A2438),
+    selected: rgb(0x2F4A63),
+    on_selected: rgb(0xDDEEFF),
+    hover: rgb(0x3C3C3C),
+    pressed: rgb(0x4A4A4A),
+    success: rgb(0x5BD98A),
+    warning: rgb(0xF0B429),
     error: rgb(0xF79090),
-    grid: rgb(0x2A2C30),
-    faint: rgb(0x918B9B),
+    grid: rgb(0x2E2E2E),
+    faint: rgb(0x999999),
+    header: rgb(0x3D3D3D),
 };
 
 pub fn of(dark: bool) -> &'static Palette {
@@ -141,14 +145,14 @@ fn visuals(p: &Palette, dark: bool) -> egui::Visuals {
     }
     v.faint_bg_color = p.hover;
     v.window_stroke = egui::Stroke::new(1.0_f32, p.border);
-    v.window_corner_radius = egui::CornerRadius::same(12);
-    v.menu_corner_radius = egui::CornerRadius::same(10);
+    v.window_corner_radius = egui::CornerRadius::same(3);
+    v.menu_corner_radius = egui::CornerRadius::same(2);
     v.selection.bg_fill = p.selected;
     v.selection.stroke = egui::Stroke::new(1.0_f32, p.on_selected);
     v.hyperlink_color = p.accent;
     v.warn_fg_color = p.warning;
     v.error_fg_color = p.error;
-    let radius = egui::CornerRadius::same(8);
+    let radius = egui::CornerRadius::same(2);
     let w = &mut v.widgets;
     for (state, fill, weak, border) in [
         (&mut w.noninteractive, p.surface, p.surface, p.border),
@@ -173,18 +177,18 @@ pub fn install(ctx: &egui::Context) {
     for (theme, dark) in [(Theme::Light, false), (Theme::Dark, true)] {
         ctx.style_mut_of(theme, |s| {
             s.visuals = visuals(of(dark), dark);
-            s.spacing.item_spacing = egui::vec2(6.0, 4.0);
-            s.spacing.button_padding = egui::vec2(9.0, 4.0);
-            s.spacing.interact_size = egui::vec2(32.0, 26.0);
+            s.spacing.item_spacing = egui::vec2(4.0, 3.0);
+            s.spacing.button_padding = egui::vec2(7.0, 2.0);
+            s.spacing.interact_size = egui::vec2(28.0, 22.0);
             s.spacing.indent = 12.0;
             s.spacing.icon_width = 14.0;
-            s.spacing.window_margin = egui::Margin::same(14);
-            s.spacing.menu_margin = egui::Margin::same(6);
+            s.spacing.window_margin = egui::Margin::same(10);
+            s.spacing.menu_margin = egui::Margin::same(3);
             s.spacing.menu_width = 250.0;
             s.text_styles = [
-                (TextStyle::Heading, FontId::new(17.0, semibold())),
-                (TextStyle::Body, FontId::proportional(13.0)),
-                (TextStyle::Button, FontId::proportional(13.0)),
+                (TextStyle::Heading, FontId::new(15.0, semibold())),
+                (TextStyle::Body, FontId::proportional(12.5)),
+                (TextStyle::Button, FontId::proportional(12.5)),
                 (TextStyle::Small, FontId::proportional(11.5)),
                 (TextStyle::Monospace, FontId::monospace(12.0)),
             ]
@@ -216,7 +220,7 @@ pub fn save(path: &Path, preference: egui::ThemePreference) {
 /// Warna pasangan jahit; nomor tetap ditulis sehingga tidak bergantung pada warna.
 pub fn seam_color(id: u32) -> Color32 {
     const COLORS: [(u8, u8, u8); 5] = [
-        (214, 51, 132),
+        (196, 43, 28),
         (16, 152, 104),
         (217, 119, 6),
         (124, 92, 230),

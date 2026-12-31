@@ -223,7 +223,7 @@ pub fn frame(ctx: &egui::Context) -> egui::Frame {
     let p = theme::of(ctx.style().visuals.dark_mode);
     egui::Frame::new()
         .fill(p.toolbar)
-        .inner_margin(egui::Margin::symmetric(6, 3))
+        .inner_margin(egui::Margin::symmetric(4, 1))
 }
 
 /// Toolbar kontekstual di atas ruang kerja.
@@ -256,9 +256,9 @@ pub fn rail<A: Copy>(ctx: &egui::Context, groups: &[Vec<Item<A>>]) -> Option<A> 
     let width = columns as f32 * side + (columns - 1) as f32 * GAP;
     let mut chosen = None;
     egui::SidePanel::left("tools")
-        .exact_width(width + 8.0)
+        .exact_width(width + 6.0)
         .resizable(false)
-        .frame(frame(ctx).inner_margin(egui::Margin::symmetric(4, 4)))
+        .frame(frame(ctx).inner_margin(egui::Margin::symmetric(3, 3)))
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
