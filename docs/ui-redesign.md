@@ -2,7 +2,7 @@
 
 ## Sistem desain
 
-- Token warna, spasi, dan radius hanya di `theme.rs`. Gelap (utama): arang bertingkat dengan satu aksen oranye; terang tetap tersedia.
+- Token warna, spasi, dan radius hanya di `theme.rs`. Terang (bawaan): panel putih membulat di atas abu muda dengan aksen soft pink; gelap tetap tersedia.
 - Komponen bersama di `widgets.rs` (tombol ikon dengan tooltip, butir menu dengan shortcut, bagian dok yang bisa dilipat).
 - Ikon hanya dari `icons.rs`; tombol ikon wajib bertooltip. Menu klik kanan selalu berupa teks.
 

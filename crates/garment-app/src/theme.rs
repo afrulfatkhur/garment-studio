@@ -40,52 +40,52 @@ const fn rgb(v: u32) -> Color32 {
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-/// Terang: netral dingin dengan aksen oranye benang.
+/// Terang (bawaan): panel putih di atas abu muda, aksen soft pink.
 pub const LIGHT: Palette = Palette {
-    bg: rgb(0xECEDEF),
-    toolbar: rgb(0xF6F6F7),
+    bg: rgb(0xF4F5F8),
+    toolbar: rgb(0xFFFFFF),
     surface: rgb(0xFFFFFF),
-    canvas: rgb(0xD6D8DB),
+    canvas: rgb(0xE9EAEF),
     piece: rgb(0xFFFFFF),
-    text: rgb(0x1F2226),
-    muted: rgb(0x555A62),
-    border: rgb(0xD3D5D9),
-    accent: rgb(0xB85209),
-    primary: rgb(0xA84704),
-    on_primary: rgb(0xFFFFFF),
-    selected: rgb(0xFBE5D3),
-    on_selected: rgb(0x7F3503),
-    hover: rgb(0xE8E9EC),
-    pressed: rgb(0xDADCE0),
+    text: rgb(0x24222B),
+    muted: rgb(0x5F5D6B),
+    border: rgb(0xE6E4EA),
+    accent: rgb(0xBE3A73),
+    primary: rgb(0xF7B3CC),
+    on_primary: rgb(0x42102A),
+    selected: rgb(0xFCE3EC),
+    on_selected: rgb(0x8C1D50),
+    hover: rgb(0xF8EDF2),
+    pressed: rgb(0xF1DCE5),
     success: rgb(0x15803D),
     warning: rgb(0x9A4A07),
     error: rgb(0xB91C1C),
     grid: rgb(0xCBCFD5),
-    faint: rgb(0x6B7079),
+    faint: rgb(0x716E7C),
 };
 
-/// Gelap (utama): arang bertingkat, garis tipis, satu aksen.
+/// Gelap: arang keunguan dengan aksen pink yang sama.
 pub const DARK: Palette = Palette {
-    bg: rgb(0x1B1C1F),
-    toolbar: rgb(0x222327),
-    surface: rgb(0x26282C),
-    canvas: rgb(0x141517),
-    piece: rgb(0x2D2F34),
-    text: rgb(0xE8E9EB),
-    muted: rgb(0xA4A9B1),
-    border: rgb(0x383B41),
-    accent: rgb(0xF28C45),
-    primary: rgb(0xF28C45),
-    on_primary: rgb(0x1C1108),
-    selected: rgb(0x40301F),
-    on_selected: rgb(0xFFD2AA),
-    hover: rgb(0x33363C),
-    pressed: rgb(0x41454C),
+    bg: rgb(0x1C1A1F),
+    toolbar: rgb(0x242127),
+    surface: rgb(0x29262D),
+    canvas: rgb(0x161418),
+    piece: rgb(0x302D35),
+    text: rgb(0xEEEAF0),
+    muted: rgb(0xADA7B5),
+    border: rgb(0x3B3741),
+    accent: rgb(0xF4A6C3),
+    primary: rgb(0xF4A6C3),
+    on_primary: rgb(0x3D0F26),
+    selected: rgb(0x44293A),
+    on_selected: rgb(0xFFD3E3),
+    hover: rgb(0x36323B),
+    pressed: rgb(0x444049),
     success: rgb(0x4ADE80),
     warning: rgb(0xFBBF24),
     error: rgb(0xF79090),
     grid: rgb(0x2A2C30),
-    faint: rgb(0x8B9098),
+    faint: rgb(0x918B9B),
 };
 
 pub fn of(dark: bool) -> &'static Palette {
@@ -131,7 +131,8 @@ fn visuals(p: &Palette, dark: bool) -> egui::Visuals {
     } else {
         egui::Visuals::light()
     };
-    v.panel_fill = p.surface;
+    // Dok berlatar abu agar bagian putihnya terbaca sebagai kartu.
+    v.panel_fill = p.bg;
     v.window_fill = p.surface;
     // Latar kolom isian.
     v.extreme_bg_color = p.piece;
@@ -140,14 +141,14 @@ fn visuals(p: &Palette, dark: bool) -> egui::Visuals {
     }
     v.faint_bg_color = p.hover;
     v.window_stroke = egui::Stroke::new(1.0_f32, p.border);
-    v.window_corner_radius = egui::CornerRadius::same(6);
-    v.menu_corner_radius = egui::CornerRadius::same(5);
+    v.window_corner_radius = egui::CornerRadius::same(12);
+    v.menu_corner_radius = egui::CornerRadius::same(10);
     v.selection.bg_fill = p.selected;
     v.selection.stroke = egui::Stroke::new(1.0_f32, p.on_selected);
     v.hyperlink_color = p.accent;
     v.warn_fg_color = p.warning;
     v.error_fg_color = p.error;
-    let radius = egui::CornerRadius::same(4);
+    let radius = egui::CornerRadius::same(8);
     let w = &mut v.widgets;
     for (state, fill, weak, border) in [
         (&mut w.noninteractive, p.surface, p.surface, p.border),
@@ -195,9 +196,9 @@ pub fn install(ctx: &egui::Context) {
 /// Pilihan tema disimpan sebagai berkas teks kecil; database tidak disentuh.
 pub fn load(path: &Path) -> egui::ThemePreference {
     match std::fs::read_to_string(path).as_deref().map(str::trim) {
-        Ok("light") => egui::ThemePreference::Light,
         Ok("dark") => egui::ThemePreference::Dark,
-        _ => egui::ThemePreference::System,
+        Ok("system") => egui::ThemePreference::System,
+        _ => egui::ThemePreference::Light,
     }
 }
 
@@ -264,11 +265,15 @@ mod tests {
     }
 
     #[test]
-    fn preference_roundtrips_and_defaults_to_system() {
+    fn preference_roundtrips_and_defaults_to_light() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("theme.txt");
-        assert_eq!(load(&path), egui::ThemePreference::System);
-        for p in [egui::ThemePreference::Light, egui::ThemePreference::Dark] {
+        assert_eq!(load(&path), egui::ThemePreference::Light);
+        for p in [
+            egui::ThemePreference::Light,
+            egui::ThemePreference::Dark,
+            egui::ThemePreference::System,
+        ] {
             save(&path, p);
             assert_eq!(load(&path), p);
         }

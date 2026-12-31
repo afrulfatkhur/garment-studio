@@ -348,6 +348,15 @@ impl Studio {
         }
     }
 
+    /// Jumlah template di Library dan kain yang masih aktif.
+    pub fn totals(&mut self) -> (usize, usize) {
+        self.refresh();
+        let fabrics = self.fabrics().all().map_or(0, |all| {
+            all.iter().filter(|fabric| !fabric.archived).count()
+        });
+        (self.entries.len(), fabrics)
+    }
+
     pub fn fabrics(&self) -> &Fabrics {
         &self.fabrics
     }

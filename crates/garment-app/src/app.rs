@@ -1816,7 +1816,14 @@ impl App {
         use welcome::Item;
         let start = self.screen == Screen::Home;
         let current = if start { Item::Start } else { Item::Projects };
-        let nav = welcome::nav(ctx, current).and_then(|item| match item {
+        let (templates, fabrics) = self.studio.totals();
+        let counts = welcome::Counts {
+            projects: self.recent.list().map_or(0, |list| list.len()),
+            templates,
+            fabrics,
+            recovery: self.pending.len(),
+        };
+        let nav = welcome::nav(ctx, current, counts).and_then(|item| match item {
             Item::Start => Some(Action::Switch(Next::Home)),
             Item::Projects => Some(Action::Switch(Next::Projects)),
             Item::Library => Some(Action::Switch(Next::Library)),
@@ -1836,7 +1843,7 @@ impl App {
                     .auto_shrink(false)
                     .show(ui, |ui| {
                         if start {
-                            self.dashboard(ui)
+                            self.dashboard(ui, counts)
                         } else {
                             self.project_list(ui)
                         }
@@ -1847,28 +1854,12 @@ impl App {
         nav.or(page)
     }
 
-    fn dashboard(&mut self, ui: &mut egui::Ui) -> Option<Action> {
-        let mut action = None;
-        widgets::title(ui, "Mulai");
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if welcome::start_link(ui, Icon::New, "Project Baru", "Pilih template jersey") {
-                action = Some(Action::Switch(Next::Library));
-            }
-            if welcome::start_link(ui, Icon::Open, "Open Project…", "Buka file .gstudio") {
-                action = Some(Action::Browse);
-            }
-            if welcome::start_link(
-                ui,
-                Icon::Library,
-                "Library Template",
-                "Lihat semua template",
-            ) {
-                action = Some(Action::Switch(Next::Library));
-            }
+    fn dashboard(&mut self, ui: &mut egui::Ui, counts: welcome::Counts) -> Option<Action> {
+        let mut action = welcome::hero(ui, counts).map(|pick| match pick {
+            welcome::Pick::NewProject | welcome::Pick::Library => Action::Switch(Next::Library),
+            welcome::Pick::Projects => Action::Switch(Next::Projects),
         });
-        ui.separator();
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         if !self.pending.is_empty() {
             widgets::title(ui, "Pemulihan");
             widgets::muted(ui, "Pekerjaan yang belum disimpan dari sesi sebelumnya.");
@@ -1920,44 +1911,47 @@ impl App {
             });
             ui.add_space(10.0);
         }
-        ui.horizontal(|ui| {
-            widgets::title(ui, "Recent Projects");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.selectable_value(&mut self.recent_by_name, true, "Nama");
-                ui.selectable_value(&mut self.recent_by_name, false, "Terbaru");
-                widgets::search(ui, &mut self.recent_query, "Cari project", 200.0);
+        widgets::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                widgets::title(ui, "Project terbaru");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.selectable_value(&mut self.recent_by_name, true, "Nama");
+                    ui.selectable_value(&mut self.recent_by_name, false, "Terbaru");
+                    widgets::search(ui, &mut self.recent_query, "Cari project", 200.0);
+                });
             });
-        });
-        let mut list = self.recent.list().unwrap_or_else(|error| {
-            ui.label(format!("Daftar terbaru tidak tersedia: {error}"));
-            Vec::new()
-        });
-        if list.is_empty() {
-            widgets::empty_state(
-                ui,
-                Icon::Open,
-                "Belum ada project terbaru",
-                "Buat project baru atau buka file yang sudah ada.",
-            );
-            return action;
-        }
-        list.retain(|(path, name)| {
-            widgets::matches(&self.recent_query, &[name, &path.to_string_lossy()])
-        });
-        if self.recent_by_name {
-            list.sort_by_key(|(_, name)| name.to_lowercase());
-        }
-        if list.is_empty() {
-            widgets::muted(ui, "Tidak ada project yang cocok.");
-        }
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(18.0, 18.0);
-            for (path, name) in list {
-                if let Some(command) = self.rows.tile(ui, &path, &name) {
-                    action = Some(Self::project_command(command));
-                }
+            let mut list = self.recent.list().unwrap_or_else(|error| {
+                ui.label(format!("Daftar terbaru tidak tersedia: {error}"));
+                Vec::new()
+            });
+            if list.is_empty() {
+                widgets::empty_state(
+                    ui,
+                    Icon::Open,
+                    "Belum ada project terbaru",
+                    "Buat project baru atau buka file yang sudah ada.",
+                );
+                return;
             }
+            list.retain(|(path, name)| {
+                widgets::matches(&self.recent_query, &[name, &path.to_string_lossy()])
+            });
+            if self.recent_by_name {
+                list.sort_by_key(|(_, name)| name.to_lowercase());
+            }
+            if list.is_empty() {
+                widgets::muted(ui, "Tidak ada project yang cocok.");
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(18.0, 18.0);
+                for (path, name) in list {
+                    if let Some(command) = self.rows.tile(ui, &path, &name) {
+                        action = Some(Self::project_command(command));
+                    }
+                }
+            });
         });
         action
     }

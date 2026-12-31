@@ -187,8 +187,8 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::new()
         .fill(p.surface)
         .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(3)
-        .inner_margin(10)
+        .corner_radius(10)
+        .inner_margin(12)
         .show(ui, add)
         .inner
 }
@@ -220,12 +220,15 @@ pub fn menu_item(ui: &mut egui::Ui, enabled: bool, label: &str, shortcut: &str) 
     clicked
 }
 
-/// Bagian dok yang bisa dilipat.
+/// Bagian dok yang bisa dilipat, ditampilkan sebagai kartu.
 pub fn section(ui: &mut egui::Ui, title: &str, open: bool, add: impl FnOnce(&mut egui::Ui)) {
-    egui::CollapsingHeader::new(RichText::new(title).family(theme::semibold()))
-        .default_open(open)
-        .show(ui, add);
-    ui.separator();
+    card(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::CollapsingHeader::new(RichText::new(title).family(theme::semibold()))
+            .default_open(open)
+            .show(ui, add);
+    });
+    ui.add_space(2.0);
 }
 
 pub fn empty_state(ui: &mut egui::Ui, icon: Icon, title_text: &str, hint: &str) {
